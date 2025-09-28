@@ -1,0 +1,25 @@
+
+scheme Simple {
+    uint8_be a = 1;
+    uint16_le b = 2;
+}
+
+scheme Complex {
+    uint8_be count;
+    if (count > 0) {
+        array<Simple, $count> simples;
+    }
+}
+
+Complex complex_instance = {
+    count = 2,
+    simples = [
+        { a = 1, b = 2},
+        { a = 3, b = 4}
+    ]
+};
+
+Simple instance1 = {
+    a = 10,
+    b = 20
+};

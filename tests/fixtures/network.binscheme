@@ -1,0 +1,21 @@
+enum PacketType : uint8_be {
+    CHAT_MESSAGE = 1,
+    PLAYER_UPDATE = 2,
+}
+
+scheme Vec3 { float32 x; float32 y; float32 z; }
+
+scheme Packet {
+    uint32_be sequence_id;
+    PacketType type;
+
+    if (type == PacketType.CHAT_MESSAGE) {
+        uint8_be msg_len;
+        string_utf8<$msg_len> message;
+    } else if (type == PacketType.PLAYER_UPDATE) {
+        string_utf8<16> player_name;
+        Vec3 position;
+        uint8_be inventory_count;
+        array<uint32_be, $inventory_count> item_ids;
+    }
+}

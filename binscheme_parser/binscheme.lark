@@ -1,0 +1,53 @@
+start: (import_stmt | definition)*
+
+definition: scheme | enum | instance
+
+import_stmt: "import" ESCAPED_STRING ";"
+
+enum: "enum" CNAME ":" type "{" enum_field ("," enum_field)* ","? "}"
+enum_field: CNAME "=" NUMBER
+
+scheme: "scheme" CNAME "{" (field | conditional_block)+ "}"
+
+conditional_block: if_block | else_if_block | else_block
+if_block: "if" "(" expression ")" "{" (field | conditional_block)+ "}"
+else_if_block: "else" "if" "(" expression ")" "{" (field | conditional_block)+ "}"
+else_block: "else" "{" (field | conditional_block)+ "}"
+
+expression: term ((AND | OR) term)*
+term: comparison ((EQ | NE) comparison)*
+comparison: primary ((GT | GE | LT | LE) primary)*
+primary: CNAME ("." CNAME)* | NUMBER | "(" expression ")"
+
+field: type CNAME ("=" (NUMBER | ESCAPED_STRING | "true" | "false"))? ";"
+
+type: INTEGER_TYPE | FLOAT_TYPE | BIT_TYPE | array_type | string_type | CNAME
+array_type: "array" "<" type "," (NUMBER | "$" CNAME) ">"
+string_type: STRING_ENCODING "<" (NUMBER | "$" CNAME) ">"
+STRING_ENCODING: "string_utf8" | "string_utf16_le" | "string_utf16_be"
+BIT_TYPE: /bit[1-7]/
+INTEGER_TYPE: /u?int(8|16|32|64)_(be|le)/
+FLOAT_TYPE: /float(32|64)/
+
+instance: CNAME CNAME "=" (instance_ref | instance_body) ";"
+instance_ref: CNAME "{" (instance_field_override ("," instance_field_override)* ","?)? "}"
+instance_body: "{" (instance_field ("," instance_field)* ","?)? "}"
+instance_field: CNAME "=" value
+instance_field_override: CNAME "=" value
+value: NUMBER | ESCAPED_STRING | "true" | "false" | CNAME ("." CNAME)* | array_literal | "{" (instance_field ("," instance_field)* ","?)? "}"
+array_literal: "[" (value ("," value)* ","?)? "]"
+
+EQ: "=="
+NE: "!="
+AND: "&&"
+OR: "||"
+GT: ">"
+GE: ">="
+LT: "<"
+LE: "<="
+
+%import common.CNAME
+%import common.ESCAPED_STRING
+%import common.NUMBER
+%import common.WS
+%ignore WS
