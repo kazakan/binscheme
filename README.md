@@ -36,6 +36,13 @@ data = codec.encode({'id': 1, 'text': 'hello'})  # b'\x00\x01\x05hello'
 codec.decode(data)  # {'id': 1, 'size': 5, 'text': 'hello'}
 ```
 
+When you only need some of the fields, these are faster than decoding everything:
+
+```python
+codec.view(data)['text']  # 'hello'
+codec.decode_columns(data + data, ['id'])  # {'id': [1, 1]}, from packets that follow each other
+```
+
 ## Documentation
 
 - [Language specification](https://github.com/kazakan/binscheme/blob/main/docs/spec.md): the syntax and binary format of `.binscheme` files.

@@ -73,6 +73,41 @@ while offset < len(stream):
     value, offset = packet.decode_prefix(stream, offset)
 ```
 
+### Reading Many Packets
+
+`decode_many()` reads packets that follow each other until the data ends, and returns a `list` of what `decode()` returns:
+
+```python
+packets = packet.decode_many(stream)
+```
+
+`decode_columns()` reads only some fields of each packet, which is much faster. It returns a `dict` with one `list` per field. Packets without the field have `None` there, so all lists have the same length:
+
+```python
+columns = packet.decode_columns(stream, ['sequence_id', 'position.x'])
+# {'sequence_id': [7, 8, 9], 'position.x': [None, 1.5, None]}
+```
+
+A field of a nested scheme is written with `.`, as in `position.x`. The fields of array elements cannot be selected. A name that the scheme does not have raises a `CodecError`.
+
+An incomplete packet at the end is an error, and so is a packet that takes no bytes. The `path` of an error starts with the index of the packet, such as `[2].message`, and `offset` counts from the start of `data`.
+
+### Views
+
+`view()` finds the fields of one packet without converting them. Each field is converted when it is read, every time it is read. It is faster than `decode()` when you read one or two fields or when the packet is large; to read most fields of a small packet, `decode()` is as fast:
+
+```python
+view = packet.view(data)
+if view['type'] == 2:
+    print(view['player_name'], view['position.x'])
+```
+
+A view works like a read-only `dict`: `view['name']` raises `KeyError` when the packet does not have the field, and `view.get('name', default)`, `'name' in view`, `len(view)`, `view.keys()` and iteration are supported. The keys are the fields of the scheme itself, but reading also accepts fields of nested schemes, such as `position.x`. `dict(view)` is the same as `decode(data)`.
+
+`view()` raises the errors of `decode()` for data of the wrong size. Invalid text is only an error when the field is read. `decode_columns()` also checks only the text that it returns.
+
+A view of a `bytearray` or a `memoryview` copies the data, so later changes do not affect it.
+
 ### Encoding
 
 `encode()` takes a `dict` and returns `bytes`. Enums can be given as an `int` or an `EnumMemberReference`, arrays as a `list` or a `tuple`, and arrays of 8-bit unsigned integers also as `bytes` or `bytearray`. The `values` of an instance can be encoded too.
