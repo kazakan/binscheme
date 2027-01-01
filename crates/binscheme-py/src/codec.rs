@@ -3,14 +3,15 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use binscheme_core::codec::{Builder, EnumId, Failure, NameId, Source};
+use binscheme_core::codec::{Builder, EnumId, Failure, NameId, Source, View};
 use binscheme_core::{Codec, CodecError, Limits, Program, SchemaCollection};
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::pybacked::PyBackedBytes;
+use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
-    PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMemoryView, PyString, PyTuple,
+    PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyIterator, PyList, PyMemoryView, PyString,
+    PyTuple,
 };
 
 use crate::Object;
@@ -117,6 +118,41 @@ impl PyCodec {
         Ok((value, offset + size))
     }
 
+    /// Reads values that follow each other until data ends. Returns a list.
+    fn decode_many<'py>(&self, py: Python<'py>, data: Data) -> PyResult<Bound<'py, PyList>> {
+        let values = self.codec.decode_many_with(&data.0, &self.objects(py));
+        PyList::new(py, values.map_err(|e| e.into_exception(py))?)
+    }
+
+    /// Reads some fields of values that follow each other until data ends. Returns a dict
+    /// with a list for each field, which has None where a value does not have the field.
+    fn decode_columns<'py>(
+        &self,
+        py: Python<'py>,
+        data: Data,
+        fields: Vec<PyBackedStr>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let columns = self
+            .codec
+            .decode_columns_with(&data.0, &fields, &self.objects(py))
+            .map_err(|e| e.into_exception(py))?;
+        let result = PyDict::new(py);
+        for (name, column) in fields.iter().zip(columns) {
+            result.set_item(name, PyList::new(py, column)?)?;
+        }
+        Ok(result)
+    }
+
+    /// Finds the fields of a value that takes up all of data, and reads each one only
+    /// when it is asked for.
+    fn view(&self, py: Python<'_>, data: Data) -> PyResult<PyView> {
+        let view = self.codec.view(data.0);
+        Ok(PyView {
+            view: view.map_err(|e| Problem::from(e).into_exception(py))?,
+            compiled: self.compiled.clone(),
+        })
+    }
+
     /// Writes a dict with the fields of the scheme. Integers that are left out get
     /// their default value, and sizes are computed.
     fn encode<'py>(&self, value: Object<'py>) -> PyResult<Bound<'py, PyBytes>> {
@@ -133,6 +169,61 @@ impl PyCodec {
             py,
             compiled: &self.compiled,
         }
+    }
+}
+
+/// A value whose fields are read when they are asked for. A field of a nested scheme is
+/// written like "header.length".
+#[pyclass(frozen, name = "View", module = "binscheme_parser._core")]
+pub struct PyView {
+    view: View<PyBackedBytes>,
+    compiled: Arc<Compiled>,
+}
+
+#[pymethods]
+impl PyView {
+    fn __getitem__<'py>(&self, py: Python<'py>, field: &str) -> PyResult<Object<'py>> {
+        self.read(py, field)?
+            .ok_or_else(|| PyKeyError::new_err(field.to_string()))
+    }
+
+    /// The value of a field, or default if the field is not there.
+    #[pyo3(signature = (field, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        field: &str,
+        default: Option<Object<'py>>,
+    ) -> PyResult<Option<Object<'py>>> {
+        Ok(self.read(py, field)?.or(default))
+    }
+
+    fn __contains__(&self, field: &str) -> bool {
+        self.view.contains(field)
+    }
+
+    /// The names of the fields that are there, in declaration order.
+    fn keys(&self) -> Vec<&str> {
+        self.view.names()
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        PyList::new(py, self.keys())?.try_iter()
+    }
+
+    fn __len__(&self) -> usize {
+        self.view.names().len()
+    }
+}
+
+impl PyView {
+    fn read<'py>(&self, py: Python<'py>, field: &str) -> PyResult<Option<Object<'py>>> {
+        let objects = Objects {
+            py,
+            compiled: &self.compiled,
+        };
+        let value = self.view.get_with(field, &objects);
+        value.map_err(|e| e.into_exception(py))
     }
 }
 

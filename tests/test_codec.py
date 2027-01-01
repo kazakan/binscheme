@@ -103,6 +103,75 @@ def test_consecutive_packets(network):
         packet.decode_prefix(stream, len(stream) + 1)
 
 
+def test_decode_many(network):
+    packet = network.codec("Packet")
+    packets = [{"sequence_id": i, "type": 1, "message": "m" * i} for i in range(4)]
+    packets.append({"sequence_id": 4, "type": 9})
+    stream = b"".join(map(packet.encode, packets))
+    values = packet.decode_many(stream)
+    assert values == [packet.decode(packet.encode(p)) for p in packets]
+    assert packet.decode_many(b"") == []
+    with pytest.raises(CodecError) as caught:
+        packet.decode_many(stream[:-1])
+    assert (caught.value.path, caught.value.offset) == ("[4].type", len(stream) - 1)
+
+
+def test_decode_columns(network):
+    packet = network.codec("Packet")
+    position = {"x": 1.5, "y": 0.0, "z": 0.0}
+    update = {"type": 2, "player_name": "a", "position": position, "item_ids": [5]}
+    stream = packet.encode({"type": 1, "message": "hi"}) + packet.encode(update)
+    for data in (stream, bytearray(stream), memoryview(stream)):
+        columns = packet.decode_columns(data, ("position.x", "type", "message", "position"))
+        assert columns == {
+            "position.x": [None, 1.5],
+            "type": [1, 2],
+            "message": ["hi", None],
+            "position": [None, position],
+        }
+        assert isinstance(columns["type"][0], EnumValue)
+    assert packet.decode_columns(b"", ["type"]) == {"type": []}
+    with pytest.raises(CodecError, match="position.w: scheme `Packet` has no such field"):
+        packet.decode_columns(stream, ["position.w"])
+    with pytest.raises(TypeError):
+        packet.decode_columns(stream, "type")
+
+
+def test_view(network):
+    packet = network.codec("Packet")
+    position = {"x": 1.5, "y": 0.0, "z": 0.0}
+    update = {"type": 2, "player_name": "a", "position": position, "item_ids": [5]}
+    data = packet.encode(update)
+    source = bytearray(data)
+    view = packet.view(source)
+    source[:] = b"\xff" * len(source)
+    assert dict(view) == packet.decode(data)
+    assert list(view) == view.keys() == list(packet.decode(data))
+    assert len(view) == 6
+    assert isinstance(view["type"], EnumValue)
+    assert view["position.x"] == view.get("position.x") == 1.5
+    assert "position.x" in view and "position" in view
+    for missing in ("message", "nope", "position.w", "item_ids.x"):
+        assert missing not in view
+        assert view.get(missing) is None
+        assert view.get(missing, 3) == 3
+        with pytest.raises(KeyError, match=missing):
+            view[missing]
+
+
+def test_view_errors(network):
+    packet = network.codec("Packet")
+    data = struct.pack(">IBB", 0, 1, 2) + b"\xff\xff"
+    view = packet.view(data)
+    assert view["msg_len"] == 2
+    with pytest.raises(CodecError) as caught:
+        view["message"]
+    assert (caught.value.path, caught.value.offset) == ("message", 6)
+    for wrong in (data[:-1], data + b"x"):
+        with pytest.raises(CodecError):
+            packet.view(wrong)
+
+
 def test_instances():
     schema = load(FIXTURES / "complex.binscheme")
     instance = schema.instances["complex_instance"]

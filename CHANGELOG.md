@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `view()` finds the fields of a packet and converts each one only when it is read.
+- `decode_many()` reads packets that follow each other into a list.
+- `decode_columns()` reads some fields of packets that follow each other, such as
+  `sequence_id` or `position.x`, into one list per field.
+- `Codec::view()`, `Codec::decode_many()` and `Codec::decode_columns()`, the same for
+  Rust programs.
+
 ## [0.1.0] - 2027-01-01
 
 The `Spec:` entries change the language specification (`docs/spec.md`), which the

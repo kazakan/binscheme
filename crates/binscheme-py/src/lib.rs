@@ -20,7 +20,7 @@ mod _core {
     use super::*;
 
     #[pymodule_export]
-    use super::codec::{PyCodec, PySchema};
+    use super::codec::{PyCodec, PySchema, PyView};
 
     /// Loads a schema file and everything it imports.
     #[pyfunction]
