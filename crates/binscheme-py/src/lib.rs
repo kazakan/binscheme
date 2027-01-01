@@ -189,6 +189,7 @@ impl<'py> Builder<'py> {
             Value::String(value) => Ok(value.into_pyobject(self.py())?.into_any()),
             Value::EnumMember(member) => self.build("EnumMemberReference", (member.path(),)),
             Value::Array(items) => Ok(self.list(items, |item| self.value(item))?.into_any()),
+            Value::Bytes(bytes) => Ok(pyo3::types::PyBytes::new(self.py(), bytes).into_any()),
             Value::Scheme(values) => Ok(self.values(values)?.into_any()),
         }
     }

@@ -1,0 +1,444 @@
+//! The binary format, compared with bytes that are written out by hand.
+
+use std::sync::Arc;
+
+use binscheme_core::model::{EnumMemberReference, Value};
+use binscheme_core::{parse_str, Codec, CodecError, Limits, Program};
+
+fn codec(source: &str, scheme: &str) -> Codec {
+    let schema = parse_str(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+    Codec::new(Arc::new(Program::new(&schema)), scheme).unwrap()
+}
+
+type Fields = Vec<(String, Value)>;
+
+fn fields<const N: usize>(fields: [(&str, Value); N]) -> Fields {
+    fields.map(|(name, value)| (name.to_string(), value)).into()
+}
+
+fn int(value: i128) -> Value {
+    Value::Integer(value)
+}
+
+fn text(value: &str) -> Value {
+    Value::String(value.to_string())
+}
+
+fn ints(values: &[i128]) -> Value {
+    Value::Array(values.iter().copied().map(int).collect())
+}
+
+fn scheme<const N: usize>(values: [(&str, Value); N]) -> Value {
+    Value::Scheme(fields(values))
+}
+
+/// Checks that the fields and the bytes turn into each other.
+fn both_ways(codec: &Codec, value: Fields, bytes: &[u8]) {
+    assert_eq!(codec.encode(&value).unwrap(), bytes);
+    assert_eq!(codec.decode(bytes).unwrap(), value);
+}
+
+fn error<T: std::fmt::Debug>(result: Result<T, CodecError>, path: &str, message: &str) {
+    let error = result.unwrap_err();
+    assert_eq!(error.path(), path, "{error}");
+    assert!(error.message().contains(message), "{error}");
+}
+
+#[test]
+fn integers_and_floats() {
+    let codec = codec(
+        "scheme S { uint16_be a; uint16_le b; int32_le c; int64_be d; uint64_le e;
+                    float32 f; float32_le g; float64_be h; int8_be i; }",
+        "S",
+    );
+    let value = fields([
+        ("a", int(0x0102)),
+        ("b", int(0x0102)),
+        ("c", int(-2)),
+        ("d", int(i128::from(i64::MIN))),
+        ("e", int(i128::from(u64::MAX))),
+        ("f", Value::Float(1.5)),
+        ("g", Value::Float(-2.0)),
+        ("h", Value::Float(1.0)),
+        ("i", int(-128)),
+    ]);
+    let bytes = [
+        &[1, 2, 2, 1, 0xfe, 0xff, 0xff, 0xff][..],
+        &[0x80, 0, 0, 0, 0, 0, 0, 0],
+        &[0xff; 8],
+        &[0x3f, 0xc0, 0, 0],
+        &[0, 0, 0, 0xc0],
+        &[0x3f, 0xf0, 0, 0, 0, 0, 0, 0],
+        &[0x80],
+    ]
+    .concat();
+    both_ways(&codec, value, &bytes);
+}
+
+#[test]
+fn bit_fields_are_packed_from_the_highest_bit() {
+    let source = "scheme S { bit1 a; bit3 b; uint8_be c; bit5 d; bit3 e; bit2 f;
+                             if (a == 1) { bit7 g; } bit4 h; }";
+    let codec = codec(source, "S");
+    let value = fields([
+        ("a", int(1)),
+        ("b", int(0b101)),
+        ("c", int(7)),
+        ("d", int(0b10001)),
+        ("e", int(0b110)),
+        ("f", int(0b11)),
+        ("g", int(0b1000001)),
+        ("h", int(0b1001)),
+    ]);
+    let bytes = [
+        0b1101_0000,
+        7,
+        0b1000_1110,
+        0b1100_0000,
+        0b1000_0010,
+        0b1001_0000,
+    ];
+    both_ways(&codec, value.clone(), &bytes);
+    // Padding bits are ignored when reading.
+    let padded = [
+        0b1101_1111,
+        7,
+        0b1000_1110,
+        0b1111_1111,
+        0b1000_0011,
+        0b1001_1111,
+    ];
+    assert_eq!(codec.decode(&padded).unwrap(), value);
+    error(codec.encode(&fields([("b", int(8))])), "b", "(0 to 7)");
+}
+
+#[test]
+fn enums_keep_unknown_values() {
+    let codec = codec(
+        "enum E : uint16_le { A = 1, B = 2, C = 2 } scheme S { E x; array<E, 2> y; }",
+        "S",
+    );
+    let member = |member: &str| {
+        Value::EnumMember(EnumMemberReference {
+            enum_name: "E".into(),
+            member: member.into(),
+        })
+    };
+    let value = fields([
+        ("x", int(500)),
+        ("y", Value::Array(vec![member("A"), member("B")])),
+    ]);
+    both_ways(&codec, value, &[0xf4, 1, 1, 0, 2, 0]);
+    let y = Value::Array(vec![member("C"), int(1)]);
+    let bytes = codec.encode(&fields([("x", member("A")), ("y", y)]));
+    assert_eq!(bytes.unwrap(), [1, 0, 2, 0, 1, 0]);
+    error(codec.encode(&fields([("x", member("D"))])), "x", "enum `E`");
+}
+
+#[test]
+fn strings() {
+    let source = "scheme S { string_utf8<4> a; string_utf16_le<6> b; uint8_be n;
+                             string_utf16_be<$n> c; }";
+    let codec = codec(source, "S");
+    let value = fields([
+        ("a", text("가")),
+        ("b", text("A")),
+        ("n", int(4)),
+        ("c", text("B\0")),
+    ]);
+    let bytes = [0xea, 0xb0, 0x80, 0, 0x41, 0, 0, 0, 0, 0, 4, 0, 0x42, 0, 0];
+    both_ways(&codec, value, &bytes);
+
+    let with = |a: &str| fields([("a", text(a)), ("b", text("")), ("c", text(""))]);
+    error(codec.encode(&with("가나")), "a", "takes 6 bytes");
+    let mut broken = bytes;
+    broken[0] = 0xff;
+    error(codec.decode(&broken), "a", "not valid UTF-8");
+    broken = bytes;
+    broken[10] = 3;
+    error(codec.decode(&broken[..14]), "c", "cannot take 3 bytes");
+    let mut surrogate = bytes;
+    surrogate[11] = 0xd8;
+    error(codec.decode(&surrogate), "c", "not valid UTF-16");
+}
+
+#[test]
+fn sizes_are_computed_or_checked() {
+    let codec = codec(
+        "scheme H { uint8_be kind = 9; uint8_be n = 7; }
+         scheme S { H h; array<uint16_be, $h.n> x; string_utf8<$h.n> s; }",
+        "S",
+    );
+    let value = |h: Value, s: &str| fields([("h", h), ("x", ints(&[1, 2])), ("s", text(s))]);
+    let bytes = [9, 2, 0, 1, 0, 2, b'a', b'b'];
+    assert_eq!(codec.encode(&value(scheme([]), "ab")).unwrap(), bytes);
+    let given = scheme([("n", int(2))]);
+    assert_eq!(codec.encode(&value(given, "ab")).unwrap(), bytes);
+
+    let wrong = scheme([("n", int(3))]);
+    error(codec.encode(&value(wrong, "ab")), "x", "but `h.n` is 3");
+    error(
+        codec.encode(&value(scheme([]), "abc")),
+        "h.n",
+        "different sizes",
+    );
+}
+
+#[test]
+fn a_size_that_does_not_fit_is_an_error() {
+    let codec = codec("scheme S { bit2 n; string_utf8<$n> s; }", "S");
+    assert_eq!(
+        codec.encode(&fields([("s", text("abc"))])).unwrap(),
+        b"\xc0abc"
+    );
+    error(
+        codec.encode(&fields([("s", text("abcd"))])),
+        "n",
+        "4 is out of range",
+    );
+}
+
+#[test]
+fn nested_arrays_share_a_size() {
+    let source = "scheme S { uint8_be n; uint8_be m; array<array<int16_be, $m>, $n> x; }";
+    let codec = codec(source, "S");
+    let x = Value::Array(vec![ints(&[1, -1]), ints(&[2, 3]), ints(&[4, 5])]);
+    let value = fields([("n", int(3)), ("m", int(2)), ("x", x.clone())]);
+    let bytes = [3, 2, 0, 1, 0xff, 0xff, 0, 2, 0, 3, 0, 4, 0, 5];
+    both_ways(&codec, value, &bytes);
+    assert_eq!(codec.encode(&fields([("x", x)])).unwrap(), bytes);
+    let uneven = Value::Array(vec![ints(&[1]), ints(&[2, 3])]);
+    error(
+        codec.encode(&fields([("x", uneven)])),
+        "m",
+        "different sizes",
+    );
+}
+
+const BRANCHES: &str = "scheme S { uint8_be t; uint8_be n;
+    if (t == 1 || t == 2 && n > 1) { string_utf8<$n> x; }
+    else if (t == 3) { if (n != 0) { uint16_be y; } }
+    else { array<uint16_be, $n> x; }
+    uint8_be end; }";
+
+#[test]
+fn branches() {
+    let codec = codec(BRANCHES, "S");
+    let head = |t: i128, n: i128| [("t", int(t)), ("n", int(n))];
+    let with = |t, n, rest: &[(&str, Value)]| {
+        let mut all = fields(head(t, n));
+        all.extend(rest.iter().map(|(k, v)| (k.to_string(), v.clone())));
+        all.push(("end".to_string(), int(0xee)));
+        all
+    };
+    both_ways(&codec, with(1, 1, &[("x", text("a"))]), &[1, 1, b'a', 0xee]);
+    both_ways(
+        &codec,
+        with(2, 2, &[("x", text("ab"))]),
+        &[2, 2, b'a', b'b', 0xee],
+    );
+    both_ways(
+        &codec,
+        with(2, 1, &[("x", ints(&[5]))]),
+        &[2, 1, 0, 5, 0xee],
+    );
+    both_ways(&codec, with(3, 0, &[]), &[3, 0, 0xee]);
+    both_ways(&codec, with(3, 1, &[("y", int(5))]), &[3, 1, 0, 5, 0xee]);
+
+    // The size decides the branch, and is computed from the data first.
+    let bytes = codec.encode(&fields([("t", int(2)), ("x", text("ab"))]));
+    assert_eq!(bytes.unwrap(), [2, 2, b'a', b'b', 0]);
+    let inactive = fields([("t", int(3)), ("y", int(5))]);
+    error(codec.encode(&inactive), "y", "condition does not apply");
+    error(codec.encode(&fields([("z", int(5))])), "x", "missing");
+    let unknown = fields([("t", int(3)), ("z", int(5))]);
+    error(codec.encode(&unknown), "z", "no such field");
+}
+
+#[test]
+fn conditions_compare_mathematical_values() {
+    let source = "scheme S { int64_be a; uint64_be b; if (a < b) { uint8_be x = 1; } }";
+    let codec = codec(source, "S");
+    let value = fields([("a", int(-1)), ("b", int(i128::from(u64::MAX)))]);
+    assert_eq!(codec.encode(&value).unwrap().len(), 17);
+}
+
+#[test]
+fn omitted_fields() {
+    let codec = codec(
+        "enum E : uint8_be { A = 3 } scheme P { uint8_be x; }
+         scheme S { uint8_be a; int8_be b = -1; bit1 c = true; float32 d = 1; E e = E.A;
+                    uint8_be n = 9; string_utf8<$n> s = \"hi\"; }
+         scheme F { float32 f; } scheme G { E e; } scheme H { P p; }",
+        "S",
+    );
+    let bytes = [0, 0xff, 0x80, 0x3f, 0x80, 0, 0, 3, 2, b'h', b'i'];
+    assert_eq!(codec.encode(&[]).unwrap(), bytes);
+    let program = Arc::new(Program::new(
+        &parse_str("enum E : uint8_be { A = 3 } scheme P { uint8_be x; } scheme F { float32 f; } scheme G { E e; } scheme H { P p; }").unwrap(),
+    ));
+    for (scheme, field) in [("F", "f"), ("G", "e"), ("H", "p")] {
+        let codec = Codec::new(program.clone(), scheme).unwrap();
+        error(codec.encode(&[]), field, "missing");
+    }
+}
+
+#[test]
+fn wrong_types_and_ranges() {
+    let codec = codec("scheme S { array<uint8_be, 2> x; float32 f; }", "S");
+    let with = |x: Value, f: Value| fields([("x", x), ("f", f)]);
+    let zero = || Value::Float(0.0);
+    error(codec.encode(&with(int(1), zero())), "x", "expected a list");
+    error(
+        codec.encode(&with(ints(&[1]), zero())),
+        "x",
+        "has 1 elements, but needs 2",
+    );
+    error(
+        codec.encode(&with(ints(&[1, 256]), zero())),
+        "x[1]",
+        "out of range",
+    );
+    let big = with(Value::Bytes(vec![1, 2]), Value::Float(1e300));
+    error(codec.encode(&big), "f", "out of range");
+    let infinite = with(ints(&[1, 2]), Value::Float(f64::INFINITY));
+    assert_eq!(codec.encode(&infinite).unwrap(), [1, 2, 0x7f, 0x80, 0, 0]);
+}
+
+#[test]
+fn paths_and_offsets() {
+    let codec = codec(
+        "scheme P { uint8_be n; string_utf8<$n> s; } scheme S { array<P, 2> ps; }",
+        "S",
+    );
+    let e = codec.decode(&[1, b'a', 2, b'b']).unwrap_err();
+    assert_eq!((e.path(), e.offset()), ("ps[1].s", Some(3)));
+    let message = "ps[1].s: needs 2 bytes, but only 1 are left (at byte 3)";
+    assert_eq!(e.to_string(), message);
+}
+
+#[test]
+fn leftover_bytes() {
+    let codec = codec("scheme S { uint8_be x; }", "S");
+    error(codec.decode(&[1, 2, 3]), "", "2 bytes are left");
+    let (value, size) = codec.decode_prefix(&[1, 2, 3]).unwrap();
+    assert_eq!((value, size), (fields([("x", int(1))]), 1));
+}
+
+#[test]
+fn large_counts_are_rejected_before_reading() {
+    let source = "scheme O { uint8_be t; } scheme E { if (1 == 2) { uint8_be x; } }
+        scheme A { uint32_be n; array<O, $n> x; } scheme B { uint32_be n; array<E, $n> x; }
+        scheme C { int8_be n; array<O, $n> x; }
+        scheme D { uint32_be n; array<array<uint64_be, 18446744073709551615>, $n> x; }";
+    let most = [0xff; 4];
+    error(codec(source, "A").decode(&most), "x", "only 0 are left");
+    error(codec(source, "B").decode(&most), "x", "limit of 65536");
+    error(codec(source, "C").decode(&[0xff]), "x", "`n` is negative");
+    error(codec(source, "D").decode(&most), "x", "only 0 are left");
+    assert!(codec(source, "B").decode(&[0, 1, 0, 0]).is_ok());
+    let limits = Limits {
+        max_empty_elements: 2,
+        ..Limits::default()
+    };
+    let small = codec(source, "B").with_limits(limits);
+    assert!(small.decode(&[0, 0, 0, 2]).is_ok());
+    error(small.decode(&[0, 0, 0, 3]), "x", "limit of 2");
+}
+
+#[test]
+fn an_else_makes_the_smallest_size_positive() {
+    // Every element takes at least one byte, so the limit for empty elements does
+    // not apply, also when the schemes contain each other.
+    let source = "scheme E { if (1 == 2) { uint16_be x; } else { uint8_be y; } }
+        scheme R { uint8_be t; if (t == 1) { R r; } else { E e; } }
+        scheme S { uint32_be n; array<E, $n> x; } scheme T { uint32_be n; array<R, $n> x; }";
+    let mut data = vec![0, 2, 0, 0];
+    data.resize(4 + 0x20000, 0);
+    assert!(codec(source, "S").decode(&data).is_ok());
+    data.resize(4 + 0x40000, 0);
+    assert!(codec(source, "T").decode(&data).is_ok());
+}
+
+#[test]
+fn nesting_is_limited() {
+    let codec = codec(
+        "scheme S { uint8_be more; if (more == 1) { S next; } }",
+        "S",
+    );
+    let nested = |levels: usize| {
+        let mut bytes = vec![1; levels - 1];
+        bytes.push(0);
+        bytes
+    };
+    let deepest = codec.decode(&nested(64)).unwrap();
+    assert_eq!(codec.encode(&deepest).unwrap(), nested(64));
+    assert!(codec.decode(&nested(65)).is_err());
+
+    let limits = Limits {
+        max_depth: 65,
+        ..Limits::default()
+    };
+    let deeper = codec.clone().with_limits(limits);
+    let value = deeper.decode(&nested(65)).unwrap();
+    assert!(codec.encode(&value).is_err());
+    assert!(deeper.encode(&value).is_ok());
+
+    // Too deep for the stack.
+    let limits = Limits {
+        max_depth: usize::MAX,
+        ..Limits::default()
+    };
+    let unlimited = codec.with_limits(limits);
+    let message = unlimited.decode(&nested(100_000)).unwrap_err().to_string();
+    assert!(message.contains("too deeply for the stack"), "{message}");
+}
+
+#[test]
+fn instances_can_be_encoded() {
+    let schema = parse_str(
+        "scheme P { uint8_be x; } scheme S { P p; uint8_be n; array<P, $n> ps; }
+         S a = { p = { x = 1 }, ps = [{ x = 2 }, {}] };",
+    )
+    .unwrap();
+    let codec = Codec::new(Arc::new(Program::new(&schema)), "S").unwrap();
+    let bytes = codec.encode(&schema.instances["a"].values).unwrap();
+    assert_eq!(bytes, [1, 2, 2, 0]);
+}
+
+/// Whatever the input is, decoding ends without a panic, and what it returns can be
+/// written again to the same value.
+#[test]
+fn random_input() {
+    let sources = [
+        BRANCHES,
+        "enum E : uint8_be { A = 1 } scheme P { bit3 a; bit2 b; string_utf8<$b> s; E e; }
+         scheme S { uint8_be n; array<P, $n> ps; float32 f; string_utf16_le<4> u;
+                    if (n < 3) { S next; } else { int16_le z; } }",
+    ];
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state >> 16
+    };
+    for source in sources {
+        let codec = codec(source, "S");
+        let mut read = 0;
+        for _ in 0..20_000 {
+            let bytes: Vec<_> = (0..random() % 40).map(|_| (random() % 5) as u8).collect();
+            let Ok((value, size)) = codec.decode_prefix(&bytes) else {
+                continue;
+            };
+            read += 1;
+            let written = codec.encode(&value).unwrap();
+            assert_eq!(written.len(), size);
+            assert_eq!(codec.decode(&written).unwrap(), value);
+            for end in 0..written.len() {
+                assert!(codec.decode(&written[..end]).is_err());
+            }
+        }
+        assert!(read > 1000, "only {read} inputs were valid");
+    }
+}
