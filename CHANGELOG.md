@@ -1,0 +1,42 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+These entries change the language specification (`Prd/prd.md`) only. The parser
+does not implement them yet.
+
+### Added
+
+- Spec: `//` and `/* */` comments; the `;` after a `scheme` or `enum` is optional.
+- Spec: `float32_be`, `float32_le`, `float64_be` and `float64_le`. `float32` and
+  `float64` without a suffix are big endian.
+- Spec: import rules for relative paths, the shared namespace, name conflicts and
+  circular imports.
+- Spec: padding of bit fields and fixed-size strings.
+- Spec: size fields are computed when omitted and checked when given; `$header.length`
+  refers to a field of a nested scheme.
+- Spec: enum values that match no member are kept as integers.
+- Spec: precedence of condition operators and which `if` an `else` belongs to.
+
+### Changed
+
+- Spec: the schema model is language-neutral and keeps declaration order in `body`.
+  `Conditional` entries in `body` replace `Scheme.conditional_blocks`.
+- Spec: a derived instance names its scheme: `Player p2 = p1 { ... };`.
+
+## [0.0.1] - 2025-09-28
+
+### Added
+
+- `binscheme_parser.load()` parses a `.binscheme` file into a `SchemaCollection` of
+  schemes, enums and instances.
+- `grammar_checker.py` checks the grammar of a `.binscheme` file.
+- Specification of the `.binscheme` language.
+
+[Unreleased]: https://github.com/kazakan/binscheme/compare/ab3e1ba...HEAD
+[0.0.1]: https://pypi.org/project/binscheme-parser/0.0.1/
