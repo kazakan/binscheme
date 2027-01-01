@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/binscheme-core"]
+resolver = "2"

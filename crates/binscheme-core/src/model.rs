@@ -1,0 +1,330 @@
+//! The schema model of chapter 6 of the specification.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::ops::Index;
+
+/// An item that is looked up by its name in a [`NamedMap`].
+pub trait Named {
+    fn name(&self) -> &str;
+}
+
+/// A map from name to item that iterates in declaration order.
+#[derive(Debug, Clone)]
+pub struct NamedMap<T> {
+    items: Vec<T>,
+    index: HashMap<String, usize>,
+}
+
+impl<T> Default for NamedMap<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+}
+
+impl<T: PartialEq> PartialEq for NamedMap<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.items == other.items
+    }
+}
+
+impl<T: Named> NamedMap<T> {
+    /// Adds an item. The name must not be in the map yet.
+    pub(crate) fn push(&mut self, item: T) {
+        let previous = self.index.insert(item.name().to_string(), self.items.len());
+        debug_assert!(previous.is_none(), "duplicate name in NamedMap");
+        self.items.push(item);
+    }
+
+    pub fn get(&self, name: &str) -> Option<&T> {
+        self.index.get(name).map(|&i| &self.items[i])
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, T> {
+        self.items.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+/// Panics when the name is not in the map. Use [`NamedMap::get`] to check first.
+impl<T: Named> Index<&str> for NamedMap<T> {
+    type Output = T;
+
+    fn index(&self, name: &str) -> &T {
+        self.get(name)
+            .unwrap_or_else(|| panic!("no item named `{name}`"))
+    }
+}
+
+impl<'a, T> IntoIterator for &'a NamedMap<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.iter()
+    }
+}
+
+/// The root of a loaded schema.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SchemaCollection {
+    pub schemes: NamedMap<Scheme>,
+    pub enums: NamedMap<Enum>,
+    pub instances: NamedMap<Instance>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scheme {
+    pub name: String,
+    pub body: Body,
+}
+
+impl Scheme {
+    /// Looks up a field that is outside of any conditional.
+    pub fn field(&self, name: &str) -> Option<&Field> {
+        self.body.field(name)
+    }
+}
+
+/// Fields and `if` chains in declaration order.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Body {
+    pub items: Vec<Item>,
+}
+
+impl Body {
+    /// The fields directly in this body, without those inside conditionals.
+    pub fn fields(&self) -> impl Iterator<Item = &Field> {
+        self.items.iter().filter_map(|item| match item {
+            Item::Field(field) => Some(field),
+            Item::Conditional(_) => None,
+        })
+    }
+
+    /// Looks up a field directly in this body.
+    pub fn field(&self, name: &str) -> Option<&Field> {
+        self.fields().find(|field| field.name == name)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    Field(Field),
+    Conditional(Conditional),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Field {
+    pub name: String,
+    pub ty: Type,
+    pub default: Option<Value>,
+}
+
+/// A whole `if` / `else if` / `else` chain.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Conditional {
+    pub branches: Vec<ConditionalBlock>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConditionalBlock {
+    /// `None` for an `else` block.
+    pub condition: Option<Expression>,
+    pub body: Body,
+}
+
+/// A binary operation in a condition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Expression {
+    pub left: Operand,
+    pub op: Operator,
+    pub right: Operand,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Operand {
+    Expression(Box<Expression>),
+    Field(FieldReference),
+    EnumMember(EnumMemberReference),
+    Integer(i128),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operator {
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl Operator {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Or => "||",
+            Self::And => "&&",
+            Self::Eq => "==",
+            Self::Ne => "!=",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+        }
+    }
+}
+
+impl fmt::Display for Operator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A reference to a field, such as `$header.length`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldReference {
+    /// The names on the path: `["header", "length"]`.
+    pub segments: Vec<String>,
+}
+
+impl FieldReference {
+    pub fn path(&self) -> String {
+        self.segments.join(".")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumMemberReference {
+    pub enum_name: String,
+    pub member: String,
+}
+
+impl EnumMemberReference {
+    pub fn path(&self) -> String {
+        format!("{}.{}", self.enum_name, self.member)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Endian {
+    Big,
+    Little,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntegerType {
+    pub bits: u8,
+    pub signed: bool,
+    pub endian: Endian,
+}
+
+impl IntegerType {
+    pub fn min(self) -> i128 {
+        if self.signed {
+            -(1 << (self.bits - 1))
+        } else {
+            0
+        }
+    }
+
+    pub fn max(self) -> i128 {
+        (1 << (self.bits - u8::from(self.signed))) - 1
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encoding {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl Encoding {
+    /// The number of bytes `text` takes in this encoding.
+    pub fn encoded_len(self, text: &str) -> usize {
+        match self {
+            Self::Utf8 => text.len(),
+            Self::Utf16Le | Self::Utf16Be => text.encode_utf16().count() * 2,
+        }
+    }
+}
+
+/// Elements for an array, bytes for a string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Size {
+    Fixed(u64),
+    Field(FieldReference),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Type {
+    Integer(IntegerType),
+    Float { bits: u8, endian: Endian },
+    Bit { bits: u8 },
+    Scheme(String),
+    Enum(String),
+    Array { element: Box<Type>, size: Size },
+    String { encoding: Encoding, size: Size },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Enum {
+    pub name: String,
+    pub base_type: IntegerType,
+    pub values: NamedMap<EnumMember>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumMember {
+    pub name: String,
+    pub value: i128,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Instance {
+    pub name: String,
+    pub scheme_name: String,
+    /// The explicitly set values. A derived instance holds the values of its base
+    /// with the overrides applied.
+    pub values: Vec<(String, Value)>,
+}
+
+impl Instance {
+    pub fn value(&self, name: &str) -> Option<&Value> {
+        self.values.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+    }
+}
+
+/// A default or instance value. It always fits the type of its field.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Integer(i128),
+    Float(f64),
+    String(String),
+    EnumMember(EnumMemberReference),
+    Array(Vec<Value>),
+    Scheme(Vec<(String, Value)>),
+}
+
+macro_rules! impl_named {
+    ($($ty:ty),*) => {$(
+        impl Named for $ty {
+            fn name(&self) -> &str {
+                &self.name
+            }
+        }
+    )*};
+}
+impl_named!(Scheme, Enum, EnumMember, Instance);

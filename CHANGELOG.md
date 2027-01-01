@@ -7,11 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-These entries change the language specification (`docs/spec.md`) and the docs only.
-The parser does not implement the spec changes yet.
+The `Spec:` entries change the language specification (`docs/spec.md`) only.
+The Python parser does not implement them yet.
 
 ### Added
 
+- `binscheme-core`, a Rust crate that loads `.binscheme` files and their imports into
+  the ordered schema model of the spec and checks the schema rules. Errors carry the
+  file, line and column. The Python package does not use it yet.
 - Spec: `//` and `/* */` comments; the `;` after a `scheme` or `enum` is optional.
 - Spec: `float32_be`, `float32_le`, `float64_be` and `float64_le`. `float32` and
   `float64` without a suffix are big endian.
