@@ -31,4 +31,3 @@ classifiers = [
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["binscheme_parser*"]
-exclude = ["Prd*"]

@@ -23,3 +23,8 @@ schema_collection = load('path/to/your/schema.binscheme')
 print(schema_collection.schemes)
 print(schema_collection.enums)
 ```
+
+## Documentation
+
+- [Language specification](https://github.com/kazakan/binscheme/blob/main/docs/spec.md): the syntax and binary format of `.binscheme` files.
+- [Python API](https://github.com/kazakan/binscheme/blob/main/docs/python-api.md): loading and navigating a schema from Python.
