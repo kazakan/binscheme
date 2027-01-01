@@ -236,8 +236,8 @@ impl<'a, B: Builder> Decoder<'a, B> {
         let start = self.used_bits;
         let first = self.position - usize::from(start > 0);
         let new = bits.saturating_sub(u128::from(self.unread_bits()));
-        // At most 7/8 of a 64-bit count, rounded up.
-        self.take(new.div_ceil(8) as u64)?;
+        // More bytes than 64 bits can count are more than are left.
+        self.take(u64::try_from(new.div_ceil(8)).unwrap_or(u64::MAX))?;
         self.used_bits = ((u128::from(start) + bits) % 8) as u8;
         Ok((&self.data[first..self.position], start))
     }
