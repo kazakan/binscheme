@@ -2,7 +2,7 @@
 
 use std::marker::PhantomData;
 
-use super::decode::Decoder;
+use super::decode::{Decoder, Place};
 use super::plan::{active, FieldPlan, NameId, Node, Program, TypePlan};
 use super::value::Values;
 use super::{check_end, in_field, Builder, Codec, CodecError, EnumId, Failure};
@@ -105,12 +105,12 @@ fn resolve(program: &Program, path: &str) -> Option<Vec<NameId>> {
 fn has_path(program: &Program, scheme: usize, path: &[NameId]) -> bool {
     fn in_body(program: &Program, body: &[Node], path: &[NameId]) -> bool {
         body.iter().any(|node| match node {
-            Node::Field(field) if field.name == path[0] => match &field.ty {
+            Node::Field(field) if field.name == path[0] => match field.ty.unwrap_sized() {
                 _ if path.len() == 1 => true,
-                TypePlan::Scheme(id) => has_path(program, *id, &path[1..]),
+                TypePlan::Scheme(id, _) => has_path(program, *id, &path[1..]),
                 _ => false,
             },
-            Node::Field(_) => false,
+            Node::Field(_) | Node::Endian(_) => false,
             Node::Conditional(branches) => branches.iter().any(|b| in_body(program, &b.body, path)),
         })
     }
@@ -118,7 +118,7 @@ fn has_path(program: &Program, scheme: usize, path: &[NameId]) -> bool {
 }
 
 /// Passes over a scheme and hands the values of the selected fields to `found`, with
-/// their columns. Leaves the slots of the scheme for the caller.
+/// their columns. The slots are like those of [`Decoder::fields`].
 fn select<B: Builder>(
     decoder: &mut Decoder<'_, Skip<B::Error>>,
     scheme: usize,
@@ -130,16 +130,18 @@ fn select<B: Builder>(
     decoder.fields(scheme, depth, &mut |decoder, field, base| {
         if let Some(selected) = selection.get(field.name) {
             // Each column reads the field from its start.
-            let (position, used_bits) = (decoder.position, decoder.used_bits);
+            let start = decoder.place();
             for &column in &selected.columns {
                 found(column, decoder.field_with(builder, field, base, depth)?);
-                (decoder.position, decoder.used_bits) = (position, used_bits);
+                decoder.go_to(start);
             }
-            if let (TypePlan::Scheme(id), false) = (&field.ty, selected.inner.0.is_empty()) {
+            if !selected.inner.0.is_empty() {
                 let slots = decoder.slots.len();
-                select(decoder, *id, depth + 1, &selected.inner, builder, found)?;
+                if let Some(id) = decoder.enter(&field.ty, base)? {
+                    select(decoder, id, depth + 1, &selected.inner, builder, found)?;
+                }
                 decoder.slots.truncate(slots);
-                (decoder.position, decoder.used_bits) = (position, used_bits);
+                decoder.go_to(start);
             }
         }
         decoder.field(field, base, depth)
@@ -196,8 +198,9 @@ impl Codec {
         let skip = Skip(PhantomData);
         let mut decoder = Decoder::new(&self.program, self.limits, data, &skip);
         decoder.repeat(|decoder| {
-            select(decoder, self.root, 1, &selection, builder, &mut |i, v| {
-                columns[i].push(Some(v));
+            let mut found = |i: usize, v| columns[i].push(Some(v));
+            decoder.outermost(self, |decoder| {
+                select(decoder, self.root, 1, &selection, builder, &mut found)
             })?;
             count += 1;
             for column in &mut columns {
@@ -227,9 +230,11 @@ impl Codec {
         let skip = Skip(PhantomData);
         let mut decoder = Decoder::new(&self.program, self.limits, bytes, &skip);
         let mut starts = Vec::with_capacity(self.program.schemes[self.root].body.len());
-        decoder.fields(self.root, 1, &mut |decoder, field, base| {
-            starts.push((decoder.position, decoder.used_bits));
-            decoder.field(field, base, 1)
+        decoder.outermost(self, |decoder| {
+            decoder.fields(self.root, 1, &mut |decoder, field, base| {
+                starts.push(decoder.place());
+                decoder.field(field, base, 1)
+            })
         })?;
         let (end, slots) = (decoder.position, decoder.slots);
         check_end(bytes, end)?;
@@ -249,8 +254,8 @@ impl Codec {
 pub struct View<D> {
     codec: Codec,
     data: D,
-    /// Where each field that is there starts: the position and the used bits.
-    starts: Vec<(usize, u8)>,
+    /// Where each field that is there starts.
+    starts: Vec<Place>,
     slots: Vec<i128>,
 }
 
@@ -280,27 +285,26 @@ impl<D: AsRef<[u8]>> View<D> {
         let Some(field) = found else {
             return Ok(None);
         };
-        let skip = Skip(PhantomData);
+        let skip = Skip::<B::Error>(PhantomData);
         let mut decoder = Decoder::new(program, self.codec.limits, self.data.as_ref(), &skip);
-        (decoder.position, decoder.used_bits) = self.starts[index - 1];
-        let result = match (rest, &field.ty) {
-            (None, _) => {
-                decoder.slots.clone_from(&self.slots);
-                decoder.field_with(builder, field, 0, 1).map(Some)
-            }
-            (Some(rest), TypePlan::Scheme(id)) => {
-                let Some(rest) = resolve(program, rest) else {
-                    return Ok(None);
-                };
-                let mut selection = Selection::default();
-                selection.add(&rest, 0);
-                let mut value = None;
-                let mut found = |_, v| value = Some(v);
-                select(&mut decoder, *id, 2, &selection, builder, &mut found).map(|()| value)
-            }
-            _ => Ok(None),
+        decoder.go_to(self.starts[index - 1]);
+        decoder.slots.clone_from(&self.slots);
+        let mut read = || -> Result<Option<B::Value>, B::Error> {
+            let Some(rest) = rest else {
+                return decoder.field_with(builder, field, 0, 1).map(Some);
+            };
+            let (Some(rest), Some(id)) = (resolve(program, rest), decoder.enter(&field.ty, 0)?)
+            else {
+                return Ok(None);
+            };
+            let mut selection = Selection::default();
+            selection.add(&rest, 0);
+            let mut value = None;
+            let mut found = |_, v| value = Some(v);
+            select(&mut decoder, id, 2, &selection, builder, &mut found)?;
+            Ok(value)
         };
-        result.map_err(|e| in_field(e, &program.names()[field.name]))
+        read().map_err(|e| in_field(e, &program.names()[field.name]))
     }
 
     /// Whether the value has a field, without reading it.
@@ -330,7 +334,11 @@ impl<D: AsRef<[u8]>> View<D> {
         ) -> Option<&'a FieldPlan> {
             body.iter().find_map(|node| match node {
                 Node::Field(field) => stop(field).then_some(field),
-                Node::Conditional(branches) => visit(active(branches, slots), slots, stop),
+                Node::Endian(_) => None,
+                Node::Conditional(branches) => {
+                    // The conditions were evaluated before, so this does not fail.
+                    visit(active(branches, slots).unwrap_or(&[]), slots, stop)
+                }
             })
         }
         let root = &self.codec.program.schemes[self.codec.root];

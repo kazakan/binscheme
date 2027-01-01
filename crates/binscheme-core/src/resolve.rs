@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::ast::{self, Definition, TypeKind, ValueKind};
-use crate::error::{Error, Result};
+use crate::error::{Error, Pos, Result};
 use crate::model::*;
 
 pub struct Source {
@@ -13,7 +13,8 @@ pub struct Source {
 }
 
 pub fn resolve(sources: &[Source]) -> Result<SchemaCollection> {
-    let symbols = Symbols::collect(sources)?;
+    let mut symbols = Symbols::collect(sources)?;
+    symbols.find_open_schemes();
     let mut schema = SchemaCollection::default();
     for source in sources {
         for definition in &source.definitions {
@@ -29,9 +30,29 @@ pub fn resolve(sources: &[Source]) -> Result<SchemaCollection> {
 /// The fields that are always serialized before the current position.
 type Scope<'a> = HashMap<&'a str, &'a ast::Type>;
 
+/// What parameters look like to the expressions that use them.
+static PARAMETER: ast::Type = ast::Type {
+    kind: TypeKind::Integer(IntegerType {
+        bits: 64,
+        signed: true,
+        endian: Endian::Big,
+    }),
+    pos: Pos { line: 1, column: 1 },
+};
+
+/// Where an expression stands. This decides what it can refer to.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    Condition,
+    Size,
+    Argument,
+}
+
 struct Symbols<'a> {
     schemes: HashMap<&'a str, SchemeSymbol<'a>>,
     enums: HashMap<&'a str, &'a ast::Enum>,
+    /// The schemes that can reach to the end of the data, so nothing can follow them.
+    open: HashSet<&'a str>,
 }
 
 struct SchemeSymbol<'a> {
@@ -45,6 +66,7 @@ impl<'a> Symbols<'a> {
         let mut symbols = Self {
             schemes: HashMap::new(),
             enums: HashMap::new(),
+            open: HashSet::new(),
         };
         let mut defined: HashMap<&str, String> = HashMap::new();
         for source in sources {
@@ -62,7 +84,7 @@ impl<'a> Symbols<'a> {
                     Definition::Scheme(scheme) => {
                         let fields = scheme.body.iter().filter_map(|item| match item {
                             ast::Item::Field(f) => Some((f.name.text.as_str(), &f.ty)),
-                            ast::Item::Conditional(_) => None,
+                            ast::Item::Conditional(_) | ast::Item::Endian(_) => None,
                         });
                         let symbol = SchemeSymbol {
                             definition: scheme,
@@ -80,13 +102,66 @@ impl<'a> Symbols<'a> {
         Ok(symbols)
     }
 
+    fn find_open_schemes(&mut self) {
+        // The schemes that are open if a scheme is, because it is in their fields.
+        let mut outer: HashMap<&str, Vec<&'a str>> = HashMap::new();
+        let mut found = Vec::new();
+        for (name, symbol) in &self.schemes {
+            let mut bodies = vec![&symbol.definition.body];
+            while let Some(body) = bodies.pop() {
+                for item in body {
+                    match item {
+                        ast::Item::Field(field) if field.offset.is_none() => {
+                            if let TypeKind::Named(inner, _) = &field.ty.kind {
+                                outer.entry(inner).or_default().push(name);
+                            } else if self.is_open(&field.ty) {
+                                found.push(*name);
+                            }
+                        }
+                        ast::Item::Field(_) | ast::Item::Endian(_) => {}
+                        ast::Item::Conditional(branches) => {
+                            bodies.extend(branches.iter().map(|b| &b.body));
+                        }
+                    }
+                }
+            }
+        }
+        while let Some(name) = found.pop() {
+            if self.open.insert(name) {
+                found.extend(outer.get(name).into_iter().flatten());
+            }
+        }
+    }
+
+    /// Whether a value of this type reaches to the end of the data.
+    fn is_open(&self, ty: &ast::Type) -> bool {
+        match &ty.kind {
+            TypeKind::Array { size, .. } | TypeKind::String { size, .. } => {
+                matches!(size, ast::Size::Rest)
+            }
+            TypeKind::Named(name, _) => self.open.contains(name.as_str()),
+            _ => false,
+        }
+    }
+
     fn definition(&self, definition: &'a Definition, schema: &mut SchemaCollection) -> Result<()> {
         match definition {
             Definition::Scheme(scheme) => {
-                check_field_names(&scheme.body, &mut HashSet::new(), &mut Vec::new())?;
+                let mut used = HashSet::new();
+                let mut scope = Scope::new();
+                for parameter in &scheme.parameters {
+                    if !used.insert(parameter.text.as_str()) {
+                        let message = format!("parameter `{}` is already defined", parameter.text);
+                        return Err(Error::schema(parameter.pos, message));
+                    }
+                    scope.insert(&parameter.text, &PARAMETER);
+                }
+                check_field_names(&scheme.body, &mut used, &mut Vec::new())?;
+                let parameters = scheme.parameters.iter().map(|p| p.text.clone());
                 schema.schemes.push(Scheme {
                     name: scheme.name.text.clone(),
-                    body: self.body(&scheme.body, &mut Scope::new())?,
+                    parameters: parameters.collect(),
+                    body: self.body(&scheme.body, &mut scope, &mut false)?,
                 });
             }
             Definition::Enum(definition) => schema.enums.push(enumeration(definition)?),
@@ -98,21 +173,38 @@ impl<'a> Symbols<'a> {
         Ok(())
     }
 
-    fn body(&self, items: &'a [ast::Item], scope: &mut Scope<'a>) -> Result<Body> {
+    /// `at_end` tells whether something before this point reaches to the end of the data.
+    fn body(
+        &self,
+        items: &'a [ast::Item],
+        scope: &mut Scope<'a>,
+        at_end: &mut bool,
+    ) -> Result<Body> {
         let mut body = Body::default();
         let mut added = Vec::new();
-        // How many bits of the current byte a run of bits may have used so far. There is
-        // more than one possibility after a dynamic-size array.
-        let mut offsets = vec![0];
         for item in items {
             match item {
                 ast::Item::Field(field) => {
                     let name = &field.name.text;
-                    offsets = match bit_layout(&field.ty) {
-                        Some(layout) => layout.after(&offsets, field)?,
-                        None => vec![0],
+                    let offset = match &field.offset {
+                        Some(e) => Some(self.operand(e, scope, Place::Size)?),
+                        None if *at_end => {
+                            let message = format!(
+                                "`{name}` can never be read, because something before it reaches \
+                                 to the end of the data"
+                            );
+                            return Err(Error::schema(field.name.pos, message));
+                        }
+                        None => {
+                            *at_end = self.is_open(&field.ty);
+                            None
+                        }
                     };
                     let ty = self.field_type(&field.ty, scope)?;
+                    if field.constant && matches!(ty, Type::Float { .. }) {
+                        let message = "a float cannot be a constant";
+                        return Err(Error::schema(field.ty.pos, message));
+                    }
                     let default = match &field.default {
                         Some(value) => Some(self.default(&ty, value)?),
                         None => None,
@@ -120,22 +212,28 @@ impl<'a> Symbols<'a> {
                     scope.insert(name, &field.ty);
                     added.push(name.as_str());
                     let name = name.clone();
-                    body.items.push(Item::Field(Field { name, ty, default }));
+                    body.items.push(Item::Field(Field {
+                        name,
+                        ty,
+                        default,
+                        constant: field.constant,
+                        offset,
+                    }));
                 }
+                ast::Item::Endian(endian) => body.items.push(Item::Endian(*endian)),
                 ast::Item::Conditional(branches) => {
-                    offsets = vec![0];
+                    let before = *at_end;
                     let mut conditional = Conditional {
                         branches: Vec::new(),
                     };
                     for branch in branches {
                         let condition = match &branch.condition {
-                            Some(ast::Expr::Binary(left, op, right)) => {
-                                Some(self.expression(left, *op, right, scope)?)
-                            }
-                            Some(_) => unreachable!("the parser only makes binary conditions"),
+                            Some(condition) => Some(self.condition(condition, scope)?),
                             None => None,
                         };
-                        let body = self.body(&branch.body, scope)?;
+                        let mut branch_at_end = before;
+                        let body = self.body(&branch.body, scope, &mut branch_at_end)?;
+                        *at_end |= branch_at_end;
                         conditional
                             .branches
                             .push(ConditionalBlock { condition, body });
@@ -156,30 +254,84 @@ impl<'a> Symbols<'a> {
             TypeKind::Integer(integer) => Type::Integer(*integer),
             &TypeKind::Float { bits, endian } => Type::Float { bits, endian },
             &TypeKind::Bit { bits } => Type::Bit { bits },
-            TypeKind::Named(name) => {
-                if self.schemes.contains_key(name.as_str()) {
-                    Type::Scheme(name.clone())
+            TypeKind::Named(name, arguments) => {
+                let scheme = self.schemes.get(name.as_str());
+                let parameters = scheme.map_or(0, |s| s.definition.parameters.len());
+                if (scheme.is_some() || self.enums.contains_key(name.as_str()))
+                    && arguments.len() != parameters
+                {
+                    let message = format!(
+                        "`{name}` has {parameters} parameters, but {} are given",
+                        arguments.len()
+                    );
+                    return Err(Error::schema(ty.pos, message));
+                }
+                if scheme.is_some() {
+                    let arguments = arguments.iter();
+                    let arguments = arguments.map(|e| self.operand(e, scope, Place::Argument));
+                    Type::Scheme {
+                        name: name.clone(),
+                        arguments: arguments.collect::<Result<_>>()?,
+                    }
                 } else if self.enums.contains_key(name.as_str()) {
                     Type::Enum(name.clone())
                 } else {
                     return Err(Error::schema(ty.pos, format!("unknown type `{name}`")));
                 }
             }
-            TypeKind::Array { element, size } => Type::Array {
-                element: Box::new(self.field_type(element, scope)?),
-                size: self.size(size, scope)?,
-            },
+            TypeKind::Array { element, size } => {
+                let fail = |message: &str| Err(Error::schema(element.pos, message));
+                if matches!(element.kind, TypeKind::Sized { .. }) {
+                    return fail("`sized` cannot be the element of an array; put it in a scheme");
+                }
+                if self.is_open(element) {
+                    return fail("the elements of an array cannot reach to the end of the data");
+                }
+                if matches!(size, ast::Size::Rest) && is_bits(element) {
+                    return fail("an array of a bit type needs a size");
+                }
+                let size = match size {
+                    ast::Size::Until(condition) => {
+                        let TypeKind::Named(name, _) = &element.kind else {
+                            return fail("the elements of an array with `until` must be schemes");
+                        };
+                        // Unknown types are reported below.
+                        let fields = self.schemes.get(name.as_str()).map(|s| &s.fields);
+                        let Some(fields) = fields else {
+                            self.field_type(element, scope)?;
+                            return fail("the elements of an array with `until` must be schemes");
+                        };
+                        Size::Until(Box::new(self.condition(condition, fields)?))
+                    }
+                    size => self.size(size, scope)?,
+                };
+                Type::Array {
+                    element: Box::new(self.field_type(element, scope)?),
+                    size,
+                }
+            }
             TypeKind::String { encoding, size } => {
-                if let ast::Size::Fixed(bytes, pos) = *size {
+                let fixed = self.size(size, scope)?;
+                if let (Size::Fixed(bytes), ast::Size::Expression(_, pos)) = (&fixed, size) {
                     if *encoding != Encoding::Utf8 && bytes % 2 != 0 {
                         return Err(Error::schema(
-                            pos,
+                            *pos,
                             "the size of a UTF-16 string must be even",
                         ));
                     }
                 }
                 Type::String {
                     encoding: *encoding,
+                    size: fixed,
+                }
+            }
+            TypeKind::Sized { inner, size } => {
+                if matches!(inner.kind, TypeKind::Sized { .. }) {
+                    let message = "`sized` cannot stand inside another `sized`";
+                    return Err(Error::schema(inner.pos, message));
+                }
+                Type::Sized {
+                    inner: Box::new(self.field_type(inner, scope)?),
                     size: self.size(size, scope)?,
                 }
             }
@@ -187,20 +339,29 @@ impl<'a> Symbols<'a> {
     }
 
     fn size(&self, size: &ast::Size, scope: &Scope<'a>) -> Result<Size> {
-        let path = match size {
-            ast::Size::Fixed(size, _) => return Ok(Size::Fixed(*size)),
-            ast::Size::Field(path) => path,
-        };
-        let Some(ty) = self.lookup(path, scope)? else {
-            return Err(unknown_field(path));
-        };
-        if !matches!(ty.kind, TypeKind::Integer(_) | TypeKind::Bit { .. }) {
-            let message = format!("`{}` is not an integer field", path.segments.join("."));
-            return Err(Error::schema(path.pos, message));
+        if let Some(size) = fixed_size(size)? {
+            return Ok(Size::Fixed(size));
         }
-        Ok(Size::Field(FieldReference {
-            segments: path.segments.clone(),
-        }))
+        let e = match size {
+            ast::Size::Expression(e, _) => e,
+            ast::Size::Rest => return Ok(Size::Rest),
+            ast::Size::UntilZero => return Ok(Size::UntilZero),
+            ast::Size::Until(_) => unreachable!("only arrays have `until (condition)`"),
+        };
+        Ok(match self.operand(e, scope, Place::Size)? {
+            Operand::Field(field) => Size::Field(field),
+            Operand::Expression(e) => Size::Expression(e),
+            Operand::Integer(_) | Operand::EnumMember(_) => {
+                unreachable!("sizes without references are fixed")
+            }
+        })
+    }
+
+    fn condition(&self, condition: &ast::Expr, scope: &Scope<'a>) -> Result<Expression> {
+        match self.operand(condition, scope, Place::Condition)? {
+            Operand::Expression(e) => Ok(*e),
+            _ => unreachable!("the parser only makes binary conditions"),
+        }
     }
 
     /// Follows a path from the scope. `None` when its first name is not a field there.
@@ -209,8 +370,8 @@ impl<'a> Symbols<'a> {
             return Ok(None);
         };
         for (i, segment) in path.segments.iter().enumerate().skip(1) {
-            let scheme = match &ty.kind {
-                TypeKind::Named(name) => self.schemes.get(name.as_str()),
+            let scheme = match &unwrap_sized(ty).kind {
+                TypeKind::Named(name, _) => self.schemes.get(name.as_str()),
                 _ => None,
             };
             let parent = path.segments[..i].join(".");
@@ -227,47 +388,42 @@ impl<'a> Symbols<'a> {
         Ok(Some(ty))
     }
 
-    fn expression(
-        &self,
-        left: &ast::Expr,
-        op: Operator,
-        right: &ast::Expr,
-        scope: &Scope<'a>,
-    ) -> Result<Expression> {
-        Ok(Expression {
-            left: self.operand(left, scope)?,
-            op,
-            right: self.operand(right, scope)?,
-        })
-    }
-
-    fn operand(&self, operand: &ast::Expr, scope: &Scope<'a>) -> Result<Operand> {
-        let path = match operand {
+    fn operand(&self, e: &ast::Expr, scope: &Scope<'a>, place: Place) -> Result<Operand> {
+        let path = match e {
             ast::Expr::Binary(left, op, right) => {
-                let inner = self.expression(left, *op, right, scope)?;
-                return Ok(Operand::Expression(Box::new(inner)));
+                return Ok(Operand::Expression(Box::new(Expression {
+                    left: self.operand(left, scope, place)?,
+                    op: *op,
+                    right: self.operand(right, scope, place)?,
+                })));
             }
             ast::Expr::Integer(value) => return Ok(Operand::Integer(*value)),
             ast::Expr::Path(path) => path,
         };
         if let Some(ty) = self.lookup(path, scope)? {
-            let comparable = match &ty.kind {
+            let usable = match &ty.kind {
                 TypeKind::Integer(_) | TypeKind::Bit { .. } => true,
-                TypeKind::Named(name) => self.enums.contains_key(name.as_str()),
+                TypeKind::Named(name, _) => {
+                    place != Place::Size && self.enums.contains_key(name.as_str())
+                }
                 _ => false,
             };
-            if !comparable {
-                let message = format!(
-                    "`{}` is not an integer or an enum, so a condition cannot use it",
-                    path.segments.join(".")
-                );
+            if !usable {
+                let path_text = path.segments.join(".");
+                let message = match place {
+                    Place::Condition => format!(
+                        "`{path_text}` is not an integer or an enum, so a condition cannot use it"
+                    ),
+                    Place::Size => format!("`{path_text}` is not an integer field"),
+                    Place::Argument => format!("`{path_text}` is not an integer or an enum"),
+                };
                 return Err(Error::schema(path.pos, message));
             }
             return Ok(Operand::Field(FieldReference {
                 segments: path.segments.clone(),
             }));
         }
-        if !self.enums.contains_key(path.segments[0].as_str()) {
+        if place != Place::Condition || !self.enums.contains_key(path.segments[0].as_str()) {
             return Err(unknown_field(path));
         }
         self.enum_member(path).map(Operand::EnumMember)
@@ -295,7 +451,10 @@ impl<'a> Symbols<'a> {
     }
 
     fn default(&self, ty: &Type, value: &ast::Value) -> Result<Value> {
-        if matches!(ty, Type::Scheme(_) | Type::Array { .. }) {
+        if matches!(
+            ty,
+            Type::Scheme { .. } | Type::Array { .. } | Type::Sized { .. }
+        ) {
             return Err(Error::schema(
                 value.pos,
                 "only numbers, enums and strings can have a default value",
@@ -426,7 +585,7 @@ impl<'a> Symbols<'a> {
     fn value(&self, ty: &ast::Type, value: &ast::Value) -> Result<Value> {
         match (&ty.kind, &value.kind) {
             (TypeKind::Array { element, size }, ValueKind::List(items)) => {
-                if let ast::Size::Fixed(size, _) = *size {
+                if let Some(size) = fixed_size(size)? {
                     if items.len() as u64 != size {
                         let message = format!(
                             "the array has {size} elements, but {} are given",
@@ -438,7 +597,8 @@ impl<'a> Symbols<'a> {
                 let items = items.iter().map(|item| self.value(element, item));
                 Ok(Value::Array(items.collect::<Result<_>>()?))
             }
-            (TypeKind::Named(name), ValueKind::Map(values))
+            (TypeKind::Sized { inner, .. }, _) => self.value(inner, value),
+            (TypeKind::Named(name, _), ValueKind::Map(values))
                 if self.schemes.contains_key(name.as_str()) =>
             {
                 Ok(Value::Scheme(self.scheme_values(name, values)?))
@@ -449,20 +609,26 @@ impl<'a> Symbols<'a> {
 
     /// The model type of a field that was already checked, as far as `scalar` needs it.
     fn value_type(&self, ty: &ast::Type) -> Type {
-        let size = |size: &ast::Size| match size {
-            ast::Size::Fixed(size, _) => Size::Fixed(*size),
-            ast::Size::Field(path) => Size::Field(FieldReference {
-                segments: path.segments.clone(),
-            }),
+        // Only a fixed size matters to `scalar`.
+        let size = |size: &ast::Size| match fixed_size(size) {
+            Ok(Some(size)) => Size::Fixed(size),
+            _ => Size::Rest,
         };
         match &ty.kind {
             TypeKind::Integer(integer) => Type::Integer(*integer),
             &TypeKind::Float { bits, endian } => Type::Float { bits, endian },
             &TypeKind::Bit { bits } => Type::Bit { bits },
-            TypeKind::Named(name) if self.enums.contains_key(name.as_str()) => {
+            TypeKind::Named(name, _) if self.enums.contains_key(name.as_str()) => {
                 Type::Enum(name.clone())
             }
-            TypeKind::Named(name) => Type::Scheme(name.clone()),
+            TypeKind::Named(name, _) => Type::Scheme {
+                name: name.clone(),
+                arguments: Vec::new(),
+            },
+            TypeKind::Sized { inner, size: s } => Type::Sized {
+                inner: Box::new(self.value_type(inner)),
+                size: size(s),
+            },
             TypeKind::Array { element, size: s } => Type::Array {
                 element: Box::new(self.value_type(element)),
                 size: size(s),
@@ -499,7 +665,7 @@ impl<'a> Symbols<'a> {
                         stack.pop();
                         continue;
                     };
-                    let TypeKind::Named(name) = &ty.kind else {
+                    let TypeKind::Named(name, _) = &ty.kind else {
                         continue;
                     };
                     let Some(next) = self.schemes.get(name.as_str()) else {
@@ -537,12 +703,13 @@ impl<'a> Symbols<'a> {
 /// around them.
 fn always_contained(scheme: &ast::Scheme) -> Vec<&ast::Type> {
     let fields = scheme.body.iter().filter_map(|item| match item {
-        ast::Item::Field(field) => Some(&field.ty),
-        ast::Item::Conditional(_) => None,
+        ast::Item::Field(field) => Some(unwrap_sized(&field.ty)),
+        ast::Item::Conditional(_) | ast::Item::Endian(_) => None,
     });
     let unwrapped = fields.filter_map(|mut ty| {
         while let TypeKind::Array { element, size } = &ty.kind {
-            if matches!(size, ast::Size::Field(_)) {
+            // An array with `until` has at least one element.
+            if !matches!(size, ast::Size::Until(_)) && !matches!(fixed_size(size), Ok(Some(_))) {
                 return None;
             }
             ty = element;
@@ -558,6 +725,7 @@ fn all_fields<'a>(items: &'a [ast::Item], fields: &mut HashMap<&'a str, Vec<&'a 
             ast::Item::Field(field) => {
                 fields.entry(&field.name.text).or_default().push(&field.ty);
             }
+            ast::Item::Endian(_) => {}
             ast::Item::Conditional(branches) => {
                 for branch in branches {
                     all_fields(&branch.body, fields);
@@ -584,6 +752,7 @@ fn check_field_names<'a>(
                 }
                 added.push(&name.text);
             }
+            ast::Item::Endian(_) => {}
             ast::Item::Conditional(branches) => {
                 let mut in_chain = Vec::new();
                 for branch in branches {
@@ -627,64 +796,49 @@ fn enumeration(definition: &ast::Enum) -> Result<Enum> {
     })
 }
 
-/// How a bit field or an array of a bit type moves the position in the current byte.
-struct BitLayout {
-    /// The bits it takes, or takes a multiple of if it has a dynamic size. For an array,
-    /// only the remainder by 8 is right.
-    bits: u64,
-    dynamic: bool,
-    array: bool,
-}
-
-fn bit_layout(ty: &ast::Type) -> Option<BitLayout> {
+/// Whether this is a bit type or an array of one, which has no end that data could show.
+fn is_bits(ty: &ast::Type) -> bool {
     match &ty.kind {
-        TypeKind::Bit { bits } => Some(BitLayout {
-            bits: u64::from(*bits),
-            dynamic: false,
-            array: false,
-        }),
-        TypeKind::Array { element, size } => {
-            let element = bit_layout(element)?;
-            let (count, dynamic) = match size {
-                ast::Size::Fixed(count, _) => (count % 8, element.dynamic),
-                ast::Size::Field(_) => (1, true),
-            };
-            Some(BitLayout {
-                bits: element.bits * count % 8,
-                dynamic,
-                array: true,
-            })
-        }
-        _ => None,
+        TypeKind::Bit { .. } => true,
+        TypeKind::Array { element, .. } => is_bits(element),
+        _ => false,
     }
 }
 
-impl BitLayout {
-    /// The possible positions after the field, given those before it.
-    fn after(&self, before: &[u64], field: &ast::Field) -> Result<Vec<u64>> {
-        let name = &field.name.text;
-        // Elements of an array may cross a byte boundary, but a bit field may not.
-        let crosses = |used: &&u64| !self.array && **used + self.bits > 8;
-        if let Some(used) = before.iter().find(crosses) {
-            let message = if let [_] = before {
-                format!(
-                    "`{name}` crosses a byte boundary: only {} bits are left",
-                    8 - used
-                )
-            } else {
-                format!(
-                    "`{name}` can cross a byte boundary, depending on the size of the array \
-                     before it"
-                )
-            };
-            return Err(Error::schema(field.ty.pos, message));
+/// The result of an expression without references.
+fn constant(e: &ast::Expr) -> Option<std::result::Result<i128, &'static str>> {
+    match e {
+        ast::Expr::Integer(value) => Some(Ok(*value)),
+        ast::Expr::Path(_) => None,
+        ast::Expr::Binary(left, op, right) => {
+            let (left, right) = (constant(left)?, constant(right)?);
+            Some(left.and_then(|left| right.and_then(|right| op.apply(left, right))))
         }
-        let times = if self.dynamic { 0..8 } else { 1..2 };
-        let after = times.flat_map(|n| before.iter().map(move |used| (used + n * self.bits) % 8));
-        let mut after: Vec<_> = after.collect();
-        after.sort_unstable();
-        after.dedup();
-        Ok(after)
+    }
+}
+
+/// The value of a size that does not depend on the data.
+fn fixed_size(size: &ast::Size) -> Result<Option<u64>> {
+    let ast::Size::Expression(e, pos) = size else {
+        return Ok(None);
+    };
+    let message = match constant(e) {
+        None => return Ok(None),
+        Some(Err(problem)) => problem,
+        Some(Ok(value)) if value < 0 => "the size is negative",
+        Some(Ok(value)) => match u64::try_from(value) {
+            Ok(value) => return Ok(Some(value)),
+            Err(_) => "the size is too large",
+        },
+    };
+    Err(Error::schema(*pos, message))
+}
+
+/// The inner type of a region, or the type itself.
+fn unwrap_sized(ty: &ast::Type) -> &ast::Type {
+    match &ty.kind {
+        TypeKind::Sized { inner, .. } => inner,
+        _ => ty,
     }
 }
 
@@ -703,6 +857,7 @@ fn describe(ty: &Type) -> String {
         Type::Enum(name) => format!("a member of enum `{name}` or an integer"),
         Type::String { .. } => "a string".to_string(),
         Type::Array { .. } => "a list in `[ ]`".to_string(),
-        Type::Scheme(name) => format!("the fields of `{name}` in `{{ }}`"),
+        Type::Scheme { name, .. } => format!("the fields of `{name}` in `{{ }}`"),
+        Type::Sized { inner, .. } => describe(inner),
     }
 }

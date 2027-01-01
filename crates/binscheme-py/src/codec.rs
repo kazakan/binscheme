@@ -70,16 +70,27 @@ impl PySchema {
         scheme: &str,
         max_depth: usize,
         max_empty_elements: u64,
+        max_overlap: u64,
+        parameters: Vec<(PyBackedStr, i128)>,
     ) -> PyResult<PyCodec> {
         let compiled = self.compiled.get_or_try_init(py, || self.compile(py))?;
         let Some(codec) = Codec::new(compiled.program.clone(), scheme) else {
             return Err(PyKeyError::new_err(scheme.to_string()));
         };
+        let codec = codec.with_limits(Limits {
+            max_depth,
+            max_empty_elements,
+            max_overlap,
+        });
+        let codec = codec.with_parameters(&parameters);
+        let codec = codec.map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let missing = codec.missing_parameters();
+        if !missing.is_empty() {
+            let message = format!("scheme `{scheme}` needs parameters: {}", missing.join(", "));
+            return Err(PyValueError::new_err(message));
+        }
         Ok(PyCodec {
-            codec: codec.with_limits(Limits {
-                max_depth,
-                max_empty_elements,
-            }),
+            codec,
             compiled: compiled.clone(),
         })
     }

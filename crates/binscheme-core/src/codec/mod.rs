@@ -32,6 +32,9 @@ pub struct Limits {
     pub max_depth: usize,
     /// How many elements an array may have when an element can take zero bytes.
     pub max_empty_elements: u64,
+    /// How many times the size of the input the fields at offsets may take in total.
+    /// They can overlap, so the input size alone does not limit them.
+    pub max_overlap: u64,
 }
 
 impl Default for Limits {
@@ -39,6 +42,7 @@ impl Default for Limits {
         Self {
             max_depth: 64,
             max_empty_elements: 65536,
+            max_overlap: 8,
         }
     }
 }
@@ -188,13 +192,18 @@ pub struct Codec {
     program: Arc<Program>,
     root: usize,
     limits: Limits,
+    /// The values of the parameters.
+    arguments: Vec<Option<i128>>,
 }
 
 impl Codec {
-    /// Makes a codec with the default limits. `None` when there is no such scheme.
+    /// Makes a codec with the default limits. `None` when there is no such scheme. If the
+    /// scheme has parameters, they need values from
+    /// [`with_parameters`](Self::with_parameters).
     pub fn new(program: Arc<Program>, scheme: &str) -> Option<Self> {
         let root = program.scheme(scheme)?;
         Some(Self {
+            arguments: vec![None; program.parameters(root).len()],
             program,
             root,
             limits: Limits::default(),
@@ -204,6 +213,55 @@ impl Codec {
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
         self
+    }
+
+    /// Sets parameters of the scheme. Fails for a name that is not a parameter.
+    ///
+    /// ```
+    /// use binscheme_core::{parse_str, Codec, Program};
+    ///
+    /// let schema = parse_str("scheme Image(w, h) { array<uint16_le, $w * $h> pixels; }")?;
+    /// let codec = Codec::new(Program::new(&schema).into(), "Image").unwrap();
+    /// let codec = codec.with_parameters(&[("w", 2), ("h", 1)])?;
+    /// assert!(codec.decode(&[1, 0, 2, 0]).is_ok());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn with_parameters(
+        mut self,
+        values: &[(impl AsRef<str>, i128)],
+    ) -> Result<Self, CodecError> {
+        for (name, value) in values {
+            let name = name.as_ref();
+            let parameters = self.program.parameters(self.root);
+            let Some(index) = parameters.iter().position(|p| p == name) else {
+                let scheme = &self.program.schemes[self.root].name;
+                return Err(CodecError::new(format!(
+                    "scheme `{scheme}` has no parameter `{name}`"
+                )));
+            };
+            self.arguments[index] = Some(*value);
+        }
+        Ok(self)
+    }
+
+    /// The names of the parameters that have no value yet.
+    pub fn missing_parameters(&self) -> Vec<&str> {
+        let names = self.program.parameters(self.root).iter();
+        let missing = names.zip(&self.arguments).filter(|(_, v)| v.is_none());
+        missing.map(|(name, _)| name.as_str()).collect()
+    }
+
+    /// Puts the values of the parameters into the slots of the outermost scheme.
+    fn push_arguments(&self, slots: &mut Vec<i128>) -> Result<(), CodecError> {
+        for (index, argument) in self.arguments.iter().enumerate() {
+            let Some(value) = argument else {
+                let name = &self.program.parameters(self.root)[index];
+                let message = format!("the parameter `{name}` has no value");
+                return Err(CodecError::new(message));
+            };
+            slots.push(*value);
+        }
+        Ok(())
     }
 
     pub fn program(&self) -> &Program {
@@ -243,7 +301,7 @@ impl Codec {
         builder: &B,
     ) -> Result<(B::Value, usize), B::Error> {
         let mut decoder = Decoder::new(&self.program, self.limits, data, builder);
-        let value = decoder.scheme(self.root, 1)?;
+        let value = decoder.outermost(self, |decoder| decoder.scheme(self.root, 1))?;
         Ok((value, decoder.position))
     }
 
@@ -262,7 +320,7 @@ impl Codec {
         let mut values = Vec::new();
         let mut decoder = Decoder::new(&self.program, self.limits, data, builder);
         decoder.repeat(|decoder| {
-            values.push(decoder.scheme(self.root, 1)?);
+            values.push(decoder.outermost(self, |decoder| decoder.scheme(self.root, 1))?);
             Ok(())
         })?;
         Ok(values)
@@ -274,6 +332,6 @@ impl Codec {
         value: &S::Value,
         source: &S,
     ) -> Result<Vec<u8>, S::Error> {
-        encode::run(&self.program, self.root, self.limits, value, source)
+        encode::run(self, value, source)
     }
 }

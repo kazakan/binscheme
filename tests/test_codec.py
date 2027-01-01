@@ -270,3 +270,64 @@ def test_schemas_without_a_codec(network):
     assert copied == network
     with pytest.raises(ValueError, match="load"):
         copied.codec("Packet")
+
+
+def test_formats_with_their_own_rules():
+    schema = loads(
+        """
+        scheme Body(kind) {
+            if (kind == 1) { uint16_be size; } else { array<uint8_be, ...> raw; }
+        }
+        scheme Chunk {
+            uint8_be length;
+            uint8_be kind;
+            sized<Body($kind), $length - 2> body;
+        }
+        scheme File {
+            const uint16_be magic = 0xCAFE;
+            array<Chunk, until (kind == 0)> chunks;
+            uint8_be offset;
+            at ($offset) string_utf8<until 0> name;
+        }
+        """
+    )
+    codec = schema.codec("File")
+    value = {
+        "chunks": [
+            {"kind": 1, "body": {"size": 5}},
+            {"kind": 2, "body": {"raw": b"xy"}},
+            {"kind": 0, "body": {"raw": b""}},
+        ],
+        "offset": 15,
+        "name": "a",
+    }
+    data = b"\xca\xfe\x04\x01\x00\x05\x04\x02xy\x02\x00\x0f\x00\x00a\x00"
+    assert codec.encode(value) == data
+    decoded = codec.decode(data)
+    assert decoded["magic"] == 0xCAFE
+    assert decoded["chunks"][1] == {"length": 4, "kind": 2, "body": {"raw": b"xy"}}
+    assert codec.encode(decoded) == data
+    assert codec.view(data)["name"] == "a"
+    with pytest.raises(CodecError, match="must be 51966"):
+        codec.decode(b"\xca\xff" + data[2:])
+
+
+def test_parameters():
+    schema = loads("scheme Image(w, h) { array<uint16_le, $w * $h> pixels; }")
+    codec = schema.codec("Image", {"w": 2, "h": 1})
+    assert codec.decode(b"\1\0\2\0") == {"pixels": [1, 2]}
+    assert codec.encode({"pixels": [1, 2]}) == b"\1\0\2\0"
+    with pytest.raises(ValueError, match="needs parameters: h"):
+        schema.codec("Image", {"w": 2})
+    with pytest.raises(ValueError, match="no parameter `d`"):
+        schema.codec("Image", {"w": 2, "h": 1, "d": 3})
+
+
+def test_overlap_limit():
+    schema = loads(
+        "scheme P { at (0) array<uint8_be, 4> x; } scheme S { uint8_be n; array<P, $n> ps; }"
+    )
+    data = b"\x09abc"
+    with pytest.raises(CodecError, match="8 times"):
+        schema.codec("S").decode(data)
+    assert len(schema.codec("S", max_overlap=9).decode(data)["ps"]) == 9

@@ -1,9 +1,12 @@
+use std::borrow::Cow;
+use std::ops::{Deref, DerefMut};
+
 use super::plan::{
-    active, fixed_levels, min_bits, min_size, EnumId, FieldPlan, NameId, Node, Program, SizePlan,
-    TypePlan,
+    active, fixed_levels, min_bits, min_size, EnumId, Expr, FieldPlan, NameId, Node, Program,
+    SizePlan, TypePlan,
 };
-use super::{in_element, in_field, CodecError, Failure, Limits, StackGuard};
-use crate::model::{Encoding, Endian, IntegerType};
+use super::{in_element, in_field, Codec, CodecError, Failure, Limits, StackGuard};
+use crate::model::{Encoding, Endian, IntegerType, Value};
 
 /// Builds the values that a codec reads.
 pub trait Builder {
@@ -44,18 +47,54 @@ pub trait Builder {
     }
 }
 
+/// Where a decoder is. A field is read in the same way from the same place.
+#[derive(Debug, Clone, Copy)]
+pub struct Place {
+    pub position: usize,
+    /// How many bits of the byte before `position` the current run of bits has used. 0
+    /// when the run goes on with a new byte.
+    used_bits: u8,
+    /// The byte order of the types that leave it open.
+    endian: Option<Endian>,
+    region: Region,
+    /// How many bytes may still be read at offsets.
+    overlap: u64,
+}
+
+/// The part of the data that can be read.
+#[derive(Debug, Clone, Copy)]
+struct Region {
+    /// Offsets count from here.
+    start: usize,
+    end: usize,
+    /// The end of the last byte that was read at an offset.
+    last: usize,
+}
+
 pub(super) struct Decoder<'a, B> {
     program: &'a Program,
     limits: Limits,
     stack: StackGuard,
+    /// The whole input.
     data: &'a [u8],
     builder: &'a B,
-    pub position: usize,
-    /// How many bits of the byte before `position` the current run of bits has used. 0
-    /// when the run goes on with a new byte.
-    pub used_bits: u8,
+    place: Place,
     /// The slots of the schemes that are being read, the innermost last.
     pub slots: Vec<i128>,
+}
+
+impl<B> Deref for Decoder<'_, B> {
+    type Target = Place;
+
+    fn deref(&self) -> &Place {
+        &self.place
+    }
+}
+
+impl<B> DerefMut for Decoder<'_, B> {
+    fn deref_mut(&mut self) -> &mut Place {
+        &mut self.place
+    }
 }
 
 impl<'a, B: Builder> Decoder<'a, B> {
@@ -66,10 +105,40 @@ impl<'a, B: Builder> Decoder<'a, B> {
             stack: StackGuard::new(),
             data,
             builder,
-            position: 0,
-            used_bits: 0,
+            place: Place {
+                position: 0,
+                used_bits: 0,
+                endian: None,
+                region: Region {
+                    start: 0,
+                    end: data.len(),
+                    last: 0,
+                },
+                overlap: limits.max_overlap.saturating_mul(data.len() as u64),
+            },
             slots: Vec::new(),
         }
+    }
+
+    pub fn place(&self) -> Place {
+        self.place
+    }
+
+    pub fn go_to(&mut self, place: Place) {
+        self.place = place;
+    }
+
+    /// Reads the outermost scheme at the current position, and moves to its end.
+    pub fn outermost<T>(
+        &mut self,
+        codec: &Codec,
+        read: impl FnOnce(&mut Self) -> Result<T, B::Error>,
+    ) -> Result<T, B::Error> {
+        codec.push_arguments(&mut self.slots)?;
+        self.region.start = self.position;
+        let result = read(self)?;
+        self.position = self.position.max(self.region.last);
+        Ok(result)
     }
 
     /// Like [`field`](Self::field), but builds the value with another builder.
@@ -86,13 +155,11 @@ impl<'a, B: Builder> Decoder<'a, B> {
             stack: self.stack,
             data: self.data,
             builder,
-            position: self.position,
-            used_bits: self.used_bits,
+            place: self.place,
             slots: std::mem::take(&mut self.slots),
         };
         let result = decoder.field(field, base, depth);
-        self.position = decoder.position;
-        self.used_bits = decoder.used_bits;
+        self.place = decoder.place;
         self.slots = decoder.slots;
         result
     }
@@ -121,14 +188,18 @@ impl<'a, B: Builder> Decoder<'a, B> {
     }
 
     fn take(&mut self, size: u64) -> Result<&'a [u8], B::Error> {
-        let rest = &self.data[self.position..];
-        if size > rest.len() as u64 {
-            let message = format!("needs {size} bytes, but only {} are left", rest.len());
-            return self.fail(message);
+        let left = self.left();
+        if size > left {
+            return self.fail(format!("needs {size} bytes, but only {left} are left"));
         }
-        let size = size as usize;
-        self.position += size;
-        Ok(&rest[..size])
+        let start = self.position;
+        self.position += size as usize;
+        Ok(&self.data[start..self.position])
+    }
+
+    /// How many bytes are left in the region.
+    fn left(&self) -> u64 {
+        (self.region.end - self.position) as u64
     }
 
     /// The bits that are left in the last byte of the current run.
@@ -148,7 +219,67 @@ impl<'a, B: Builder> Decoder<'a, B> {
         Ok((&self.data[first..self.position], start))
     }
 
-    /// Leaves the slots of the scheme for the caller, who must remove them.
+    /// Evaluates something that depends on slots of the current scheme.
+    fn evaluate(&self, e: &Expr, base: usize) -> Result<i128, B::Error> {
+        match e.evaluate(&self.slots[base..]) {
+            Ok(value) => Ok(value),
+            Err(problem) => self.fail(problem),
+        }
+    }
+
+    /// Like [`scheme`](Self::scheme), with the arguments that the scheme at `base` gives.
+    fn inner_scheme(
+        &mut self,
+        id: usize,
+        arguments: &[Expr],
+        base: usize,
+        depth: usize,
+    ) -> Result<B::Value, B::Error> {
+        self.push_arguments(arguments, base)?;
+        self.scheme(id, depth + 1)
+    }
+
+    fn push_arguments(&mut self, arguments: &[Expr], base: usize) -> Result<(), B::Error> {
+        for argument in arguments {
+            // The slots of the current scheme stay where they are.
+            let value = self.evaluate(argument, base)?;
+            self.slots.push(value);
+        }
+        Ok(())
+    }
+
+    /// Goes to the scheme that a field holds: into its region, and puts its parameters
+    /// into slots. `None` if the field holds something else.
+    pub fn enter(&mut self, ty: &TypePlan, base: usize) -> Result<Option<usize>, B::Error> {
+        let TypePlan::Scheme(id, arguments) = ty.unwrap_sized() else {
+            return Ok(None);
+        };
+        if let TypePlan::Sized { size, .. } = ty {
+            self.start_region(size, base)?;
+        }
+        self.push_arguments(arguments, base)?;
+        Ok(Some(*id))
+    }
+
+    /// Limits reading to the next bytes. Returns the region before this.
+    fn start_region(&mut self, size: &SizePlan, base: usize) -> Result<Region, B::Error> {
+        let size = self.size(size, base)?;
+        let left = self.left();
+        if size > left {
+            return self.fail(format!("needs {size} bytes, but only {left} are left"));
+        }
+        self.used_bits = 0;
+        let outer = self.region;
+        self.region = Region {
+            start: self.position,
+            end: self.position + size as usize,
+            last: self.position,
+        };
+        Ok(outer)
+    }
+
+    /// Leaves the slots of the scheme for the caller, who must remove them. The values of
+    /// the parameters must be the last slots.
     pub fn scheme(&mut self, id: usize, depth: usize) -> Result<B::Value, B::Error> {
         let mut fields = self.builder.start_fields();
         self.fields(id, depth, &mut |decoder, field, base| {
@@ -172,9 +303,12 @@ impl<'a, B: Builder> Decoder<'a, B> {
         }
         self.stack.check().map_err(|e| e.at(self.position))?;
         let plan = &self.program.schemes[id];
-        let base = self.slots.len();
+        let base = self.slots.len() - plan.parameters;
         self.slots.resize(base + plan.slots, 0);
-        self.body(&plan.body, base, visit)
+        let endian = self.endian;
+        self.body(&plan.body, base, visit)?;
+        self.endian = endian;
+        Ok(())
     }
 
     fn body(
@@ -189,13 +323,61 @@ impl<'a, B: Builder> Decoder<'a, B> {
                     if field.new_run {
                         self.used_bits = 0;
                     }
+                    let back = match &field.offset {
+                        None => None,
+                        Some(offset) => {
+                            let back = self.jump(offset, base);
+                            Some(back.map_err(|e| in_field(e, &self.program.names()[field.name]))?)
+                        }
+                    };
                     visit(self, field, base)
                         .map_err(|e| in_field(e, &self.program.names()[field.name]))?;
+                    if let Some(back) = back {
+                        self.jump_back(back)
+                            .map_err(|e| in_field(e, &self.program.names()[field.name]))?;
+                    }
                 }
+                Node::Endian(endian) => self.endian = Some(*endian),
                 Node::Conditional(branches) => {
-                    let body = active(branches, &self.slots[base..]);
+                    let body = match active(branches, &self.slots[base..]) {
+                        Ok(body) => body,
+                        Err(problem) => return self.fail(problem),
+                    };
                     self.body(body, base, visit)?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Goes to an offset in the region. Returns the positions before and after that.
+    #[cold]
+    fn jump(&mut self, offset: &Expr, base: usize) -> Result<(usize, usize), B::Error> {
+        let offset = self.evaluate(offset, base)?;
+        let size = (self.region.end - self.region.start) as i128;
+        if !(0..=size).contains(&offset) {
+            return self.fail(format!(
+                "the offset {offset} is outside of the {size} bytes"
+            ));
+        }
+        let start = self.region.start + offset as usize;
+        let back = std::mem::replace(&mut self.position, start);
+        Ok((back, start))
+    }
+
+    /// Returns from an offset after something was read there.
+    #[cold]
+    fn jump_back(&mut self, (back, start): (usize, usize)) -> Result<(), B::Error> {
+        let end = std::mem::replace(&mut self.position, back);
+        self.used_bits = 0;
+        self.region.last = self.region.last.max(end);
+        match self.overlap.checked_sub((end - start).max(1) as u64) {
+            Some(rest) => self.overlap = rest,
+            None => {
+                let limit = self.limits.max_overlap;
+                return self.fail(format!(
+                    "the fields at offsets take more than {limit} times the size of the input"
+                ));
             }
         }
         Ok(())
@@ -206,7 +388,7 @@ impl<'a, B: Builder> Decoder<'a, B> {
     fn skip(&mut self, ty: &TypePlan, size: u64, depth: usize) -> Option<B::Value> {
         let value = self.builder.skipped()?;
         let levels = fixed_levels(ty, &self.program.schemes)?;
-        let left = (self.data.len() - self.position) as u64;
+        let left = self.left();
         if depth.saturating_add(levels) > self.limits.max_depth || size > left {
             return None;
         }
@@ -220,23 +402,39 @@ impl<'a, B: Builder> Decoder<'a, B> {
         base: usize,
         depth: usize,
     ) -> Result<B::Value, B::Error> {
+        let start = self.position;
         let value = match &field.ty {
             TypePlan::Integer(ty) | TypePlan::Enum(_, ty) => self.integer(*ty)?,
             TypePlan::Bit(bits) => {
                 let (bytes, start) = self.take_bits(u128::from(*bits))?;
                 i128::from(bits_at(bytes, u64::from(start), *bits))
             }
-            TypePlan::Scheme(id) if !field.exports.is_empty() => {
-                let inner = self.slots.len();
-                let value = self.scheme(*id, depth + 1)?;
-                for &(from, to) in &field.exports {
-                    self.slots[base + to] = self.slots[inner + from];
+            TypePlan::String { encoding, size } if field.constant => {
+                return self.constant_string(field, *encoding, size, base);
+            }
+            TypePlan::Sized { inner, size } => {
+                let outer = self.start_region(size, base)?;
+                let value = self.exporting(field, inner, base, depth)?;
+                let (end, region_end) = (self.position.max(self.region.last), self.region.end);
+                if end < region_end {
+                    self.position = end;
+                    return self.fail(format!(
+                        "{} bytes of the region are left after the value",
+                        region_end - end
+                    ));
                 }
-                self.slots.truncate(inner);
+                self.region = outer;
+                self.position = region_end;
                 return Ok(value);
             }
-            ty => return self.value(ty, base, depth),
+            ty => return self.exporting(field, ty, base, depth),
         };
+        if let (true, Some(expected)) = (field.constant, field.default_integer) {
+            if value != expected {
+                self.position = start;
+                return self.fail(format!("must be {expected}, but is {value}"));
+            }
+        }
         if let Some(slot) = field.slot {
             self.slots[base + slot] = value;
         }
@@ -244,6 +442,48 @@ impl<'a, B: Builder> Decoder<'a, B> {
             TypePlan::Enum(id, _) => self.enumeration(*id, value),
             _ => self.builder.integer(value),
         }
+    }
+
+    /// Reads a value and keeps the slots that the field exports from it.
+    fn exporting(
+        &mut self,
+        field: &'a FieldPlan,
+        ty: &'a TypePlan,
+        base: usize,
+        depth: usize,
+    ) -> Result<B::Value, B::Error> {
+        let TypePlan::Scheme(id, arguments) = ty else {
+            return self.value(ty, base, depth);
+        };
+        if field.exports.is_empty() {
+            return self.value(ty, base, depth);
+        }
+        let inner = self.slots.len();
+        let value = self.inner_scheme(*id, arguments, base, depth)?;
+        for &(from, to) in &field.exports {
+            self.slots[base + to] = self.slots[inner + from];
+        }
+        self.slots.truncate(inner);
+        Ok(value)
+    }
+
+    fn constant_string(
+        &mut self,
+        field: &FieldPlan,
+        encoding: Encoding,
+        size: &SizePlan,
+        base: usize,
+    ) -> Result<B::Value, B::Error> {
+        let Some(Value::String(expected)) = &field.default else {
+            unreachable!("the loader checks the values of constants");
+        };
+        let start = self.position;
+        let bytes = self.string_bytes(encoding, size, base)?;
+        if text(bytes, encoding).ok().as_deref() != Some(expected.as_str()) {
+            self.position = start;
+            return self.fail(format!("must be {expected:?}"));
+        }
+        self.builder.string(expected)
     }
 
     fn value(&mut self, ty: &'a TypePlan, base: usize, depth: usize) -> Result<B::Value, B::Error> {
@@ -258,39 +498,51 @@ impl<'a, B: Builder> Decoder<'a, B> {
             }
             TypePlan::Bit(_) => unreachable!("arrays read their bits themselves"),
             TypePlan::Float { bits, endian } => {
+                let endian = self.endian(*endian)?;
                 let bytes = self.take(u64::from(bits / 8))?;
-                let raw = unsigned(bytes, *endian);
+                let raw = unsigned(bytes, endian);
                 self.builder.float(if *bits == 32 {
                     f64::from(f32::from_bits(raw as u32))
                 } else {
                     f64::from_bits(raw)
                 })
             }
-            TypePlan::Scheme(id) => {
+            TypePlan::Scheme(id, arguments) => {
                 let size = self.program.schemes[*id].min_size;
                 if let Some(value) = self.skip(ty, size, depth) {
                     return Ok(value);
                 }
                 let inner = self.slots.len();
-                let value = self.scheme(*id, depth + 1)?;
+                let value = self.inner_scheme(*id, arguments, base, depth)?;
                 self.slots.truncate(inner);
                 Ok(value)
             }
-            TypePlan::Array { element, size } => {
-                let count = self.size(size, base)?;
-                self.array(element, count, base, depth)
-            }
-            TypePlan::String { encoding, size } => {
-                let fixed = matches!(size, SizePlan::Fixed(_));
-                let size = self.size(size, base)?;
-                self.string(*encoding, size, fixed)
-            }
+            TypePlan::Array { element, size } => match size {
+                SizePlan::Rest => self.rest(element, base, depth),
+                SizePlan::Until(condition, _) => self.until(element, condition, base, depth),
+                _ => {
+                    let count = self.size(size, base)?;
+                    self.array(element, count, base, depth)
+                }
+            },
+            TypePlan::String { encoding, size } => self.string(*encoding, size, base),
+            TypePlan::Sized { .. } => unreachable!("only fields are regions"),
+        }
+    }
+
+    /// The byte order to use for a type.
+    fn endian(&self, endian: Endian) -> Result<Endian, B::Error> {
+        match (endian, self.place.endian) {
+            (Endian::Dynamic, Some(endian)) => Ok(endian),
+            (Endian::Dynamic, None) => self.fail("no `endian` statement has set the byte order"),
+            _ => Ok(endian),
         }
     }
 
     fn integer(&mut self, ty: IntegerType) -> Result<i128, B::Error> {
+        let endian = self.endian(ty.endian)?;
         let bytes = self.take(u64::from(ty.bits / 8))?;
-        let raw = unsigned(bytes, ty.endian);
+        let raw = unsigned(bytes, endian);
         Ok(if ty.signed {
             i128::from(sign_extend(raw, ty.bits))
         } else {
@@ -306,16 +558,85 @@ impl<'a, B: Builder> Decoder<'a, B> {
     }
 
     fn size(&self, size: &SizePlan, base: usize) -> Result<u64, B::Error> {
-        match size {
-            SizePlan::Fixed(size) => Ok(*size),
-            SizePlan::Slot(slot, path) => {
-                let size = self.slots[base + slot];
-                match u64::try_from(size) {
-                    Ok(size) => Ok(size),
-                    Err(_) => self.fail(format!("the size `{path}` is negative ({size})")),
-                }
+        let (value, text) = match size {
+            SizePlan::Fixed(size) => return Ok(*size),
+            SizePlan::Slot(slot, path) => (self.slots[base + slot], path),
+            SizePlan::Expression(e, text) => match e.evaluate(&self.slots[base..]) {
+                Ok(value) => (value, text),
+                Err(problem) => return self.fail(format!("the size `{text}`: {problem}")),
+            },
+            SizePlan::Rest => return Ok(self.left()),
+            SizePlan::Until(..) | SizePlan::UntilZero => {
+                unreachable!("the end is found while reading")
+            }
+        };
+        match u64::try_from(value) {
+            Ok(size) => Ok(size),
+            Err(_) if value < 0 => self.fail(format!("the size `{text}` is negative ({value})")),
+            Err(_) => self.fail(format!("the size `{text}` is too large ({value})")),
+        }
+    }
+
+    /// Reads elements up to the end of the region.
+    fn rest(
+        &mut self,
+        element: &'a TypePlan,
+        base: usize,
+        depth: usize,
+    ) -> Result<B::Value, B::Error> {
+        if let TypePlan::Integer(ty) = element {
+            let (left, size) = (self.left(), u64::from(ty.bits / 8));
+            if left % size == 0 {
+                return self.array(element, left / size, base, depth);
             }
         }
+        self.elements(element, base, depth, |decoder, _| Ok(decoder.left() == 0))
+    }
+
+    /// Reads elements up to the first one for which a condition is true.
+    fn until(
+        &mut self,
+        element: &'a TypePlan,
+        condition: &Expr,
+        base: usize,
+        depth: usize,
+    ) -> Result<B::Value, B::Error> {
+        let mut first = true;
+        self.elements(element, base, depth, |decoder, inner| {
+            Ok(!std::mem::take(&mut first) && decoder.evaluate(condition, inner)? != 0)
+        })
+    }
+
+    /// Reads elements until `done` returns true. It is called before every element, with
+    /// the position of the slots that the element before it has left, if it is a scheme.
+    fn elements(
+        &mut self,
+        element: &'a TypePlan,
+        base: usize,
+        depth: usize,
+        mut done: impl FnMut(&Self, usize) -> Result<bool, B::Error>,
+    ) -> Result<B::Value, B::Error> {
+        let mut list = self.builder.start_list();
+        let inner = self.slots.len();
+        let mut index = 0;
+        let mut before = None;
+        while !done(self, inner).map_err(|e| in_element(e, index))? {
+            self.slots.truncate(inner);
+            if before == Some(self.position) {
+                let error = self.fail("takes no bytes, so the array would never end");
+                return error.map_err(|e| in_element(e, index - 1));
+            }
+            before = Some(self.position);
+            let value = match element {
+                TypePlan::Scheme(id, arguments) => self.inner_scheme(*id, arguments, base, depth),
+                _ => self.value(element, base, depth),
+            };
+            let value = value.map_err(|e| in_element(e, index))?;
+            self.builder.element(&mut list, value)?;
+            index += 1;
+        }
+        self.slots.truncate(inner);
+        Ok(self.builder.finish_list(list))
     }
 
     fn array(
@@ -329,11 +650,20 @@ impl<'a, B: Builder> Decoder<'a, B> {
             let (bytes, start) = self.take_bits(u128::from(count) * u128::from(*bits))?;
             let values = (0..count as usize).map(|index| {
                 let position = u64::from(start) + index as u64 * u64::from(*bits);
-                i64::from(bits_at(bytes, position, *bits))
+                bits_at(bytes, position, *bits)
             });
-            return self.builder.integers(values);
+            // Unsigned 64-bit integers do not fit the iterator's type.
+            if *bits < 64 {
+                return self.builder.integers(values.map(|v| v as i64));
+            }
+            let mut list = self.builder.start_list();
+            for value in values {
+                let value = self.builder.integer(i128::from(value))?;
+                self.builder.element(&mut list, value)?;
+            }
+            return Ok(self.builder.finish_list(list));
         }
-        let left = (self.data.len() - self.position) as u64;
+        let left = self.left();
         let element_bits = min_bits(element);
         let element_size = match element_bits {
             Some(bits) => bits,
@@ -366,6 +696,7 @@ impl<'a, B: Builder> Decoder<'a, B> {
             }
         }
         if let TypePlan::Integer(ty) = element {
+            let endian = self.endian(ty.endian)?;
             let bytes = self.take(count * element_size)?;
             if ty.bits == 8 && !ty.signed {
                 return self.builder.bytes(bytes);
@@ -373,7 +704,7 @@ impl<'a, B: Builder> Decoder<'a, B> {
             // Unsigned 64-bit integers do not fit the iterator's type.
             if ty.bits < 64 || ty.signed {
                 let values = bytes.chunks_exact(element_size as usize).map(|bytes| {
-                    let raw = unsigned(bytes, ty.endian);
+                    let raw = unsigned(bytes, endian);
                     if ty.signed {
                         sign_extend(raw, ty.bits)
                     } else {
@@ -394,56 +725,106 @@ impl<'a, B: Builder> Decoder<'a, B> {
         Ok(self.builder.finish_list(list))
     }
 
-    fn string(&mut self, encoding: Encoding, size: u64, fixed: bool) -> Result<B::Value, B::Error> {
+    fn string(
+        &mut self,
+        encoding: Encoding,
+        size: &SizePlan,
+        base: usize,
+    ) -> Result<B::Value, B::Error> {
         let start = self.position;
-        let invalid = |what: &str| CodecError::new(format!("the text is not valid {what}"));
+        let bytes = self.string_bytes(encoding, size, base)?;
+        if let Some(value) = self.builder.skipped() {
+            return Ok(value);
+        }
+        match text(bytes, encoding) {
+            Ok(text) => self.builder.string(&text),
+            Err((position, what)) => {
+                let error = CodecError::new(format!("the text is not valid {what}"));
+                Err(error.at(start + position).into())
+            }
+        }
+    }
+
+    /// Passes over a string and returns its bytes, without zeros that are not part of it.
+    fn string_bytes(
+        &mut self,
+        encoding: Encoding,
+        size: &SizePlan,
+        base: usize,
+    ) -> Result<&'a [u8], B::Error> {
+        let start = self.position;
+        if let SizePlan::UntilZero = size {
+            let rest = &self.data[start..self.region.end];
+            let (units, unit_size) = if encoding == Encoding::Utf8 {
+                (rest.iter().position(|&byte| byte == 0), 1)
+            } else {
+                let units = rest.as_chunks::<2>().0;
+                (units.iter().position(|unit| *unit == [0, 0]), 2)
+            };
+            let Some(units) = units else {
+                return self.fail("the zero at the end of the text is missing");
+            };
+            let size = units * unit_size;
+            self.position += size + unit_size;
+            return Ok(&rest[..size]);
+        }
+        let fixed = matches!(size, SizePlan::Fixed(_));
+        let size = self.size(size, base)?;
         let mut bytes = self.take(size)?;
         if encoding != Encoding::Utf8 && bytes.len() % 2 != 0 {
             let message = format!("a UTF-16 string cannot take {size} bytes");
             return Err(CodecError::new(message).at(start).into());
         }
-        if let Some(value) = self.builder.skipped() {
-            return Ok(value);
-        }
-        if encoding == Encoding::Utf8 {
-            while let (true, [rest @ .., 0]) = (fixed, bytes) {
+        if fixed && encoding == Encoding::Utf8 {
+            while let [rest @ .., 0] = bytes {
                 bytes = rest;
             }
-            return match std::str::from_utf8(bytes) {
-                Ok(text) => self.builder.string(text),
-                Err(e) => Err(invalid("UTF-8").at(start + e.valid_up_to()).into()),
-            };
+        } else if fixed {
+            while let [rest @ .., 0, 0] = bytes {
+                bytes = rest;
+            }
         }
-        while let (true, [rest @ .., 0, 0]) = (fixed, bytes) {
-            bytes = rest;
-        }
-        let (units, _) = bytes.as_chunks();
-        let units = units.iter().map(|&unit| match encoding {
-            Encoding::Utf16Le => u16::from_le_bytes(unit),
-            _ => u16::from_be_bytes(unit),
-        });
-        match char::decode_utf16(units).collect::<Result<String, _>>() {
-            Ok(text) => self.builder.string(&text),
-            Err(_) => Err(invalid("UTF-16").at(start).into()),
-        }
+        Ok(bytes)
     }
 }
 
 fn unsigned(bytes: &[u8], endian: Endian) -> u64 {
     let add = |value: u64, &byte: &u8| value << 8 | u64::from(byte);
     match endian {
+        Endian::Dynamic => unreachable!("the caller looks up the byte order"),
         Endian::Big => bytes.iter().fold(0, add),
         Endian::Little => bytes.iter().rev().fold(0, add),
     }
 }
 
-/// Up to 7 bits from a bit position. They can be spread over two bytes.
-fn bits_at(bytes: &[u8], position: u64, bits: u8) -> u8 {
-    let byte = (position / 8) as usize;
-    let next = bytes.get(byte + 1).copied().unwrap_or(0);
-    let pair = u16::from_be_bytes([bytes[byte], next]);
-    let after = 16 - (position % 8) as u8 - bits;
-    (pair >> after) as u8 & ((1 << bits) - 1)
+/// Up to 64 bits from a bit position. They can be spread over nine bytes.
+fn bits_at(bytes: &[u8], position: u64, bits: u8) -> u64 {
+    let end = position + u64::from(bits);
+    let bytes = &bytes[(position / 8) as usize..end.div_ceil(8) as usize];
+    let after = (8 - end % 8) % 8;
+    let mask = u64::MAX >> (64 - bits);
+    if bytes.len() <= 8 {
+        return unsigned(bytes, Endian::Big) >> after & mask;
+    }
+    let add = |value: u128, &byte: &u8| value << 8 | u128::from(byte);
+    (bytes.iter().fold(0, add) >> after) as u64 & mask
+}
+
+/// Decodes text. Fails with the position of the problem.
+fn text(bytes: &[u8], encoding: Encoding) -> Result<Cow<'_, str>, (usize, &'static str)> {
+    if encoding == Encoding::Utf8 {
+        return match std::str::from_utf8(bytes) {
+            Ok(text) => Ok(Cow::Borrowed(text)),
+            Err(e) => Err((e.valid_up_to(), "UTF-8")),
+        };
+    }
+    let (units, _) = bytes.as_chunks();
+    let units = units.iter().map(|&unit| match encoding {
+        Encoding::Utf16Le => u16::from_le_bytes(unit),
+        _ => u16::from_be_bytes(unit),
+    });
+    let text = char::decode_utf16(units).collect::<Result<String, _>>();
+    text.map(Cow::Owned).map_err(|_| (0, "UTF-16"))
 }
 
 fn sign_extend(raw: u64, bits: u8) -> i64 {

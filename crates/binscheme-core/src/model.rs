@@ -86,6 +86,8 @@ pub struct SchemaCollection {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scheme {
     pub name: String,
+    /// Integers that come from outside of the scheme.
+    pub parameters: Vec<String>,
     pub body: Body,
 }
 
@@ -96,7 +98,7 @@ impl Scheme {
     }
 }
 
-/// Fields and `if` chains in declaration order.
+/// Fields, `if` chains and byte orders in declaration order.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Body {
     pub items: Vec<Item>,
@@ -107,7 +109,7 @@ impl Body {
     pub fn fields(&self) -> impl Iterator<Item = &Field> {
         self.items.iter().filter_map(|item| match item {
             Item::Field(field) => Some(field),
-            Item::Conditional(_) => None,
+            Item::Conditional(_) | Item::Endian(_) => None,
         })
     }
 
@@ -121,13 +123,20 @@ impl Body {
 pub enum Item {
     Field(Field),
     Conditional(Conditional),
+    /// Sets the byte order of the types with [`Endian::Dynamic`] after it.
+    Endian(Endian),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Field {
     pub name: String,
     pub ty: Type,
+    /// The default value, or the value of a constant.
     pub default: Option<Value>,
+    /// Whether the field always has the value in `default`.
+    pub constant: bool,
+    /// Where the field is, if it does not follow the field before it.
+    pub offset: Option<Operand>,
 }
 
 /// A whole `if` / `else if` / `else` chain.
@@ -143,15 +152,15 @@ pub struct ConditionalBlock {
     pub body: Body,
 }
 
-/// A binary operation in a condition.
-#[derive(Debug, Clone, PartialEq)]
+/// A binary operation in a condition, a size, an offset or an argument.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expression {
     pub left: Operand,
     pub op: Operator,
     pub right: Operand,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Operand {
     Expression(Box<Expression>),
     Field(FieldReference),
@@ -169,7 +178,14 @@ pub enum Operator {
     Le,
     Gt,
     Ge,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
 }
+
+const TOO_LARGE: &str = "the result is too large";
 
 impl Operator {
     pub fn as_str(self) -> &'static str {
@@ -182,7 +198,33 @@ impl Operator {
             Self::Le => "<=",
             Self::Gt => ">",
             Self::Ge => ">=",
+            Self::Add => "+",
+            Self::Sub => "-",
+            Self::Mul => "*",
+            Self::Div => "/",
+            Self::Rem => "%",
         }
+    }
+
+    /// Comparisons and logical operators give 1 or 0, and any other value than 0 is true.
+    pub(crate) fn apply(self, left: i128, right: i128) -> Result<i128, &'static str> {
+        let result = match self {
+            Self::Or => i128::from(left != 0 || right != 0),
+            Self::And => i128::from(left != 0 && right != 0),
+            Self::Eq => i128::from(left == right),
+            Self::Ne => i128::from(left != right),
+            Self::Lt => i128::from(left < right),
+            Self::Le => i128::from(left <= right),
+            Self::Gt => i128::from(left > right),
+            Self::Ge => i128::from(left >= right),
+            Self::Div | Self::Rem if right == 0 => return Err("division by zero"),
+            Self::Add => return left.checked_add(right).ok_or(TOO_LARGE),
+            Self::Sub => return left.checked_sub(right).ok_or(TOO_LARGE),
+            Self::Mul => return left.checked_mul(right).ok_or(TOO_LARGE),
+            Self::Div => return left.checked_div(right).ok_or(TOO_LARGE),
+            Self::Rem => return left.checked_rem(right).ok_or(TOO_LARGE),
+        };
+        Ok(result)
     }
 }
 
@@ -192,7 +234,7 @@ impl fmt::Display for Operator {
     }
 }
 
-/// A reference to a field, such as `$header.length`.
+/// A reference to a field or a parameter, such as `$header.length`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldReference {
     /// The names on the path: `["header", "length"]`.
@@ -221,6 +263,8 @@ impl EnumMemberReference {
 pub enum Endian {
     Big,
     Little,
+    /// The byte order that [`Item::Endian`] has set.
+    Dynamic,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,22 +305,51 @@ impl Encoding {
     }
 }
 
-/// Elements for an array, bytes for a string.
+/// Elements for an array, bytes for a string or a region.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Size {
     Fixed(u64),
     Field(FieldReference),
+    /// A calculation with fields.
+    Expression(Box<Expression>),
+    /// Everything up to the end of the region.
+    Rest,
+    /// Up to the first element for which the condition is true. The fields in the
+    /// condition are those of the element. Only for arrays.
+    Until(Box<Expression>),
+    /// Up to a zero, which is not part of the text. Only for strings.
+    UntilZero,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Type {
     Integer(IntegerType),
-    Float { bits: u8, endian: Endian },
-    Bit { bits: u8 },
-    Scheme(String),
+    Float {
+        bits: u8,
+        endian: Endian,
+    },
+    Bit {
+        bits: u8,
+    },
+    Scheme {
+        name: String,
+        /// The values of the parameters.
+        arguments: Vec<Operand>,
+    },
     Enum(String),
-    Array { element: Box<Type>, size: Size },
-    String { encoding: Encoding, size: Size },
+    Array {
+        element: Box<Type>,
+        size: Size,
+    },
+    String {
+        encoding: Encoding,
+        size: Size,
+    },
+    /// A value that takes exactly `size` bytes.
+    Sized {
+        inner: Box<Type>,
+        size: Size,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

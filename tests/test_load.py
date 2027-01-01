@@ -113,7 +113,7 @@ def test_instances():
         "enum E : uint8_be { A = 1, A = 2 }",
         "enum E : uint8_be { A = 999 }",
         "enum E : float32 { A = 1 }",
-        "scheme S { bit5 a; bit4 b; }",
+        "scheme S { bit65 a; }",
         "scheme S { uint8_be a; else { uint8_be b; } }",
     ],
 )
@@ -161,3 +161,44 @@ def test_grammar_checker_exit_code(tmp_path):
     for path, code in ((good, 0), (bad, 1), (tmp_path / "missing", 1)):
         command = [sys.executable, str(REPOSITORY / "grammar_checker.py"), str(path)]
         assert subprocess.run(command, capture_output=True).returncode == code
+
+
+def test_model_of_calculated_layouts():
+    schema = loads(
+        """
+        scheme E { uint8_be t; }
+        scheme B(a) { string_utf8<until 0> s; }
+        scheme S {
+            const uint8_be n = 2;
+            endian = le;
+            uint16_dyn x;
+            array<E, until (t == 0)> es;
+            sized<B($n + 1), $n - 1> b;
+            at ($n) string_utf8<...> rest;
+        }
+        """
+    )
+    n = ds.FieldReference("n")
+    byte = ds.IntegerType(8, False, "be")
+    assert schema.schemes["B"].parameters == ["a"]
+    assert schema.schemes["S"].body == [
+        ds.Field("n", byte, 2, constant=True),
+        ds.EndianStatement("le"),
+        ds.Field("x", ds.IntegerType(16, False, "dyn")),
+        ds.Field(
+            "es",
+            ds.ArrayType(
+                ds.SchemeType("E"),
+                ds.Until(ds.Expression(ds.FieldReference("t"), "==", 0)),
+            ),
+        ),
+        ds.Field(
+            "b",
+            ds.SizedType(
+                ds.SchemeType("B", [ds.Expression(n, "+", 1)]), ds.Expression(n, "-", 1)
+            ),
+        ),
+        ds.Field("rest", ds.StringType("string_utf8", ds.Rest()), offset=n),
+    ]
+    assert [f.name for f in schema.schemes["S"].iter_fields()][:2] == ["n", "x"]
+    assert list(schema.schemes["S"].fields) == ["n", "x", "es", "b", "rest"]

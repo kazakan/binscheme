@@ -35,6 +35,7 @@ impl Definition {
 #[derive(Debug)]
 pub struct Scheme {
     pub name: Name,
+    pub parameters: Vec<Name>,
     pub body: Vec<Item>,
 }
 
@@ -42,6 +43,8 @@ pub struct Scheme {
 pub enum Item {
     Field(Field),
     Conditional(Vec<Branch>),
+    /// `endian = be;` or `endian = le;`.
+    Endian(Endian),
 }
 
 #[derive(Debug)]
@@ -49,6 +52,9 @@ pub struct Field {
     pub name: Name,
     pub ty: Type,
     pub default: Option<Value>,
+    pub constant: bool,
+    /// The offset in `at (offset)`.
+    pub offset: Option<Expr>,
 }
 
 #[derive(Debug)]
@@ -68,15 +74,21 @@ pub enum TypeKind {
     Integer(IntegerType),
     Float { bits: u8, endian: Endian },
     Bit { bits: u8 },
-    Named(String),
+    Named(String, Vec<Expr>),
     Array { element: Box<Type>, size: Size },
     String { encoding: Encoding, size: Size },
+    Sized { inner: Box<Type>, size: Size },
 }
 
 #[derive(Debug)]
 pub enum Size {
-    Fixed(u64, Pos),
-    Field(Path),
+    Expression(Expr, Pos),
+    /// `...`.
+    Rest,
+    /// `until (condition)`, for arrays.
+    Until(Expr),
+    /// `until 0`, for strings.
+    UntilZero,
 }
 
 #[derive(Debug)]

@@ -31,7 +31,7 @@ fn only_condition(source: &str) -> Expression {
     let scheme = schema.schemes.iter().next().unwrap();
     let condition = scheme.body.items.iter().find_map(|item| match item {
         Item::Conditional(c) => c.branches[0].condition.clone(),
-        Item::Field(_) => None,
+        Item::Field(_) | Item::Endian(_) => None,
     });
     condition.unwrap()
 }
@@ -114,7 +114,15 @@ fn primitive_types() {
     assert_eq!(*types[2], float(32, Endian::Big));
     assert_eq!(*types[3], float(64, Endian::Little));
     assert_eq!(*types[4], Type::Bit { bits: 3 });
-    for name in ["int8", "uint24_be", "float16", "bit8", "bit0", "Missing"] {
+    for name in [
+        "int8",
+        "uint40_be",
+        "float16",
+        "bit65",
+        "bit0",
+        "bit08",
+        "Missing",
+    ] {
         let message = format!("unknown type `{name}`");
         schema_type_error(name, &message);
     }
@@ -125,35 +133,8 @@ fn schema_type_error(name: &str, message: &str) {
 }
 
 #[test]
-fn bit_fields_stay_inside_a_byte() {
-    ok("scheme A { bit1 a; bit7 b; bit5 c; uint8_be d; bit4 e; }");
-    schema(
-        "scheme A { bit5 a; bit4 b; }",
-        1,
-        20,
-        "only 3 bits are left",
-    );
-    // A conditional ends the run of bits.
-    ok("scheme A { bit5 a; if (a == 1) { bit4 b; } bit4 c; }");
-    // Arrays continue the run, and only their elements may cross a byte boundary.
-    ok("scheme A { bit5 a; array<bit3, 3> b; bit2 c; }");
-    schema(
-        "scheme A { array<bit3, 3> a; bit1 b; bit7 c; }",
-        1,
-        38,
-        "only 6 bits are left",
-    );
-    // After a dynamic size, a bit field must fit whatever the size is.
-    ok("scheme A { uint8_be n; array<bit4, $n> a; bit4 b; }");
-    ok("scheme A { uint8_be n; array<array<bit2, $n>, 4> a; bit7 b; }");
-    ok("scheme A { uint8_be n; array<bit3, $n> a; bit1 b; uint8_be c; bit7 d; }");
-    ok("scheme A { uint8_be n; array<bit3, $n> a; array<bit7, 2> b; }");
-    schema(
-        "scheme A { uint8_be n; array<bit3, $n> a; bit2 b; }",
-        1,
-        43,
-        "depending on the size of the array",
-    );
+fn bit_types() {
+    ok("scheme A { bit1 a; bit64 b; bit13 c; uint8_be d; array<bit12, 3> e; }");
     ok("scheme A { array<bit1, 3> a; } A x = { a = [true, 0, 1] };");
     schema(
         "scheme A { array<bit3, 2> a; } A x = { a = [7, 8] };",
@@ -416,4 +397,215 @@ fn imports_need_a_file() {
         1,
         "before every definition",
     );
+}
+
+#[test]
+fn hexadecimal_numbers() {
+    let schema = ok(
+        "enum E : uint8_be { A = 0xfF } scheme A { uint32_be x = 0x89504E47;
+                     if (x == 0x10) { array<uint8_be, 0x2> y; } }",
+    );
+    assert_eq!(schema.enums["E"].values["A"].value, 255);
+    let x = schema.schemes["A"].field("x").unwrap();
+    assert_eq!(x.default, Some(Value::Integer(0x8950_4e47)));
+    for number in ["0x", "0xG1", "0x1_0", "0X1"] {
+        let source = format!("scheme A {{ uint8_be x = {number}; }}");
+        syntax(&source, 1, 25, "invalid number");
+    }
+}
+
+#[test]
+fn new_words_are_not_reserved() {
+    let schema = ok(
+        "scheme at { uint8_be endian; uint8_be const; uint8_be until; }
+                     scheme const { at at; at sized; } scheme endian { const le; const x; }
+                     scheme sized { endian endian; } scheme S { sized s; const c; }",
+    );
+    assert_eq!(schema.schemes["at"].body.items.len(), 3);
+    syntax("scheme at(x) { uint8_be y; }", 1, 8, "the name `at`");
+}
+
+#[test]
+fn calculations() {
+    let schema = ok("scheme A(p) { uint8_be n; array<uint8_be, $n - 2 * ($p + 1)> a;
+                     array<uint8_be, (1 + 2) * 4> b; string_utf8<($n)> c; if (n % 2 == 1) { uint8_be d; } }");
+    let a = &schema.schemes["A"];
+    let size = |name| match &a.field(name).unwrap().ty {
+        Type::Array { size, .. } | Type::String { size, .. } => size.clone(),
+        _ => unreachable!(),
+    };
+    let Size::Expression(e) = size("a") else {
+        panic!("{:?}", size("a"));
+    };
+    assert_eq!(show(&e), "(n - (2 * (p + 1)))");
+    assert_eq!(size("b"), Size::Fixed(12));
+    assert!(matches!(size("c"), Size::Field(_)));
+    assert_eq!(a.parameters, ["p"]);
+    schema_error(
+        "scheme A { array<uint8_be, 2 - 3> a; }",
+        "the size is negative",
+    );
+    schema_error("scheme A { array<uint8_be, 2 / 0> a; }", "division by zero");
+    schema_error(
+        "scheme A { uint8_be n; string_utf16_le<1 + 2> a; }",
+        "must be even",
+    );
+    syntax(
+        "scheme A { uint8_be n; array<uint8_be, n> a; }",
+        1,
+        40,
+        "expected a size",
+    );
+    syntax(
+        "scheme A { uint8_be n; array<uint8_be, $n == 1> a; }",
+        1,
+        43,
+        "expected `>`",
+    );
+}
+
+/// Like `schema`, without the position.
+fn schema_error(source: &str, message: &str) {
+    let error = parse_str(source).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Schema, "{error}");
+    assert!(error.message().contains(message), "{error}");
+}
+
+#[test]
+fn nothing_follows_the_end_of_the_data() {
+    ok(
+        "scheme A { uint8_be o; if (o > 1) { array<uint8_be, ...> a; } else { string_utf8<...> b; }
+        at ($o) uint8_be c; at ($o) array<uint8_be, ...> d; at ($o) uint8_be e; }",
+    );
+    ok("scheme A { array<uint8_be, ...> a; } scheme B { sized<A, 4> a; uint8_be b; }");
+    let message = "can never be read";
+    schema_error("scheme A { string_utf8<...> a; uint8_be b; }", message);
+    schema_error(
+        "scheme A { uint8_be n; if (n) { array<uint8_be, ...> a; } if (n == 2) { uint8_be b; } }",
+        message,
+    );
+    // Also through other schemes, in any order.
+    schema_error(
+        "scheme C { B b; uint8_be c; } scheme B { uint8_be n; A a; } scheme A { array<uint8_be, ...> a; }",
+        message,
+    );
+    schema_error(
+        "scheme A { array<uint8_be, ...> a; } scheme B { array<A, 2> a; }",
+        "elements of an array cannot reach",
+    );
+    schema_error("scheme A { array<array<bit3, 2>, ...> a; }", "needs a size");
+}
+
+#[test]
+fn until_needs_schemes() {
+    ok("enum T : uint8_be { END = 0 } scheme E { T t; } scheme A { array<E, until (t == T.END)> a; }");
+    let message = "must be schemes";
+    schema_error("scheme A { array<uint8_be, until (x == 0)> a; }", message);
+    schema_error(
+        "enum T : uint8_be { X = 0 } scheme A { array<T, until (x == 0)> a; }",
+        message,
+    );
+    schema_error("scheme A { array<E, until (x == 0)> a; }", "unknown type");
+    // Only the fields of the element count.
+    schema_error(
+        "scheme E { uint8_be x; } scheme A { uint8_be n; array<E, until (x == n)> a; }",
+        "no field `n`",
+    );
+    schema_error(
+        "scheme A { uint8_be x; array<A, until (x == 0)> a; }",
+        "always contains itself",
+    );
+    ok("scheme A { uint8_be n; sized<array<A, ...>, $n> a; }");
+    syntax(
+        "scheme A { string_utf8<until 1> a; }",
+        1,
+        30,
+        "expected `0`",
+    );
+}
+
+#[test]
+fn sized_is_the_type_of_a_field() {
+    schema_error(
+        "scheme A { array<sized<uint8_be, 2>, 3> a; }",
+        "cannot be the element",
+    );
+    schema_error(
+        "scheme A { sized<sized<uint8_be, 2>, 3> a; }",
+        "inside another",
+    );
+    schema_error("scheme A { sized<A, 3> a; }", "always contains itself");
+    ok(
+        "scheme H { uint8_be n; } scheme A { sized<H, 3> h; array<uint8_be, $h.n> a; }
+        A x = { h = { n = 1 }, a = [2] };",
+    );
+    syntax("scheme A { sized<uint8_be, ...> a; }", 1, 28, "expected");
+}
+
+#[test]
+fn constants_need_a_value() {
+    let schema = ok("scheme A { const uint8_be x = 1; uint8_be y = 1; }");
+    let constant = |name| schema.schemes["A"].field(name).unwrap().constant;
+    assert!(constant("x") && !constant("y"));
+    syntax(
+        "scheme A { const uint8_be x; }",
+        1,
+        28,
+        "value of the constant",
+    );
+    schema_error("scheme A { const uint8_be x = 256; }", "out of range");
+    schema_error("scheme A { const float32 x = 1; }", "a float cannot");
+    schema_error(
+        "scheme A { const array<uint8_be, 1> x = 1; }",
+        "only numbers",
+    );
+}
+
+#[test]
+fn offsets_and_byte_orders() {
+    let schema = ok("scheme A { uint8_be o; endian = le; at ($o * 2) uint16_dyn x; }");
+    let body = &schema.schemes["A"].body;
+    assert!(matches!(body.items[1], Item::Endian(Endian::Little)));
+    assert!(matches!(
+        body.field("x").unwrap().offset,
+        Some(Operand::Expression(_))
+    ));
+    schema_error(
+        "scheme A { at ($o) uint8_be x; uint8_be o; }",
+        "no field `o`",
+    );
+    syntax(
+        "scheme A { endian = dyn; uint8_be x; }",
+        1,
+        21,
+        "`le` or `be`",
+    );
+    schema_error("scheme A { at (0) A a; }", "always contains itself");
+}
+
+#[test]
+fn parameters() {
+    ok(
+        "enum E : uint8_be { X = 1 } scheme B(a, b) { if (a == E.X) { uint8_be c; } }
+        scheme A { E e; B($e, -1 - 2) b; array<B(1, 2), 3> bs; }",
+    );
+    schema_error("scheme B(a, a) { uint8_be c; }", "already defined");
+    schema_error("scheme B(a) { uint8_be a; }", "already defined");
+    schema_error(
+        "scheme B(a) { uint8_be c; } scheme A { B b; }",
+        "1 parameters, but 0",
+    );
+    schema_error(
+        "scheme A { uint8_be x; } scheme B { A(1) a; }",
+        "0 parameters, but 1",
+    );
+    schema_error(
+        "scheme B(a) { uint8_be c; } scheme A { float32 f; B($f) b; }",
+        "not an integer or an enum",
+    );
+    schema_error(
+        "scheme B(a) { uint8_be c; } scheme A { B(1) b; array<uint8_be, $b.a> x; }",
+        "no unconditional field `a`",
+    );
+    syntax("scheme B() { uint8_be c; }", 1, 10, "name of a parameter");
 }
