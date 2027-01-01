@@ -293,156 +293,68 @@ Player senior_guest = guest { age = 70 };
 
 The base instance must be defined earlier and must have the same scheme as the new instance.
 
-## 6. `binScheme_parser` Technical Specification
+## 6. Schema Model
 
-### 6.1. Overview
+Loading a `.binscheme` file produces the structure described in this chapter. It is language-neutral: every implementation must expose the same information in the same order, but may use its own naming and container types.
 
-The `binScheme_parser` is a Python library responsible for parsing `.binscheme` files into a structured, in-memory representation. This allows developers to programmatically inspect, analyze, or build tools around the schemas defined in `.binscheme` files, such as code generators or data validators. The API is designed to be intuitive and easily navigable.
+The Python form of this model is described in [python-api.md](python-api.md).
 
-The structure in 6.4 is a language-neutral model. Every implementation, such as the Python library or a native one, must expose the same information and the same order. The Python names and types shown here are the Python binding of that model; another language may use its own naming and container types.
+### 6.1. `SchemaCollection`
+The root of a loaded schema.
+- `schemes` (map of name to Scheme): Maps scheme names to schemes.
+- `enums` (map of name to Enum): Maps enum names to enums.
+- `instances` (map of name to Instance): Maps instance names to instances.
 
-### 6.2. Core API
-
-The primary entry point is the `load()` function, which takes a file path and returns a `SchemaCollection` object.
-
-```python
-import binscheme_parser
-
-# Load the .binscheme file into a navigable object structure
-schema_col = binscheme_parser.load('path/to/your/definitions.binscheme')
-```
-
-### 6.3. Navigating the Schema
-
-The returned `SchemaCollection` object provides dictionary-style access to all the definitions in the file.
-
-```python
-# Access a scheme by its name
-human_scheme = schema_col.schemes['Human']
-
-# Access a specific field within a scheme
-level_field = human_scheme.fields['level']
-
-# Access enums and instances similarly
-packet_type_enum = schema_col.enums['PacketType']
-```
-
-#### 6.3.1. Example: Parsing a Complex Scheme
-
-Let's assume we have a `network.binscheme` file:
-
-```
-// network.binscheme
-enum PacketType : uint8_be {
-    CHAT_MESSAGE = 1,
-    PLAYER_UPDATE = 2,
-}
-
-scheme Vec3 { float32 x; float32 y; float32 z; }
-
-scheme Packet {
-    uint32_be sequence_id;
-    PacketType type;
-
-    if (type == PacketType.CHAT_MESSAGE) {
-        uint8_be msg_len;
-        string_utf8<$msg_len> message;
-    } else if (type == PacketType.PLAYER_UPDATE) {
-        string_utf8<16> player_name;
-        Vec3 position;
-        uint8_be inventory_count;
-        array<uint32_be, $inventory_count> item_ids;
-    }
-}
-```
-
-The parser allows you to inspect this structure, including conditional blocks:
-
-```python
-import binscheme_parser
-
-net_schema = binscheme_parser.load('network.binscheme')
-packet = net_schema.schemes['Packet']
-
-# The body keeps declaration order: sequence_id, type, then the if/else chain
-conditional = packet.body[2]
-
-# Get the first branch (the 'if')
-if_block = conditional.branches[0]
-
-# The condition is an expression with a left operand, an operator and a right operand
-cond = if_block.condition
-print(f"Condition: {cond.left.path} {cond.op} {cond.right.path}")
-# Expected output: Condition: type == PacketType.CHAT_MESSAGE
-
-# Inspect fields inside the conditional block
-message_field = if_block.fields['message']
-
-# Check the dynamic size reference
-size_ref = message_field.type.size
-print(f"Message size depends on: {size_ref.path}") # Expected output: msg_len
-```
-
-### 6.4. Data Structure Reference
-
-The parser converts the `.binscheme` file into a tree of Python objects. The main classes are detailed below.
-
-#### `SchemaCollection`
-The root object returned by `load()`.
-- `schemes` (dict[str, Scheme]): A dictionary mapping scheme names to `Scheme` objects.
-- `enums` (dict[str, Enum]): A dictionary mapping enum names to `Enum` objects.
-- `instances` (dict[str, Instance]): A dictionary mapping instance names to `Instance` objects.
-
-#### `Scheme`
+### 6.2. `Scheme`
 Represents a single `scheme` definition.
-- `name` (str): The name of the scheme (e.g., "Player").
-- `body` (list[Field | Conditional]): Every field and `if` chain, in declaration order. This is the authoritative content of the scheme, and serialization follows it.
-- `fields` (dict[str, Field]): A lookup by name of the fields in `body` that are outside of any conditional. It is derived from `body`.
+- `name` (text): The name of the scheme (e.g., "Player").
+- `body` (ordered list of Field or Conditional): Every field and `if` chain, in declaration order. This is the authoritative content of the scheme, and serialization follows it.
+- `fields` (map of name to Field): A lookup by name of the fields in `body` that are outside of any conditional. It is derived from `body`.
 
-#### `Conditional`
+### 6.3. `Conditional`
 Represents one whole `if`/`else if`/`else` chain.
-- `branches` (list[ConditionalBlock]): The branches in order. At most one of them applies: the first whose condition is true, or the `else`.
+- `branches` (ordered list of ConditionalBlock): The branches in order. At most one of them applies: the first whose condition is true, or the `else`.
 
-#### `ConditionalBlock`
+### 6.4. `ConditionalBlock`
 Represents one `if`, `else if`, or `else` branch.
-- `condition` (Expression or None): The condition. For an `else` block, this is `None`.
-- `body` (list[Field | Conditional]): The content of the branch in declaration order, including nested conditionals.
-- `fields` (dict[str, Field]): A lookup by name of the fields directly in `body`.
+- `condition` (Expression or none): The condition. For an `else` block, it is absent.
+- `body` (ordered list of Field or Conditional): The content of the branch in declaration order, including nested conditionals.
+- `fields` (map of name to Field): A lookup by name of the fields directly in `body`.
 
 Field names must be unique within a scheme, except that different branches of the same chain may use the same name.
 
-#### `Expression`
+### 6.5. `Expression`
 Represents a binary operation in a condition.
 - `left`, `right`: An `Expression`, a `FieldReference`, an `EnumMemberReference`, or an integer.
-- `op` (str): The operator, such as `==` or `&&`.
+- `op` (text): The operator, such as `==` or `&&`.
 
-#### `Field`
+### 6.6. `Field`
 Represents a single field within a `Scheme` or `ConditionalBlock`.
-- `name` (str): The name of the field.
+- `name` (text): The name of the field.
 - `type` (Type): An object representing the field's type.
-- `default` (any, optional): The default value for the field, if provided.
+- `default` (value, optional): The default value for the field, if provided.
 
-#### `Enum`
+### 6.7. `Enum`
 Represents an `enum` definition.
-- `name` (str): The name of the enum.
+- `name` (text): The name of the enum.
 - `base_type` (IntegerType): The underlying integer type for the enum.
-- `values` (dict[str, int]): A dictionary mapping member names to their integer values.
+- `values` (map of name to integer): Maps member names to their integer values.
 
-#### `Instance`
+### 6.8. `Instance`
 Represents a data `instance` definition.
-- `name` (str): The name of the instance.
-- `scheme_name` (str): The name of the base scheme for this instance.
-- `values` (dict[str, any]): A dictionary of the explicitly set field values. For a derived instance, this is the base instance's values with the overrides applied.
+- `name` (text): The name of the instance.
+- `scheme_name` (text): The name of the base scheme for this instance.
+- `values` (map of name to value): A map of the explicitly set field values. For a derived instance, this is the base instance's values with the overrides applied.
 
-#### Type and Reference Objects
+### 6.9. Type and Reference Objects
 - **`IntegerType(Type)`**: `bits`, `signed`, `endian`
 - **`FloatType(Type)`**: `bits`, `endian`
 - **`BitType(Type)`**: `bits`
 - **`SchemeType(Type)`**: Represents a field whose type is another scheme.
 - **`EnumType(Type)`**: Represents a field whose type is an enum.
-- **`ArrayType(Type)`**: `element_type`, `size` (which is an `int` or `FieldReference`).
-- **`StringType(Type)`**: `encoding`, `size` (which is an `int` or `FieldReference`).
+- **`ArrayType(Type)`**: `element_type`, `size` (which is an integer or `FieldReference`).
+- **`StringType(Type)`**: `encoding`, `size` (which is an integer or `FieldReference`).
 - **`FieldReference`**: Represents a reference to another field (e.g., `$list_size`).
-  - `path` (str): The path to the referenced field (e.g., "list_size" or "header.length").
+  - `path` (text): The path to the referenced field (e.g., "list_size" or "header.length").
 - **`EnumMemberReference`**: Represents a reference to a member of an enum (e.g., `PacketType.CHAT_MESSAGE`).
-  - `path` (str): The full path to the enum member.
+  - `path` (text): The full path to the enum member.

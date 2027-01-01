@@ -7,8 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-These entries change the language specification (`Prd/prd.md`) only. The parser
-does not implement them yet.
+These entries change the language specification (`docs/spec.md`) and the docs only.
+The parser does not implement the spec changes yet.
 
 ### Added
 
@@ -25,6 +25,8 @@ does not implement them yet.
 
 ### Changed
 
+- The specification moved from `Prd/prd.md` to `docs/spec.md`, and its Python part to
+  `docs/python-api.md`. The README links to both.
 - Spec: the schema model is language-neutral and keeps declaration order in `body`.
   `Conditional` entries in `body` replace `Scheme.conditional_blocks`.
 - Spec: a derived instance names its scheme: `Player p2 = p1 { ... };`.
