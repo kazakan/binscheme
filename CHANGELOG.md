@@ -7,14 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-The `Spec:` entries change the language specification (`docs/spec.md`). The parser
-implements them, except the rules for reading and writing binary data.
+The `Spec:` entries change the language specification (`docs/spec.md`), which the
+parser and the codec implement.
 
 ### Added
 
 - `binscheme-core`, a Rust crate that loads `.binscheme` files and their imports into
   the ordered schema model of the spec and checks the schema rules. Errors carry the
   file, line and column.
+- `SchemaCollection.codec()` returns a codec that turns dictionaries into binary data
+  (`encode()`) and back (`decode()`, and `decode_prefix()` for packets that follow each
+  other). `max_depth` and `max_empty_elements` set its limits.
+- `CodecError` with the `message`, the `path` of the field and the `offset` in the input.
+- `EnumValue`, the `int` that an enum member decodes to.
+- `binscheme_core::Codec`, the same codec for Rust programs.
+- Type hints for the whole Python package (`py.typed`).
 - `loads()` parses a schema from a string.
 - `import` loads the imported files; it was ignored before.
 - `SchemaError` with `message`, `file`, `line` and `column`, instead of Lark exceptions.

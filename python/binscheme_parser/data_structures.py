@@ -3,6 +3,8 @@
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, Optional, Union
 
+from ._core import Codec, Schema
+
 
 @dataclass
 class Type:
@@ -139,3 +141,24 @@ class SchemaCollection:
     schemes: Dict[str, Scheme] = field(default_factory=dict)
     enums: Dict[str, Enum] = field(default_factory=dict)
     instances: Dict[str, Instance] = field(default_factory=dict)
+    _core: Optional[Schema] = field(default=None, repr=False, compare=False)
+
+    def codec(
+        self, scheme: str, *, max_depth: int = 64, max_empty_elements: int = 65536
+    ) -> Codec:
+        """Returns a codec that reads and writes the binary form of a scheme.
+
+        max_depth limits how deeply schemes are nested. Nesting that is too deep for the
+        stack is an error whatever max_depth is. max_empty_elements limits the
+        length of arrays whose elements can take zero bytes.
+
+        The codec follows the schema as it was loaded, not later changes to these
+        objects. Raises KeyError when there is no such scheme.
+        """
+        if self._core is None:
+            raise ValueError("only a schema that load() or loads() returned has codecs")
+        return self._core.codec(scheme, max_depth, max_empty_elements)
+
+    def __getstate__(self):
+        # The compiled schema cannot be copied or pickled.
+        return {**self.__dict__, "_core": None}

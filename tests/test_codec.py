@@ -1,0 +1,195 @@
+"""Codecs on Python objects. The binary format is tested in crates/binscheme-core."""
+
+import copy
+import json
+import pickle
+import struct
+import threading
+from pathlib import Path
+
+import pytest
+
+from binscheme_parser import CodecError, EnumValue, load, loads
+from binscheme_parser import data_structures as ds
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+@pytest.fixture(scope="module")
+def network():
+    return load(FIXTURES / "network.binscheme")
+
+
+def test_network_packets(network):
+    packet = network.codec("Packet")
+    chat = {"sequence_id": 7, "type": 1, "message": "안녕"}
+    data = struct.pack(">IBB", 7, 1, 6) + "안녕".encode()
+    assert packet.encode(chat) == data
+    assert packet.decode(data) == {**chat, "msg_len": 6}
+    assert list(packet.decode(data)) == ["sequence_id", "type", "msg_len", "message"]
+
+    update = {
+        "sequence_id": 2**32 - 1,
+        "type": ds.EnumMemberReference("PacketType.PLAYER_UPDATE"),
+        "player_name": "dododo",
+        "position": {"x": 1.0, "y": 2.5, "z": -3},
+        "item_ids": [1, 2, 3],
+    }
+    data = struct.pack(">IB16s3fB3I", 2**32 - 1, 2, b"dododo", 1, 2.5, -3, 3, 1, 2, 3)
+    assert packet.encode(update) == data
+    decoded = packet.decode(data)
+    assert decoded == {**update, "type": 2, "inventory_count": 3}
+    assert packet.encode(decoded) == data
+
+
+def test_enum_values(network):
+    packet = network.codec("Packet")
+    kind = packet.decode(struct.pack(">IBB", 0, 1, 0))["type"]
+    assert kind == 1 and isinstance(kind, EnumValue)
+    assert (kind.path, kind.name, str(kind)) == (
+        "PacketType.CHAT_MESSAGE", "CHAT_MESSAGE", "PacketType.CHAT_MESSAGE",
+    )
+    assert repr(kind) == "<PacketType.CHAT_MESSAGE: 1>"
+    assert json.dumps(kind) == "1"
+    for other in (pickle.loads(pickle.dumps(kind)), copy.deepcopy(kind)):
+        assert (other, other.path) == (kind, kind.path)
+    unknown = packet.decode(struct.pack(">IB", 0, 200))["type"]
+    assert type(unknown) is int and unknown == 200
+
+
+def test_arrays():
+    codec = loads(
+        "scheme S { uint8_be n; array<uint8_le, $n> raw; array<int8_be, 2> small;"
+        " array<int32_le, 2> wide; array<uint64_be, 1> big; }"
+    ).codec("S")
+    value = {"raw": b"\x00\xff", "small": [-1, 127], "wide": [-(2**31), 5], "big": [2**64 - 1]}
+    data = b"\x02\x00\xff\xff\x7f" + struct.pack("<2i", -(2**31), 5) + b"\xff" * 8
+    assert codec.decode(data) == {"n": 2, **value}
+    for raw in (b"\x00\xff", bytearray(b"\x00\xff"), [0, 255], (0, 255)):
+        assert codec.encode({**value, "raw": raw}) == data
+
+
+def test_input_types(network):
+    packet = network.codec("Packet")
+    data = struct.pack(">IB", 1, 9)
+    expected = packet.decode(data)
+    assert packet.decode(bytearray(data)) == expected
+    assert packet.decode(memoryview(b"xx" + data)[2:]) == expected
+    with pytest.raises(TypeError, match="not str"):
+        packet.decode("text")
+
+
+def test_consecutive_packets(network):
+    packet = network.codec("Packet")
+    packets = [{"sequence_id": i, "type": 1, "message": "m" * i} for i in range(4)]
+    stream = b"".join(map(packet.encode, packets))
+    offset, found = 0, []
+    while offset < len(stream):
+        value, offset = packet.decode_prefix(stream, offset)
+        found.append(value["message"])
+    assert found == ["", "m", "mm", "mmm"]
+    with pytest.raises(CodecError) as caught:
+        packet.decode_prefix(stream[:-1], len(stream) - 9)
+    assert caught.value.offset == len(stream) - 3
+    with pytest.raises(ValueError):
+        packet.decode_prefix(stream, len(stream) + 1)
+
+
+def test_instances():
+    schema = load(FIXTURES / "complex.binscheme")
+    instance = schema.instances["complex_instance"]
+    data = schema.codec(instance.scheme_name).encode(instance.values)
+    assert data == b"\x02\x01\x02\x00\x03\x04\x00"
+
+
+@pytest.mark.parametrize(
+    "change, path, message",
+    [
+        ({"sequence_id": "1"}, "sequence_id", "expected an integer, not str"),
+        ({"sequence_id": 1.5}, "sequence_id", "expected an integer, not float"),
+        ({"sequence_id": -1}, "sequence_id", "-1 is out of range (0 to 4294967295)"),
+        ({"sequence_id": 2**200}, "sequence_id", "the integer is out of range"),
+        ({"type": ds.EnumMemberReference("Other.X")}, "type", "not in this enum"),
+        ({"position": []}, "position", "expected a dict with the fields of a scheme, not list"),
+        ({"position": {"x": 1, "y": 2}}, "position.z", "a value is missing"),
+        ({"item_ids": [1, None]}, "item_ids[1]", "expected an integer, not NoneType"),
+        ({"item_ids": "12"}, "item_ids", "expected a list, not str"),
+        ({"inventory_count": 3}, "item_ids", "has 1 elements, but `inventory_count` is 3"),
+        ({"player_name": b"x"}, "player_name", "expected a str, not bytes"),
+        ({"message": "x"}, "message", "must not be set"),
+        ({"nope": 1}, "nope", "scheme `Packet` has no such field"),
+        ({5: 1}, "5", "scheme `Packet` has no such field"),
+    ],
+)
+def test_encode_errors(network, change, path, message):
+    value = {
+        "type": 2,
+        "player_name": "a",
+        "position": {"x": 1, "y": 2, "z": 3},
+        "item_ids": [1],
+    }
+    packet = network.codec("Packet")
+    packet.encode(value)
+    with pytest.raises(CodecError) as caught:
+        packet.encode({**value, **change})
+    assert caught.value.path == path
+    assert message in caught.value.message
+    assert caught.value.offset is None
+
+
+def test_decode_errors(network):
+    with pytest.raises(CodecError) as caught:
+        network.codec("Packet").decode(struct.pack(">IBB", 0, 1, 5) + b"abc")
+    error = caught.value
+    assert (error.path, error.offset) == ("message", 6)
+    assert str(error) == "message: needs 5 bytes, but only 3 are left (at byte 6)"
+    assert str(pickle.loads(pickle.dumps(error))) == str(error)
+
+
+def test_limits():
+    schema = loads("scheme S { uint8_be more; if (more == 1) { S next; } }")
+    nested = b"\x01" * 64 + b"\x00"
+    with pytest.raises(CodecError, match="64 levels"):
+        schema.codec("S").decode(nested)
+    deeper = schema.codec("S", max_depth=65)
+    assert deeper.encode(deeper.decode(nested)) == nested
+
+    cycle = {"more": 1}
+    cycle["next"] = cycle
+    with pytest.raises(CodecError, match="64 levels"):
+        schema.codec("S").encode(cycle)
+
+
+def test_deep_nesting_does_not_overflow_a_small_stack():
+    codec = loads(
+        "scheme S { uint8_be more; if (more == 1) { array<array<S, 1>, 1> next; } }"
+    ).codec("S", max_depth=100_000)
+    value = {"more": 0}
+    for _ in range(5_000):
+        value = {"more": 1, "next": [[value]]}
+    calls = [lambda: codec.decode(b"\x01" * 5_000 + b"\x00"), lambda: codec.encode(value)]
+    messages = []
+
+    def run():
+        for call in calls:
+            with pytest.raises(CodecError) as caught:
+                call()
+            messages.append(caught.value.message)
+
+    previous = threading.stack_size(512 * 1024)
+    try:
+        thread = threading.Thread(target=run)
+        thread.start()
+        thread.join()
+    finally:
+        threading.stack_size(previous)
+    assert messages == ["schemes and arrays are nested too deeply for the stack"] * 2
+
+
+def test_schemas_without_a_codec(network):
+    with pytest.raises(KeyError):
+        network.codec("Nope")
+    copied = copy.deepcopy(network)
+    assert copied == network
+    with pytest.raises(ValueError, match="load"):
+        copied.codec("Packet")
