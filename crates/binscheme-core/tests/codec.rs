@@ -848,6 +848,67 @@ fn sizes_in_a_branch_that_depends_on_a_size() {
     );
 }
 
+/// Schemes with only such sizes are written in a faster way, unless the sizes depend on
+/// the branch.
+#[test]
+fn plain_sizes_in_branches() {
+    let sizes_differ = codec(
+        "scheme S { uint8_be a; uint8_be n;
+                    if (a) { string_utf8<$n> t; } else { string_utf8<3> t; } }",
+        "S",
+    );
+    let value = |a| fields([("a", int(a)), ("t", text("hi"))]);
+    assert_eq!(sizes_differ.encode(&value(1)).unwrap(), b"\x01\x02hi");
+    assert_eq!(sizes_differ.encode(&value(0)).unwrap(), b"\x00\x00hi\0");
+
+    let has_default = codec(
+        "scheme S { uint8_be a; uint8_be n; if (a) { string_utf8<$n> t = \"abc\"; } }",
+        "S",
+    );
+    let encode = |a| has_default.encode(&fields([("a", int(a))])).unwrap();
+    assert_eq!(encode(1), b"\x01\x03abc");
+    assert_eq!(encode(0), b"\x00\x00");
+
+    let header = codec(
+        "scheme H { uint8_be n; uint8_be m; }
+         scheme S { H h; if (h.m > 1) { string_utf8<$h.n> t; } }",
+        "S",
+    );
+    let value = |h| fields([("h", h), ("t", text("hi"))]);
+    let given = header.encode(&value(scheme([("m", int(2))])));
+    assert_eq!(given.unwrap(), b"\x02\x02hi");
+    let wrong = header.encode(&value(scheme([("n", int(1)), ("m", int(2))])));
+    error(wrong, "t", "has 2 bytes, but `h.n` is 1");
+    let inactive = header.encode(&value(scheme([("m", int(1))])));
+    error(inactive, "t", "must not be set");
+
+    // The inner scheme has to know the value that the caller gives.
+    let inner_looks_ahead = codec(
+        "scheme H { uint8_be n; sized<I, $n + 1> i; } scheme I { string_utf8<2> t; }
+         scheme S { H h; array<uint8_be, $h.n> d; }",
+        "S",
+    );
+    let h = scheme([("i", scheme([("t", text("hi"))]))]);
+    let value = fields([("h", h), ("d", Value::Bytes(vec![7]))]);
+    assert_eq!(inner_looks_ahead.encode(&value).unwrap(), b"\x01hi\x07");
+}
+
+#[test]
+fn columns_for_a_scheme_and_its_fields() {
+    let codec = codec(
+        "scheme H { bit3 a; bit5 n; } scheme S { H h; string_utf8<$h.n> t; }",
+        "S",
+    );
+    let columns = codec.decode_columns(b"\x22hi\x01x", &["h.n", "t", "h", "h.n", "t"]);
+    let columns = columns.unwrap();
+    let header = |a, n| Some(scheme([("a", int(a)), ("n", int(n))]));
+    assert_eq!(columns[0], [Some(int(2)), Some(int(1))]);
+    assert_eq!(columns[1], [Some(text("hi")), Some(text("x"))]);
+    assert_eq!(columns[2], [header(1, 2), header(0, 1)]);
+    assert_eq!(columns[3], columns[0]);
+    assert_eq!(columns[4], columns[1]);
+}
+
 #[test]
 fn rest_of_the_data() {
     let codec = codec(

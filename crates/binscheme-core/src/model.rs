@@ -207,6 +207,7 @@ impl Operator {
     }
 
     /// Comparisons and logical operators give 1 or 0, and any other value than 0 is true.
+    #[inline]
     pub(crate) fn apply(self, left: i128, right: i128) -> Result<i128, &'static str> {
         let result = match self {
             Self::Or => i128::from(left != 0 || right != 0),
