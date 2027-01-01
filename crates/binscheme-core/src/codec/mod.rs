@@ -16,7 +16,7 @@ use std::fmt;
 use std::sync::Arc;
 
 pub use decode::Builder;
-pub use encode::Source;
+pub use encode::{each, Source};
 pub use partial::{Columns, View};
 pub use plan::{EnumId, NameId, Program};
 

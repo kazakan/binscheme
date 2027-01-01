@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use binscheme_core::codec::{Builder, EnumId, Failure, NameId, Source, View};
+use binscheme_core::codec::{each, Builder, EnumId, Failure, NameId, Source, View};
 use binscheme_core::{Codec, CodecError, Limits, Program, SchemaCollection};
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -486,6 +486,40 @@ impl<'py> Source for Objects<'_, 'py> {
         match value.cast::<PyTuple>() {
             Ok(tuple) => Ok(tuple.iter().collect()),
             Err(_) => expected("a list", value),
+        }
+    }
+
+    fn list_len(&self, value: &Object<'py>) -> Result<usize, Problem> {
+        if let Ok(list) = value.cast::<PyList>() {
+            return Ok(list.len());
+        }
+        match value.cast::<PyTuple>() {
+            Ok(tuple) => Ok(tuple.len()),
+            Err(_) => expected("a list", value),
+        }
+    }
+
+    fn integers(
+        &self,
+        value: &Object<'py>,
+        mut write: impl FnMut(i128) -> Result<(), Problem>,
+    ) -> Result<(), Problem> {
+        match value.cast::<PyList>() {
+            Ok(list) => each(list, |item| write(Source::integer(self, &item)?)),
+            Err(_) => each(self.list(value)?, |item| {
+                write(Source::integer(self, &item)?)
+            }),
+        }
+    }
+
+    fn floats(
+        &self,
+        value: &Object<'py>,
+        mut write: impl FnMut(f64) -> Result<(), Problem>,
+    ) -> Result<(), Problem> {
+        match value.cast::<PyList>() {
+            Ok(list) => each(list, |item| write(Source::float(self, &item)?)),
+            Err(_) => each(self.list(value)?, |item| write(Source::float(self, &item)?)),
         }
     }
 }

@@ -1389,3 +1389,36 @@ fn random_input() {
         assert!(read > 1000, "only {read} inputs were valid");
     }
 }
+
+#[test]
+fn arrays_of_numbers() {
+    let source = "scheme A { uint8_be little; if (little) { endian = le; } else { endian = be; }
+                  array<uint24_dyn, 2> a; array<int16_le, 2> b; array<float32_dyn, 1> c; }
+                  scheme B { array<uint16_dyn, ...> a; }";
+    let integers =
+        |values: &[i128]| Value::Array(values.iter().map(|&value| Value::Integer(value)).collect());
+    let value = |little, a: &[i128]| {
+        vec![
+            ("little".to_string(), Value::Integer(little)),
+            ("a".to_string(), integers(a)),
+            ("b".to_string(), integers(&[-2, 1])),
+            ("c".to_string(), Value::Array(vec![Value::Float(1.0)])),
+        ]
+    };
+    let a = codec(source, "A");
+    let big = [0, 0, 0, 1, 2, 3, 4, 0xFE, 0xFF, 1, 0, 0x3F, 0x80, 0, 0];
+    let little = [1, 1, 0, 0, 4, 3, 2, 0xFE, 0xFF, 1, 0, 0, 0, 0x80, 0x3F];
+    assert_eq!(a.encode(&value(0, &[1, 0x020304])).unwrap(), big);
+    assert_eq!(a.encode(&value(1, &[1, 0x020304])).unwrap(), little);
+    let error = a.encode(&value(0, &[1, 1 << 24])).unwrap_err();
+    assert_eq!(error.path(), "a[1]");
+    let error = a.encode(&value(0, &[1])).unwrap_err();
+    assert_eq!(error.message(), "has 1 elements, but needs 2");
+
+    let b = codec(source, "B");
+    let field = |values: &[i128]| vec![("a".to_string(), integers(values))];
+    let error = b.encode(&field(&[1])).unwrap_err();
+    assert_eq!(error.path(), "a[0]");
+    assert!(error.message().contains("byte order"), "{error}");
+    assert!(b.encode(&field(&[])).unwrap().is_empty());
+}

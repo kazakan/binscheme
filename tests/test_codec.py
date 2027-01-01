@@ -331,3 +331,67 @@ def test_overlap_limit():
     with pytest.raises(CodecError, match="8 times"):
         schema.codec("S").decode(data)
     assert len(schema.codec("S", max_overlap=9).decode(data)["ps"]) == 9
+
+
+NUMBER_TYPES = {
+    "int8_be": "b",
+    "uint16_be": "H",
+    "int16_le": "h",
+    "uint32_le": "I",
+    "int32_be": "i",
+    "uint64_be": "Q",
+    "int64_le": "q",
+    "float32_be": "f",
+    "float32_le": "f",
+    "float64_be": "d",
+    "float64_le": "d",
+}
+
+
+@pytest.mark.parametrize("name", NUMBER_TYPES)
+def test_number_arrays_match_struct(name):
+    code = NUMBER_TYPES[name]
+    order = "<" if name.endswith("_le") else ">"
+    if code in "fd":
+        values = [0.0, -0.0, 1.5, -2.25, 7, float("inf"), 1e-40]
+    else:
+        bits = 8 * struct.calcsize("=" + code)
+        low = -(1 << bits - 1) if code.islower() else 0
+        high = low + (1 << bits) - 1
+        values = [low, 0, 1, True, high]
+    codec = loads(f"scheme A {{ uint8_be n; array<{name}, $n> x; }}").codec("A")
+    expected = bytes([len(values)]) + struct.pack(f"{order}{len(values)}{code}", *values)
+    assert codec.encode({"x": values}) == expected
+    assert codec.encode({"x": tuple(values)}) == expected
+    assert codec.encode({"x": []}) == b"\0"
+
+
+@pytest.mark.parametrize(
+    "type_name, values, path, message",
+    [
+        ("uint16_be", [1, 65536], "x[1]", "65536 is out of range (0 to 65535)"),
+        ("uint16_be", [1, 2, "3"], "x[2]", "expected an integer, not str"),
+        ("uint16_be", [2**200], "x[0]", "the integer is out of range"),
+        ("float32_be", [1.0, 1e39], "x[1]", "is out of range for a 32-bit float"),
+        ("float32_be", [None], "x[0]", "expected a number, not NoneType"),
+        ("uint16_be", 5, "x", "expected a list, not int"),
+    ],
+)
+def test_number_array_errors(type_name, values, path, message):
+    codec = loads(f"scheme A {{ array<{type_name}, ...> x; }}").codec("A")
+    with pytest.raises(CodecError) as error:
+        codec.encode({"x": values})
+    assert error.value.path == path
+    assert message in error.value.message
+
+
+def test_list_that_shrinks_while_it_is_written():
+    class Clearing:
+        def __index__(self):
+            values.clear()
+            return 1
+
+    codec = loads("scheme A { uint8_be n; array<uint16_be, $n> x; }").codec("A")
+    values = [Clearing(), 2, 3]
+    with pytest.raises(CodecError, match="changed while it was written"):
+        codec.encode({"x": values})
