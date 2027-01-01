@@ -315,6 +315,8 @@ pub enum Value {
     String(String),
     EnumMember(EnumMemberReference),
     Array(Vec<Value>),
+    /// An array of unsigned 8-bit integers, as the decoder returns it.
+    Bytes(Vec<u8>),
     Scheme(Vec<(String, Value)>),
 }
 

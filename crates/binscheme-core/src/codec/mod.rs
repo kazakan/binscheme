@@ -1,0 +1,247 @@
+//! Reading and writing the binary form of schemes.
+//!
+//! A [`Program`] is a schema compiled for this purpose, and a [`Codec`] runs it for
+//! one scheme. [`Codec::decode`] and [`Codec::encode`] work with [`Value`]. A language
+//! binding can implement [`Builder`] and [`Source`] to work with its own objects
+//! without a detour through `Value`.
+
+mod decode;
+mod encode;
+mod plan;
+mod value;
+
+use std::fmt;
+use std::sync::Arc;
+
+pub use decode::Builder;
+pub use encode::Source;
+pub use plan::{EnumId, NameId, Program};
+
+use crate::model::Value;
+use value::Values;
+
+/// What a codec accepts, so that a small input cannot use up the stack or the memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// How deeply schemes may be nested. The outermost scheme is level 1. Nesting that
+    /// would take up too much of the stack is an error whatever the limit is.
+    pub max_depth: usize,
+    /// How many elements an array may have when an element can take zero bytes.
+    pub max_empty_elements: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_depth: 64,
+            max_empty_elements: 65536,
+        }
+    }
+}
+
+/// Why a value could not be read or written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodecError {
+    message: String,
+    path: String,
+    offset: Option<usize>,
+}
+
+impl CodecError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            path: String::new(),
+            offset: None,
+        }
+    }
+
+    fn at(mut self, offset: usize) -> Self {
+        self.offset = Some(offset);
+        self
+    }
+
+    /// Adds to the offset, for input that is a part of something larger.
+    pub fn moved(mut self, by: usize) -> Self {
+        self.offset = self.offset.map(|offset| offset + by);
+        self
+    }
+
+    /// The description, without the path and the offset.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The field with the problem, such as `items[3].name`. Empty for the whole scheme.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The position in the input, when reading.
+    pub fn offset(&self) -> Option<usize> {
+        self.offset
+    }
+}
+
+impl fmt::Display for CodecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.path.is_empty() {
+            write!(f, "{}: ", self.path)?;
+        }
+        f.write_str(&self.message)?;
+        if let Some(offset) = self.offset {
+            write!(f, " (at byte {offset})")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for CodecError {}
+
+/// The error type of a [`Builder`] or a [`Source`].
+pub trait Failure: From<CodecError> {
+    /// The codec error to add a path to, unless this is an error of the host language.
+    fn codec_error(&mut self) -> Option<&mut CodecError>;
+}
+
+impl Failure for CodecError {
+    fn codec_error(&mut self) -> Option<&mut CodecError> {
+        Some(self)
+    }
+}
+
+fn in_field<E: Failure>(mut error: E, name: &str) -> E {
+    if let Some(e) = error.codec_error() {
+        let separator = match e.path.as_bytes().first() {
+            None | Some(b'[') => "",
+            Some(_) => ".",
+        };
+        e.path = format!("{name}{separator}{}", e.path);
+    }
+    error
+}
+
+fn in_element<E: Failure>(mut error: E, index: usize) -> E {
+    if let Some(e) = error.codec_error() {
+        let separator = match e.path.as_bytes().first() {
+            None | Some(b'[') => "",
+            Some(_) => ".",
+        };
+        e.path = format!("[{index}]{separator}{}", e.path);
+    }
+    error
+}
+
+/// Stops a recursion before it overflows the stack. The stack that schemes and arrays
+/// take up depends on the schema, so a limit on the depth alone is not enough.
+#[derive(Clone, Copy)]
+struct StackGuard {
+    start: usize,
+}
+
+impl StackGuard {
+    /// Threads have at least 512 KiB on the common platforms. Without optimizations,
+    /// a level takes up several times as much; Rust threads have 2 MiB.
+    const MAX_BYTES: usize = if cfg!(debug_assertions) {
+        1024 * 1024
+    } else {
+        320 * 1024
+    };
+
+    fn new() -> Self {
+        Self {
+            start: Self::position(),
+        }
+    }
+
+    #[inline(always)]
+    fn position() -> usize {
+        let marker = 0_u8;
+        std::ptr::from_ref(std::hint::black_box(&marker)) as usize
+    }
+
+    fn check(self) -> Result<(), CodecError> {
+        if Self::position().abs_diff(self.start) > Self::MAX_BYTES {
+            return Err(CodecError::new(
+                "schemes and arrays are nested too deeply for the stack",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Reads and writes the binary form of one scheme.
+#[derive(Debug, Clone)]
+pub struct Codec {
+    program: Arc<Program>,
+    root: usize,
+    limits: Limits,
+}
+
+impl Codec {
+    /// Makes a codec with the default limits. `None` when there is no such scheme.
+    pub fn new(program: Arc<Program>, scheme: &str) -> Option<Self> {
+        let root = program.scheme(scheme)?;
+        Some(Self {
+            program,
+            root,
+            limits: Limits::default(),
+        })
+    }
+
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn program(&self) -> &Program {
+        &self.program
+    }
+
+    /// Reads a value that takes up all of `data`.
+    pub fn decode(&self, data: &[u8]) -> Result<Vec<(String, Value)>, CodecError> {
+        self.decode_with(data, &Values(&self.program))
+            .map(value::fields)
+    }
+
+    /// Reads a value at the start of `data`, and returns how many bytes it takes.
+    pub fn decode_prefix(&self, data: &[u8]) -> Result<(Vec<(String, Value)>, usize), CodecError> {
+        let (value, end) = self.decode_prefix_with(data, &Values(&self.program))?;
+        Ok((value::fields(value), end))
+    }
+
+    /// Writes the fields of the scheme. Integers that are left out get their default
+    /// value, and sizes are computed.
+    pub fn encode(&self, fields: &[(String, Value)]) -> Result<Vec<u8>, CodecError> {
+        let value = value::Given::Fields(fields);
+        self.encode_with(&value, &Values(&self.program))
+    }
+
+    /// Like [`decode`](Self::decode), for the values of a [`Builder`].
+    pub fn decode_with<B: Builder>(&self, data: &[u8], builder: &B) -> Result<B::Value, B::Error> {
+        let (value, end) = self.decode_prefix_with(data, builder)?;
+        if end < data.len() {
+            let message = format!("{} bytes are left after the value", data.len() - end);
+            return Err(CodecError::new(message).at(end).into());
+        }
+        Ok(value)
+    }
+
+    /// Like [`decode_prefix`](Self::decode_prefix), for the values of a [`Builder`].
+    pub fn decode_prefix_with<B: Builder>(
+        &self,
+        data: &[u8],
+        builder: &B,
+    ) -> Result<(B::Value, usize), B::Error> {
+        decode::run(&self.program, self.root, self.limits, data, builder)
+    }
+
+    /// Like [`encode`](Self::encode), for the values of a [`Source`].
+    pub fn encode_with<S: Source>(
+        &self,
+        value: &S::Value,
+        source: &S,
+    ) -> Result<Vec<u8>, S::Error> {
+        encode::run(&self.program, self.root, self.limits, value, source)
+    }
+}
