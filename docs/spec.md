@@ -155,6 +155,10 @@ scheme Player {
 };
 ```
 
+A scheme may contain itself, directly or through other schemes, only if every such path passes through a dynamic-size array or a conditional block. Any other recursion could never end and is a schema error.
+
+When reading and writing, an implementation must limit how deeply schemes are nested and report an error beyond the limit. The default limit is 64, and the caller may change it.
+
 #### 4.3.2. Array
 A fixed-size or dynamically-sized list of elements.
 `array<TYPE, (SIZE | $FIELD_REF)>`
@@ -177,6 +181,10 @@ scheme NameList {
     array<string_utf8<16>, $name_count> names; // Array of strings
 };
 ```
+
+When reading, an implementation must not trust the element count before checking it:
+*   If every element takes at least one byte, a count that needs more bytes than remain in the input is an error, reported before memory is reserved for the elements.
+*   If an element can take zero bytes, for example a scheme whose fields are all conditional, the input size does not bound the count. A count above a limit is an error. The default limit is 65536, and the caller may change it.
 
 #### 4.3.3. String Types
 A sequence of characters. The size parameter indicates the number of bytes.
@@ -234,6 +242,8 @@ Precedence follows C. From the tightest to the loosest:
 Operators of the same precedence group from left to right. For example, `a == 1 || a == 2 && b == 3` means `a == 1 || (a == 2 && b == 3)`.
 
 An `else if` or `else` belongs to the `if` chain immediately before it, with no field in between. An `else` without such an `if` is an error. Each new `if` starts a new, independent chain. Conditional blocks may be nested, and fields may follow a conditional block.
+
+Integers are compared by their mathematical value, whatever their types. There is no C-style conversion between signed and unsigned: an `int64_be` field holding `-1` is less than every `uint64_be` value.
 
 A condition may refer only to fields serialized before it. Fields of nested schemes and enum members are both written with `.`; the name before the first `.` is looked up as a field first, then as an enum.
 

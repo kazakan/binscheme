@@ -22,6 +22,9 @@ The parser does not implement the spec changes yet.
   refers to a field of a nested scheme.
 - Spec: enum values that match no member are kept as integers.
 - Spec: precedence of condition operators and which `if` an `else` belongs to.
+- Spec: integers in conditions are compared by mathematical value.
+- Spec: which recursive schemes are allowed, and limits on nesting depth and on
+  arrays whose elements can be empty.
 
 ### Changed
 
