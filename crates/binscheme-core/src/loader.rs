@@ -84,8 +84,11 @@ fn identify(path: &Path) -> Result<PathBuf> {
     fs::canonicalize(path).map_err(|e| cannot_read(path, e))
 }
 
-fn cannot_read(path: &Path, error: impl std::fmt::Display) -> Error {
-    Error::io(format!("cannot read \"{}\": {error}", path.display()))
+fn cannot_read(path: &Path, error: std::io::Error) -> Error {
+    Error::io(
+        error.kind(),
+        format!("cannot read \"{}\": {error}", path.display()),
+    )
 }
 
 fn open(path: &Path, seen: &mut HashMap<PathBuf, State>) -> Result<OpenFile> {

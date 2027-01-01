@@ -39,16 +39,17 @@ def test_packet_scheme(network_schema_collection):
     assert len(packet_scheme.fields) == 2
     assert "sequence_id" in packet_scheme.fields
     assert "type" in packet_scheme.fields
-    assert len(packet_scheme.conditional_blocks) == 2
+    assert [type(item) for item in packet_scheme.body] == [ds.Field, ds.Field, ds.Conditional]
+    assert len(packet_scheme.body[2].branches) == 2
 
 def test_conditional_blocks(network_schema_collection):
     packet_scheme = network_schema_collection.schemes["Packet"]
     
     # if block
-    if_block = packet_scheme.conditional_blocks[0]
+    if_block = packet_scheme.body[2].branches[0]
     assert if_block.condition is not None
-    left, op, right = if_block.condition
-    assert left == "type"
+    left, op, right = if_block.condition.left, if_block.condition.op, if_block.condition.right
+    assert left == ds.FieldReference("type")
     assert op == "=="
     assert isinstance(right, ds.EnumMemberReference)
     assert right.path == "PacketType.CHAT_MESSAGE"
@@ -60,10 +61,10 @@ def test_conditional_blocks(network_schema_collection):
     assert message_field.type.size.path == "msg_len"
 
     # else if block
-    else_if_block = packet_scheme.conditional_blocks[1]
+    else_if_block = packet_scheme.body[2].branches[1]
     assert else_if_block.condition is not None
-    left, op, right = else_if_block.condition
-    assert left == "type"
+    left, op, right = else_if_block.condition.left, else_if_block.condition.op, else_if_block.condition.right
+    assert left == ds.FieldReference("type")
     assert op == "=="
     assert isinstance(right, ds.EnumMemberReference)
     assert right.path == "PacketType.PLAYER_UPDATE"
@@ -77,19 +78,9 @@ def test_conditional_blocks(network_schema_collection):
     assert item_ids_field.type.size.path == "inventory_count"
 
 def test_field_iteration(network_schema_collection):
-    """Tests if we can iterate over all fields in a scheme, including conditionals."""
-    
-    # Add __iter__ to Scheme
-    def scheme_iter(self):
-        yield from self.fields.values()
-        for block in self.conditional_blocks:
-            yield from block.fields.values()
-    ds.Scheme.__iter__ = scheme_iter
-
+    """Iterates over all fields in a scheme, including conditionals."""
     packet_scheme = network_schema_collection.schemes["Packet"]
-    field_names = {field.name for field in packet_scheme}
-    expected_fields = {
-        "sequence_id", "type", "msg_len", "message", 
-        "player_name", "position", "inventory_count", "item_ids"
-    }
-    assert field_names == expected_fields
+    assert [field.name for field in packet_scheme.iter_fields()] == [
+        "sequence_id", "type", "msg_len", "message",
+        "player_name", "position", "inventory_count", "item_ids",
+    ]

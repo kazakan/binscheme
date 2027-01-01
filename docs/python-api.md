@@ -1,10 +1,8 @@
 # Python API
 
-`binscheme_parser` is a Python library that parses `.binscheme` files into a structured, in-memory representation. Use it to inspect or analyze schemas, or to build tools around them, such as code generators or data validators.
+`binscheme_parser` is a Python library that parses `.binscheme` files into a structured, in-memory representation. Parsing and checking are done by the Rust crate `binscheme-core`. Use it to inspect or analyze schemas, or to build tools around them, such as code generators or data validators.
 
 The language itself is described in [spec.md](spec.md).
-
-> **Status:** this page describes the target API. The current parser does not provide `body`, `Conditional`, `Expression`, `EnumType` or `FloatType.endian` yet.
 
 ## Loading a Schema
 
@@ -15,6 +13,23 @@ import binscheme_parser
 
 # Load the .binscheme file into a navigable object structure
 schema_col = binscheme_parser.load('path/to/your/definitions.binscheme')
+```
+
+`loads()` parses a string instead. The string cannot use `import`, because there is no file that the paths could be relative to.
+
+```python
+schema_col = binscheme_parser.loads('scheme Point { uint8_be x; uint8_be y; }')
+```
+
+### Errors
+
+A schema that breaks a rule of the specification raises `SchemaError`, a subclass of `ValueError`. Its `message`, `file`, `line` and `column` attributes describe the first problem; `file` is `None` for `loads()`. If the file passed to `load()` cannot be read, an `OSError` such as `FileNotFoundError` is raised.
+
+```python
+try:
+    binscheme_parser.load('broken.binscheme')
+except binscheme_parser.SchemaError as e:
+    print(e)  # broken.binscheme:3:5: unknown type `Foo`
 ```
 
 ## Navigating the Schema
@@ -88,6 +103,13 @@ size_ref = message_field.type.size
 print(f"Message size depends on: {size_ref.path}") # Expected output: msg_len
 ```
 
+`fields` does not contain the fields inside conditionals. To visit every field in declaration order, use `iter_fields()`, which schemes and conditional blocks both have:
+
+```python
+names = [field.name for field in packet.iter_fields()]
+# ['sequence_id', 'type', 'msg_len', 'message', 'player_name', ...]
+```
+
 ## Classes
 
 The classes are in `binscheme_parser.data_structures`. Their names and attributes are those of the [schema model](spec.md#6-schema-model), with these Python types:
@@ -99,3 +121,7 @@ The classes are in `binscheme_parser.data_structures`. Their names and attribute
 | map of name to X | `dict[str, X]` |
 | ordered list of X | `list[X]` |
 | none, or an absent value | `None` |
+
+Values are `int`, `float`, `str`, `EnumMemberReference`, `list` for an array and `dict` for a nested scheme. `true` and `false` are stored as `1` and `0`.
+
+`endian` is `"be"` or `"le"`. `encoding` is `"string_utf8"`, `"string_utf16_le"` or `"string_utf16_be"`.

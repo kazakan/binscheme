@@ -1,0 +1,206 @@
+//! Python binding of `binscheme-core`.
+//!
+//! The model classes are the dataclasses in `binscheme_parser.data_structures`; this
+//! module only builds them from the Rust model.
+
+use std::path::PathBuf;
+
+use binscheme_core::model::*;
+use binscheme_core::{Error, ErrorKind, SchemaCollection};
+use pyo3::exceptions::PyOSError;
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList};
+
+type Object<'py> = Bound<'py, PyAny>;
+
+#[pymodule]
+mod _core {
+    use super::*;
+
+    /// Loads a schema file and everything it imports.
+    #[pyfunction]
+    fn load(py: Python<'_>, path: PathBuf) -> PyResult<Object<'_>> {
+        convert(py, py.detach(|| binscheme_core::load(path)))
+    }
+
+    /// Parses a schema from a string.
+    #[pyfunction]
+    fn loads<'py>(py: Python<'py>, text: &str) -> PyResult<Object<'py>> {
+        convert(py, py.detach(|| binscheme_core::parse_str(text)))
+    }
+}
+
+fn convert(py: Python<'_>, result: Result<SchemaCollection, Error>) -> PyResult<Object<'_>> {
+    match result {
+        Ok(schema) => Builder {
+            classes: py.import("binscheme_parser.data_structures")?,
+        }
+        .schema(&schema),
+        Err(error) => Err(exception(py, &error)?),
+    }
+}
+
+fn exception(py: Python<'_>, error: &Error) -> PyResult<PyErr> {
+    // Without a position, the file that the caller named could not be read.
+    if error.kind() == ErrorKind::Io && error.line().is_none() {
+        return Ok(match error.io_kind() {
+            Some(kind) => std::io::Error::new(kind, error.message()).into(),
+            None => PyOSError::new_err(error.message().to_string()),
+        });
+    }
+    let file = error.file().map(|f| f.display().to_string());
+    let arguments = (error.message(), file, error.line(), error.column());
+    let class = py
+        .import("binscheme_parser.errors")?
+        .getattr("SchemaError")?;
+    Ok(PyErr::from_value(class.call1(arguments)?))
+}
+
+struct Builder<'py> {
+    classes: Bound<'py, PyModule>,
+}
+
+impl<'py> Builder<'py> {
+    fn py(&self) -> Python<'py> {
+        self.classes.py()
+    }
+
+    fn build(
+        &self,
+        class: &str,
+        arguments: impl pyo3::call::PyCallArgs<'py>,
+    ) -> PyResult<Object<'py>> {
+        self.classes.getattr(class)?.call1(arguments)
+    }
+
+    fn map<T: Named>(
+        &self,
+        items: &NamedMap<T>,
+        convert: impl Fn(&T) -> PyResult<Object<'py>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let map = PyDict::new(self.py());
+        for item in items {
+            map.set_item(item.name(), convert(item)?)?;
+        }
+        Ok(map)
+    }
+
+    fn list<T>(
+        &self,
+        items: &[T],
+        convert: impl Fn(&T) -> PyResult<Object<'py>>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let items = items.iter().map(convert).collect::<PyResult<Vec<_>>>()?;
+        PyList::new(self.py(), items)
+    }
+
+    fn schema(&self, schema: &SchemaCollection) -> PyResult<Object<'py>> {
+        let schemes = self.map(&schema.schemes, |s| {
+            self.build("Scheme", (&s.name, self.body(&s.body)?))
+        })?;
+        let enums = self.map(&schema.enums, |e| {
+            let values = self.map(&e.values, |m| self.integer(m.value))?;
+            self.build("Enum", (&e.name, self.integer_type(e.base_type)?, values))
+        })?;
+        let instances = self.map(&schema.instances, |i| {
+            self.build(
+                "Instance",
+                (&i.name, &i.scheme_name, self.values(&i.values)?),
+            )
+        })?;
+        self.build("SchemaCollection", (schemes, enums, instances))
+    }
+
+    fn body(&self, body: &Body) -> PyResult<Bound<'py, PyList>> {
+        self.list(&body.items, |item| match item {
+            Item::Field(field) => {
+                let default = field.default.as_ref().map(|v| self.value(v)).transpose()?;
+                self.build("Field", (&field.name, self.field_type(&field.ty)?, default))
+            }
+            Item::Conditional(conditional) => {
+                let branches = self.list(&conditional.branches, |branch| {
+                    let condition = branch.condition.as_ref();
+                    let condition = condition.map(|c| self.expression(c)).transpose()?;
+                    self.build("ConditionalBlock", (condition, self.body(&branch.body)?))
+                })?;
+                self.build("Conditional", (branches,))
+            }
+        })
+    }
+
+    fn expression(&self, e: &Expression) -> PyResult<Object<'py>> {
+        let (left, right) = (self.operand(&e.left)?, self.operand(&e.right)?);
+        self.build("Expression", (left, e.op.as_str(), right))
+    }
+
+    fn operand(&self, operand: &Operand) -> PyResult<Object<'py>> {
+        match operand {
+            Operand::Expression(e) => self.expression(e),
+            Operand::Field(field) => self.build("FieldReference", (field.path(),)),
+            Operand::EnumMember(member) => self.build("EnumMemberReference", (member.path(),)),
+            Operand::Integer(value) => self.integer(*value),
+        }
+    }
+
+    fn field_type(&self, ty: &Type) -> PyResult<Object<'py>> {
+        match ty {
+            Type::Integer(integer) => self.integer_type(*integer),
+            Type::Float { bits, endian } => self.build("FloatType", (*bits, endian_name(*endian))),
+            Type::Bit { bits } => self.build("BitType", (*bits,)),
+            Type::Scheme(name) => self.build("SchemeType", (name,)),
+            Type::Enum(name) => self.build("EnumType", (name,)),
+            Type::Array { element, size } => {
+                self.build("ArrayType", (self.field_type(element)?, self.size(size)?))
+            }
+            Type::String { encoding, size } => {
+                let encoding = match encoding {
+                    Encoding::Utf8 => "string_utf8",
+                    Encoding::Utf16Le => "string_utf16_le",
+                    Encoding::Utf16Be => "string_utf16_be",
+                };
+                self.build("StringType", (encoding, self.size(size)?))
+            }
+        }
+    }
+
+    fn integer_type(&self, ty: IntegerType) -> PyResult<Object<'py>> {
+        self.build("IntegerType", (ty.bits, ty.signed, endian_name(ty.endian)))
+    }
+
+    fn size(&self, size: &Size) -> PyResult<Object<'py>> {
+        match size {
+            Size::Fixed(size) => self.integer(i128::from(*size)),
+            Size::Field(field) => self.build("FieldReference", (field.path(),)),
+        }
+    }
+
+    fn values(&self, values: &[(String, Value)]) -> PyResult<Bound<'py, PyDict>> {
+        let map = PyDict::new(self.py());
+        for (name, value) in values {
+            map.set_item(name, self.value(value)?)?;
+        }
+        Ok(map)
+    }
+
+    fn value(&self, value: &Value) -> PyResult<Object<'py>> {
+        match value {
+            Value::Integer(value) => self.integer(*value),
+            Value::Float(value) => Ok(value.into_pyobject(self.py())?.into_any()),
+            Value::String(value) => Ok(value.into_pyobject(self.py())?.into_any()),
+            Value::EnumMember(member) => self.build("EnumMemberReference", (member.path(),)),
+            Value::Array(items) => Ok(self.list(items, |item| self.value(item))?.into_any()),
+            Value::Scheme(values) => Ok(self.values(values)?.into_any()),
+        }
+    }
+
+    fn integer(&self, value: i128) -> PyResult<Object<'py>> {
+        Ok(value.into_pyobject(self.py())?.into_any())
+    }
+}
+
+fn endian_name(endian: Endian) -> &'static str {
+    match endian {
+        Endian::Big => "be",
+        Endian::Little => "le",
+    }
+}

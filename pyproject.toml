@@ -1,25 +1,23 @@
 [build-system]
-requires = ["setuptools>=61.0"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
 
 [project]
 name = "binscheme-parser"
 version = "0.0.1"
 description = "A parser for the binScheme language, a declarative language for defining binary data layouts."
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 authors = [
     {name = "kazakan", email = "dojh99@google.com"}
 ]
 license = {file = "LICENSE"}
-dependencies = [
-    "lark>=1.0"
-]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "Topic :: Software Development :: Compilers",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
 ]
@@ -28,6 +26,7 @@ classifiers = [
 "Homepage" = "https://github.com/kazakan/binscheme"
 "Bug Tracker" = "https://github.com/kazakan/binscheme/issues"
 
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["binscheme_parser*"]
+[tool.maturin]
+manifest-path = "crates/binscheme-py/Cargo.toml"
+module-name = "binscheme_parser._core"
+python-source = "python"
