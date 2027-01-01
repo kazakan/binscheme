@@ -1,7 +1,9 @@
 //! Python binding of `binscheme-core`.
 //!
 //! The model classes are the dataclasses in `binscheme_parser.data_structures`; this
-//! module only builds them from the Rust model.
+//! module only builds them from the Rust model. Codecs work on Python objects directly.
+
+mod codec;
 
 use std::path::PathBuf;
 
@@ -9,13 +11,16 @@ use binscheme_core::model::*;
 use binscheme_core::{Error, ErrorKind, SchemaCollection};
 use pyo3::exceptions::PyOSError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList};
 
 type Object<'py> = Bound<'py, PyAny>;
 
 #[pymodule]
 mod _core {
     use super::*;
+
+    #[pymodule_export]
+    use super::codec::{PyCodec, PySchema};
 
     /// Loads a schema file and everything it imports.
     #[pyfunction]
@@ -35,7 +40,7 @@ fn convert(py: Python<'_>, result: Result<SchemaCollection, Error>) -> PyResult<
         Ok(schema) => Builder {
             classes: py.import("binscheme_parser.data_structures")?,
         }
-        .schema(&schema),
+        .schema(schema),
         Err(error) => Err(exception(py, &error)?),
     }
 }
@@ -94,7 +99,7 @@ impl<'py> Builder<'py> {
         PyList::new(self.py(), items)
     }
 
-    fn schema(&self, schema: &SchemaCollection) -> PyResult<Object<'py>> {
+    fn schema(&self, schema: SchemaCollection) -> PyResult<Object<'py>> {
         let schemes = self.map(&schema.schemes, |s| {
             self.build("Scheme", (&s.name, self.body(&s.body)?))
         })?;
@@ -108,7 +113,8 @@ impl<'py> Builder<'py> {
                 (&i.name, &i.scheme_name, self.values(&i.values)?),
             )
         })?;
-        self.build("SchemaCollection", (schemes, enums, instances))
+        let core = codec::PySchema::new(schema);
+        self.build("SchemaCollection", (schemes, enums, instances, core))
     }
 
     fn body(&self, body: &Body) -> PyResult<Bound<'py, PyList>> {
@@ -188,8 +194,8 @@ impl<'py> Builder<'py> {
             Value::Float(value) => Ok(value.into_pyobject(self.py())?.into_any()),
             Value::String(value) => Ok(value.into_pyobject(self.py())?.into_any()),
             Value::EnumMember(member) => self.build("EnumMemberReference", (member.path(),)),
+            Value::Bytes(bytes) => Ok(PyBytes::new(self.py(), bytes).into_any()),
             Value::Array(items) => Ok(self.list(items, |item| self.value(item))?.into_any()),
-            Value::Bytes(bytes) => Ok(pyo3::types::PyBytes::new(self.py(), bytes).into_any()),
             Value::Scheme(values) => Ok(self.values(values)?.into_any()),
         }
     }

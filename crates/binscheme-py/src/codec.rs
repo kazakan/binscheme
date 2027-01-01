@@ -1,0 +1,389 @@
+//! Codecs that read into and write from Python objects.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use binscheme_core::codec::{Builder, EnumId, Failure, NameId, Source};
+use binscheme_core::{Codec, CodecError, Limits, Program, SchemaCollection};
+use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{
+    PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMemoryView, PyString, PyTuple,
+};
+
+use crate::Object;
+
+/// The Rust side of a `SchemaCollection`.
+#[pyclass(frozen, name = "Schema", module = "binscheme_parser._core")]
+pub struct PySchema {
+    schema: SchemaCollection,
+    /// Compiled when the first codec is made.
+    compiled: PyOnceLock<Arc<Compiled>>,
+}
+
+/// A program and the Python objects that its codecs use again and again.
+struct Compiled {
+    program: Arc<Program>,
+    names: Vec<Py<PyString>>,
+    /// For each enum, the path and the `EnumValue` of its members.
+    enums: Vec<Vec<(String, i128, Py<PyAny>)>>,
+}
+
+impl PySchema {
+    pub fn new(schema: SchemaCollection) -> Self {
+        Self {
+            schema,
+            compiled: PyOnceLock::new(),
+        }
+    }
+
+    fn compile(&self, py: Python<'_>) -> PyResult<Arc<Compiled>> {
+        let program = Program::new(&self.schema);
+        let class = py
+            .import("binscheme_parser.enum_value")?
+            .getattr("EnumValue")?;
+        let names = program.names().iter();
+        let names = names.map(|name| PyString::intern(py, name).unbind());
+        let enums = program.enum_members().map(|members| {
+            let members = members.into_iter().map(|(path, value)| {
+                let object = class.call1((value, &path))?.unbind();
+                Ok((path, value, object))
+            });
+            members.collect::<PyResult<Vec<_>>>()
+        });
+        Ok(Arc::new(Compiled {
+            names: names.collect(),
+            enums: enums.collect::<PyResult<_>>()?,
+            program: Arc::new(program),
+        }))
+    }
+}
+
+#[pymethods]
+impl PySchema {
+    fn codec(
+        &self,
+        py: Python<'_>,
+        scheme: &str,
+        max_depth: usize,
+        max_empty_elements: u64,
+    ) -> PyResult<PyCodec> {
+        let compiled = self.compiled.get_or_try_init(py, || self.compile(py))?;
+        let Some(codec) = Codec::new(compiled.program.clone(), scheme) else {
+            return Err(PyKeyError::new_err(scheme.to_string()));
+        };
+        Ok(PyCodec {
+            codec: codec.with_limits(Limits {
+                max_depth,
+                max_empty_elements,
+            }),
+            compiled: compiled.clone(),
+        })
+    }
+}
+
+/// Reads and writes the binary form of one scheme.
+#[pyclass(frozen, name = "Codec", module = "binscheme_parser._core")]
+pub struct PyCodec {
+    codec: Codec,
+    compiled: Arc<Compiled>,
+}
+
+#[pymethods]
+impl PyCodec {
+    /// Reads a value that takes up all of data.
+    fn decode<'py>(&self, py: Python<'py>, data: Data) -> PyResult<Object<'py>> {
+        let objects = self.objects(py);
+        let value = self.codec.decode_with(&data.0, &objects);
+        value.map_err(|e| e.into_exception(py))
+    }
+
+    /// Reads a value that starts at offset. Returns it and the offset after it.
+    #[pyo3(signature = (data, offset = 0))]
+    fn decode_prefix<'py>(
+        &self,
+        py: Python<'py>,
+        data: Data,
+        offset: usize,
+    ) -> PyResult<(Object<'py>, usize)> {
+        let Some(rest) = data.0.get(offset..) else {
+            let message = format!("offset {offset} is after the end of the data");
+            return Err(PyValueError::new_err(message));
+        };
+        let result = self.codec.decode_prefix_with(rest, &self.objects(py));
+        let (value, size) = result.map_err(|e| e.moved(offset).into_exception(py))?;
+        Ok((value, offset + size))
+    }
+
+    /// Writes a dict with the fields of the scheme. Integers that are left out get
+    /// their default value, and sizes are computed.
+    fn encode<'py>(&self, value: Object<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let py = value.py();
+        let bytes = self.codec.encode_with(&value, &self.objects(py));
+        let bytes = bytes.map_err(|e| e.into_exception(py))?;
+        Ok(PyBytes::new(py, &bytes))
+    }
+}
+
+impl PyCodec {
+    fn objects<'a, 'py>(&'a self, py: Python<'py>) -> Objects<'a, 'py> {
+        Objects {
+            py,
+            compiled: &self.compiled,
+        }
+    }
+}
+
+/// The input of a decoder: bytes, a bytearray or a memoryview.
+struct Data(PyBackedBytes);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for Data {
+    type Error = PyErr;
+
+    fn extract(object: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        if object.is_instance_of::<PyMemoryView>() {
+            let bytes = object.call_method0("tobytes")?;
+            return Ok(Self(bytes.extract()?));
+        }
+        match object.extract::<PyBackedBytes>() {
+            Ok(bytes) => Ok(Self(bytes)),
+            Err(_) => Err(PyTypeError::new_err(format!(
+                "expected bytes, a bytearray or a memoryview, not {}",
+                object.get_type().name()?
+            ))),
+        }
+    }
+}
+
+/// A problem with the value, or an exception that Python code raised.
+enum Problem {
+    Codec(CodecError),
+    Python(PyErr),
+}
+
+impl From<CodecError> for Problem {
+    fn from(error: CodecError) -> Self {
+        Self::Codec(error)
+    }
+}
+
+impl From<PyErr> for Problem {
+    fn from(error: PyErr) -> Self {
+        Self::Python(error)
+    }
+}
+
+impl Failure for Problem {
+    fn codec_error(&mut self) -> Option<&mut CodecError> {
+        match self {
+            Self::Codec(error) => Some(error),
+            Self::Python(_) => None,
+        }
+    }
+}
+
+impl Problem {
+    fn moved(self, by: usize) -> Self {
+        match self {
+            Self::Codec(error) => Self::Codec(error.moved(by)),
+            other => other,
+        }
+    }
+
+    fn into_exception(self, py: Python<'_>) -> PyErr {
+        let error = match self {
+            Self::Codec(error) => error,
+            Self::Python(error) => return error,
+        };
+        let build = || {
+            let class = py
+                .import("binscheme_parser.errors")?
+                .getattr("CodecError")?;
+            class.call1((error.message(), error.path(), error.offset()))
+        };
+        build().map_or_else(|e| e, PyErr::from_value)
+    }
+}
+
+struct Objects<'a, 'py> {
+    py: Python<'py>,
+    compiled: &'a Compiled,
+}
+
+impl<'py> Builder for Objects<'_, 'py> {
+    type Value = Object<'py>;
+    type Fields = Bound<'py, PyDict>;
+    type List = Bound<'py, PyList>;
+    type Error = Problem;
+
+    fn integer(&self, value: i128) -> Result<Object<'py>, Problem> {
+        // Python can take the common sizes much faster than an i128.
+        Ok(if let Ok(value) = i64::try_from(value) {
+            PyInt::new(self.py, value).into_any()
+        } else if let Ok(value) = u64::try_from(value) {
+            PyInt::new(self.py, value).into_any()
+        } else {
+            PyInt::new(self.py, value).into_any()
+        })
+    }
+
+    fn member(&self, definition: EnumId, member: usize) -> Result<Object<'py>, Problem> {
+        let (_, _, object) = &self.compiled.enums[definition][member];
+        Ok(object.bind(self.py).clone())
+    }
+
+    fn float(&self, value: f64) -> Result<Object<'py>, Problem> {
+        Ok(PyFloat::new(self.py, value).into_any())
+    }
+
+    fn string(&self, value: &str) -> Result<Object<'py>, Problem> {
+        Ok(PyString::new(self.py, value).into_any())
+    }
+
+    fn bytes(&self, value: &[u8]) -> Result<Object<'py>, Problem> {
+        Ok(PyBytes::new(self.py, value).into_any())
+    }
+
+    fn integers(&self, values: impl ExactSizeIterator<Item = i64>) -> Result<Object<'py>, Problem> {
+        Ok(PyList::new(self.py, values)?.into_any())
+    }
+
+    fn start_fields(&self) -> Bound<'py, PyDict> {
+        PyDict::new(self.py)
+    }
+
+    fn field(
+        &self,
+        fields: &mut Bound<'py, PyDict>,
+        name: NameId,
+        value: Object<'py>,
+    ) -> Result<(), Problem> {
+        fields.set_item(self.compiled.names[name].bind(self.py), value)?;
+        Ok(())
+    }
+
+    fn finish_fields(&self, fields: Bound<'py, PyDict>) -> Object<'py> {
+        fields.into_any()
+    }
+
+    fn start_list(&self) -> Bound<'py, PyList> {
+        PyList::empty(self.py)
+    }
+
+    fn element(&self, list: &mut Bound<'py, PyList>, value: Object<'py>) -> Result<(), Problem> {
+        list.append(value)?;
+        Ok(())
+    }
+
+    fn finish_list(&self, list: Bound<'py, PyList>) -> Object<'py> {
+        list.into_any()
+    }
+}
+
+fn expected<T>(what: &str, value: &Object<'_>) -> Result<T, Problem> {
+    let found = value.get_type().name()?;
+    Err(CodecError::new(format!("expected {what}, not {found}")).into())
+}
+
+impl<'py> Objects<'_, 'py> {
+    /// `None` when the object is not an integer.
+    fn as_integer(&self, value: &Object<'py>) -> Option<i128> {
+        if let Ok(value) = value.extract::<i64>() {
+            return Some(i128::from(value));
+        }
+        value.extract::<i128>().ok()
+    }
+}
+
+impl<'py> Source for Objects<'_, 'py> {
+    type Value = Object<'py>;
+    type Error = Problem;
+
+    fn field_count(&self, value: &Object<'py>) -> Result<usize, Problem> {
+        match value.cast::<PyDict>() {
+            Ok(fields) => Ok(fields.len()),
+            Err(_) => expected("a dict with the fields of a scheme", value),
+        }
+    }
+
+    fn field(&self, value: &Object<'py>, name: NameId) -> Result<Option<Object<'py>>, Problem> {
+        let fields = value.cast::<PyDict>().map_err(PyErr::from)?;
+        Ok(fields.get_item(self.compiled.names[name].bind(self.py))?)
+    }
+
+    fn unknown_field(
+        &self,
+        value: &Object<'py>,
+        known: &dyn Fn(&str) -> bool,
+    ) -> Result<Option<String>, Problem> {
+        for key in value.cast::<PyDict>().map_err(PyErr::from)?.keys() {
+            match key.cast::<PyString>() {
+                Ok(name) if known(name.to_str()?) => {}
+                _ => return Ok(Some(key.str()?.to_str()?.to_string())),
+            }
+        }
+        Ok(None)
+    }
+
+    fn integer(&self, value: &Object<'py>) -> Result<i128, Problem> {
+        match self.as_integer(value) {
+            Some(value) => Ok(value),
+            // An integer with more than 128 bits is out of range for every field.
+            None if value.is_instance_of::<PyInt>() => {
+                Err(CodecError::new("the integer is out of range").into())
+            }
+            None => expected("an integer", value),
+        }
+    }
+
+    fn enumeration(&self, value: &Object<'py>, definition: EnumId) -> Result<i128, Problem> {
+        if let Some(value) = self.as_integer(value) {
+            return Ok(value);
+        }
+        let class = self
+            .py
+            .import("binscheme_parser.data_structures")?
+            .getattr("EnumMemberReference")?;
+        if value.is_instance(&class)? {
+            let path = value.getattr("path")?;
+            let path = path.extract::<Cow<'_, str>>()?;
+            let mut members = self.compiled.enums[definition].iter();
+            return match members.find(|(p, _, _)| *p == *path) {
+                Some((_, value, _)) => Ok(*value),
+                None => Err(CodecError::new(format!("`{path}` is not in this enum")).into()),
+            };
+        }
+        expected("an integer or an EnumMemberReference", value)
+    }
+
+    fn float(&self, value: &Object<'py>) -> Result<f64, Problem> {
+        value.extract().or_else(|_| expected("a number", value))
+    }
+
+    fn string<'v>(&self, value: &'v Object<'py>) -> Result<Cow<'v, str>, Problem> {
+        match value.cast::<PyString>() {
+            Ok(text) => Ok(Cow::Borrowed(text.to_str()?)),
+            Err(_) => expected("a str", value),
+        }
+    }
+
+    fn bytes<'v>(&self, value: &'v Object<'py>) -> Option<Cow<'v, [u8]>> {
+        if let Ok(bytes) = value.cast::<PyBytes>() {
+            return Some(Cow::Borrowed(bytes.as_bytes()));
+        }
+        let bytes = value.cast::<PyByteArray>().ok()?;
+        Some(Cow::Owned(bytes.to_vec()))
+    }
+
+    fn list(&self, value: &Object<'py>) -> Result<Vec<Object<'py>>, Problem> {
+        if let Ok(list) = value.cast::<PyList>() {
+            return Ok(list.iter().collect());
+        }
+        match value.cast::<PyTuple>() {
+            Ok(tuple) => Ok(tuple.iter().collect()),
+            Err(_) => expected("a list", value),
+        }
+    }
+}

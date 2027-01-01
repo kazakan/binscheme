@@ -20,3 +20,17 @@ class SchemaError(ValueError):
     def __str__(self) -> str:
         place = [str(p) for p in (self.file, self.line, self.column) if p is not None]
         return ":".join(place) + f": {self.message}" if place else self.message
+
+
+class CodecError(ValueError):
+    """Why a value could not be read or written."""
+
+    def __init__(self, message: str, path: str = "", offset: Optional[int] = None):
+        super().__init__(message, path, offset)
+        self.message = message
+        self.path = path
+        self.offset = offset
+
+    def __str__(self) -> str:
+        text = f"{self.path}: {self.message}" if self.path else self.message
+        return text if self.offset is None else f"{text} (at byte {self.offset})"

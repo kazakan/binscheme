@@ -1,6 +1,6 @@
 # Python API
 
-`binscheme_parser` is a Python library that parses `.binscheme` files into a structured, in-memory representation. Parsing and checking are done by the Rust crate `binscheme-core`. Use it to inspect or analyze schemas, or to build tools around them, such as code generators or data validators.
+`binscheme_parser` is a Python library that parses `.binscheme` files into a structured, in-memory representation. The work is done by the Rust crate `binscheme-core`. Use it to inspect or analyze schemas, to read and write binary data, or to build tools such as code generators or data validators.
 
 The language itself is described in [spec.md](spec.md).
 
@@ -31,6 +31,73 @@ try:
 except binscheme_parser.SchemaError as e:
     print(e)  # broken.binscheme:3:5: unknown type `Foo`
 ```
+
+## Reading and Writing Binary Data
+
+`codec()` returns an object that reads and writes the binary form of one scheme. Create it once and use it for every packet. These examples use the `network.binscheme` file [below](#example-parsing-a-complex-scheme).
+
+```python
+net_schema = binscheme_parser.load('network.binscheme')
+packet = net_schema.codec('Packet')
+
+data = packet.encode({'sequence_id': 7, 'type': 1, 'message': 'hello'})
+# b'\x00\x00\x00\x07\x01\x05hello'
+
+packet.decode(data)
+# {'sequence_id': 7, 'type': <PacketType.CHAT_MESSAGE: 1>, 'msg_len': 5, 'message': 'hello'}
+```
+
+`codec()` raises `KeyError` when there is no such scheme. A schema that was copied or unpickled has no codecs; load it again.
+
+### Decoding
+
+`decode()` takes `bytes`, `bytearray` or another contiguous buffer and returns a `dict` in declaration order. Fields of branches that do not apply are left out.
+
+| Type | Decoded value |
+| --- | --- |
+| integer, bit field | `int` |
+| float | `float` |
+| string | `str` |
+| enum | `EnumValue` for a member, otherwise `int` |
+| `array<uint8_be, N>`, `array<uint8_le, N>` | `bytes` |
+| other arrays | `list` |
+| scheme | `dict` |
+
+`EnumValue` is an `int` that also has a `name`, such as `CHAT_MESSAGE`, and a `path`, such as `PacketType.CHAT_MESSAGE`.
+
+`decode()` raises an error when bytes are left over. To read packets that follow each other, use `decode_prefix()`, which returns the value and the position after it:
+
+```python
+offset = 0
+while offset < len(stream):
+    value, offset = packet.decode_prefix(stream, offset)
+```
+
+### Encoding
+
+`encode()` takes a `dict` and returns `bytes`. Enums can be given as an `int` or an `EnumMemberReference`, arrays as a `list` or a `tuple`, and arrays of 8-bit unsigned integers also as `bytes` or `bytearray`. The `values` of an instance can be encoded too.
+
+Fields can be left out:
+
+- A size field is computed from the data that refers to it. If it is given, it must match the data.
+- Other fields take their default value. Integers and bit fields without one are `0`; for other types a missing value is an error.
+
+Names that the scheme does not have, and fields of branches that do not apply, are errors.
+
+### Codec Errors
+
+`CodecError`, a subclass of `ValueError`, is raised for data that does not fit the schema. `message` describes the problem, `path` is the field, such as `items[2].name`, and `offset` is the position in the input, or `None` when encoding.
+
+### Limits
+
+Two limits protect against malicious input. Both can be changed for each codec:
+
+```python
+packet = net_schema.codec('Packet', max_depth=16, max_empty_elements=1000)
+```
+
+- `max_depth` (64) is how deeply schemes can be nested. Nesting that would overflow the stack is an error whatever this limit is.
+- `max_empty_elements` (65536) is the longest array whose elements can take zero bytes.
 
 ## Navigating the Schema
 
@@ -122,6 +189,6 @@ The classes are in `binscheme_parser.data_structures`. Their names and attribute
 | ordered list of X | `list[X]` |
 | none, or an absent value | `None` |
 
-Values are `int`, `float`, `str`, `EnumMemberReference`, `list` for an array and `dict` for a nested scheme. `true` and `false` are stored as `1` and `0`.
+Values in the schema, such as defaults and instances, are `int`, `float`, `str`, `EnumMemberReference`, `list` for an array and `dict` for a nested scheme. `true` and `false` are stored as `1` and `0`.
 
 `endian` is `"be"` or `"le"`. `encoding` is `"string_utf8"`, `"string_utf16_le"` or `"string_utf16_be"`.
