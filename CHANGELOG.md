@@ -39,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `encode()` writes arrays of integers and floats about twice as fast.
+- `binscheme_core::codec::Source` needs a method `list_len()`.
 - Spec: bit fields that follow each other may cross byte boundaries, as elements of
   bit arrays already did. A schema such as `bit5 a; bit4 b;` is no longer rejected.
 - Spec: the new built-in types, such as `bit13`, `uint24_be` and `uint32_dyn`, can no

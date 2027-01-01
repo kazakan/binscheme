@@ -32,6 +32,38 @@ pub trait Source {
     /// `None` when the value is not a byte string. It may still be a list.
     fn bytes<'v>(&self, value: &'v Self::Value) -> Option<Cow<'v, [u8]>>;
     fn list(&self, value: &Self::Value) -> Result<Vec<Self::Value>, Self::Error>;
+    /// The number of elements that `list` returns.
+    fn list_len(&self, value: &Self::Value) -> Result<usize, Self::Error>;
+
+    /// Passes the elements of a list of integers to `write`, until there is an error.
+    /// Errors have the index of the element.
+    fn integers(
+        &self,
+        value: &Self::Value,
+        mut write: impl FnMut(i128) -> Result<(), Self::Error>,
+    ) -> Result<(), Self::Error> {
+        each(self.list(value)?, |item| write(self.integer(&item)?))
+    }
+
+    /// Like `integers`, for a list of floats.
+    fn floats(
+        &self,
+        value: &Self::Value,
+        mut write: impl FnMut(f64) -> Result<(), Self::Error>,
+    ) -> Result<(), Self::Error> {
+        each(self.list(value)?, |item| write(self.float(&item)?))
+    }
+}
+
+/// Calls a function for each element, and adds the index of the element to an error.
+pub fn each<T, E: Failure>(
+    items: impl IntoIterator<Item = T>,
+    mut write: impl FnMut(T) -> Result<(), E>,
+) -> Result<(), E> {
+    for (index, item) in items.into_iter().enumerate() {
+        write(item).map_err(|e| in_element(e, index))?;
+    }
+    Ok(())
 }
 
 pub fn run<S: Source>(codec: &Codec, value: &S::Value, source: &S) -> Result<Vec<u8>, S::Error> {
@@ -397,10 +429,10 @@ impl<'a, S: Source> Encoder<'a, S> {
             TypePlan::Array { element, size } => {
                 if let Some(bytes) = self.source.bytes(value) {
                     self.add_size(size, bytes.len(), base, pass);
-                } else if let Ok(items) = self.source.list(value) {
-                    self.add_size(size, items.len(), base, pass);
+                } else if let Ok(count) = self.source.list_len(value) {
+                    self.add_size(size, count, base, pass);
                     if element.has_dynamic_size() {
-                        for item in &items {
+                        for item in &self.source.list(value)? {
                             self.measure(element, item, base, pass)?;
                         }
                     }
@@ -788,6 +820,11 @@ impl<'a, S: Source> Encoder<'a, S> {
                         return Ok(());
                     }
                 }
+                if let Some((number, endian)) = self.number(element) {
+                    let count = self.source.list_len(value)?;
+                    self.check_size(size, count, "elements", base)?;
+                    return self.numbers(value, count, number, endian);
+                }
                 let items = self.source.list(value)?;
                 self.check_size(size, items.len(), "elements", base)?;
                 if let SizePlan::Until(..) = size {
@@ -820,6 +857,88 @@ impl<'a, S: Source> Encoder<'a, S> {
             }
             TypePlan::Sized { .. } => unreachable!("only fields are regions"),
         }
+    }
+
+    /// The type and the byte order of the elements that `numbers` can write.
+    fn number(&self, element: &TypePlan) -> Option<(Number, Endian)> {
+        let (number, endian) = match element {
+            TypePlan::Integer(ty) => (Number::Integer(*ty), ty.endian),
+            TypePlan::Float { bits, endian } => (Number::Float(*bits), *endian),
+            _ => return None,
+        };
+        match endian {
+            // Without a byte order, writing the first element reports the problem.
+            Endian::Dynamic => Some((number, self.endian?)),
+            _ => Some((number, endian)),
+        }
+    }
+
+    /// Writes an array of numbers. It decides only once how to write them.
+    fn numbers(
+        &mut self,
+        value: &S::Value,
+        count: usize,
+        number: Number,
+        endian: Endian,
+    ) -> Result<(), S::Error> {
+        let bits = match number {
+            Number::Integer(ty) => ty.bits,
+            Number::Float(bits) => bits,
+        };
+        match bits {
+            8 => self.numbers_of_size::<1>(value, count, number, endian),
+            16 => self.numbers_of_size::<2>(value, count, number, endian),
+            24 => self.numbers_of_size::<3>(value, count, number, endian),
+            32 => self.numbers_of_size::<4>(value, count, number, endian),
+            _ => self.numbers_of_size::<8>(value, count, number, endian),
+        }
+    }
+
+    fn numbers_of_size<const SIZE: usize>(
+        &mut self,
+        value: &S::Value,
+        count: usize,
+        number: Number,
+        endian: Endian,
+    ) -> Result<(), S::Error> {
+        let output = &mut self.output;
+        let start = output.len();
+        let size = count.saturating_mul(SIZE);
+        if output.try_reserve(size).is_err() {
+            return fail("the data is too large for the memory");
+        }
+        let mut write = |value: u64| {
+            let mut bytes = [0; SIZE];
+            if endian == Endian::Little {
+                bytes.copy_from_slice(&value.to_le_bytes()[..SIZE]);
+            } else {
+                bytes.copy_from_slice(&value.to_be_bytes()[8 - SIZE..]);
+            }
+            output.extend_from_slice(&bytes);
+        };
+        match number {
+            Number::Integer(ty) => {
+                let (min, max) = (ty.min(), ty.max());
+                self.source.integers(value, |value| {
+                    check_range(value, min, max)?;
+                    write(value as u64);
+                    Ok(())
+                })?;
+            }
+            Number::Float(64) => self.source.floats(value, |value| {
+                write(value.to_bits());
+                Ok(())
+            })?,
+            Number::Float(_) => self.source.floats(value, |value| {
+                write(u64::from(narrow(value)?.to_bits()));
+                Ok(())
+            })?,
+        }
+        // Converting an element may run code of the host language.
+        if self.output.len() - start != size {
+            return fail("the list changed while it was written");
+        }
+        Ok(())
     }
 
     /// Writes an element of an array that ends with the first element for which
@@ -912,11 +1031,7 @@ impl<'a, S: Source> Encoder<'a, S> {
         if bits == 64 {
             return self.write(value.to_bits(), bits, endian);
         }
-        let narrow = value as f32;
-        if value.is_finite() && !narrow.is_finite() {
-            return fail(format!("{value} is out of range for a 32-bit float"));
-        }
-        self.write(u64::from(narrow.to_bits()), bits, endian)
+        self.write(u64::from(narrow(value)?.to_bits()), bits, endian)
     }
 
     /// Writes the lowest bits of a value.
@@ -977,6 +1092,22 @@ impl<'a, S: Source> Encoder<'a, S> {
     }
 }
 
+/// A number type of array elements. Floats have this many bits.
+#[derive(Clone, Copy)]
+enum Number {
+    Integer(IntegerType),
+    Float(u8),
+}
+
+fn narrow<E: Failure>(value: f64) -> Result<f32, E> {
+    let narrow = value as f32;
+    if value.is_finite() && !narrow.is_finite() {
+        return fail(format!("{value} is out of range for a 32-bit float"));
+    }
+    Ok(narrow)
+}
+
+#[inline]
 fn check_range<E: Failure>(value: i128, min: i128, max: i128) -> Result<(), E> {
     if (min..=max).contains(&value) {
         Ok(())

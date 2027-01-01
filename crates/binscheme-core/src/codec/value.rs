@@ -181,4 +181,11 @@ impl<'a> Source for Values<'a> {
             _ => expected("a list"),
         }
     }
+
+    fn list_len(&self, value: &Given<'a>) -> Result<usize, CodecError> {
+        match value {
+            Given::Value(Value::Array(items)) => Ok(items.len()),
+            _ => expected("a list"),
+        }
+    }
 }
