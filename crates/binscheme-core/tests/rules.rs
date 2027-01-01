@@ -259,6 +259,9 @@ fn condition_precedence() {
     assert_eq!(condition("a < b == c"), "((a < b) == c)");
     assert_eq!(condition("a == b != c"), "((a == b) != c)");
     assert_eq!(condition("a>=-1"), "(a >= -1)");
+    assert_eq!(condition("a"), "(a != 0)");
+    assert_eq!(condition("((a))"), "(a != 0)");
+    assert_eq!(condition("a && b == 1"), "(a && (b == 1))");
 }
 
 #[test]
@@ -282,7 +285,8 @@ fn condition_references() {
     schema(&with("e == E"), 2, 10, "not an enum member");
     schema(&with("y == 1"), 2, 5, "no field `y`");
     schema(&with("f == 1"), 2, 5, "not an integer or an enum");
-    syntax(&with("e"), 2, 4, "needs an operator");
+    schema(&with("f"), 2, 5, "not an integer or an enum");
+    syntax(&with(""), 2, 5, "expected a field");
 }
 
 #[test]

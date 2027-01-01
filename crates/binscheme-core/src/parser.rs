@@ -249,15 +249,13 @@ impl Parser {
     fn conditional(&mut self) -> Result<Vec<Branch>> {
         let mut branches = Vec::new();
         loop {
-            let pos = self.pos();
             self.expect("(")?;
-            let condition = self.expression(1, &mut 0)?;
+            let mut condition = self.expression(1, &mut 0)?;
             self.expect(")")?;
             if !matches!(condition, Expr::Binary(..)) {
-                return Err(Error::syntax(
-                    pos,
-                    "a condition needs an operator, such as `field != 0`",
-                ));
+                // `if (flag)` means `if (flag != 0)`.
+                let zero = Box::new(Expr::Integer(0));
+                condition = Expr::Binary(Box::new(condition), Operator::Ne, zero);
             }
             branches.push(Branch {
                 condition: Some(condition),

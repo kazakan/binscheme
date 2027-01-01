@@ -241,6 +241,8 @@ Precedence follows C. From the tightest to the loosest:
 
 Operators of the same precedence group from left to right. For example, `a == 1 || a == 2 && b == 3` means `a == 1 || (a == 2 && b == 3)`.
 
+A value is true when it is not `0`. A condition, and each side of `&&` and `||`, may therefore be a single field: `if (flag)` means `if (flag != 0)`. A comparison gives `1` when it holds and `0` when it does not.
+
 An `else if` or `else` belongs to the `if` chain immediately before it, with no field in between. An `else` without such an `if` is an error. Each new `if` starts a new, independent chain. Conditional blocks may be nested, and fields may follow a conditional block.
 
 Integers are compared by their mathematical value, whatever their types. There is no C-style conversion between signed and unsigned: an `int64_be` field holding `-1` is less than every `uint64_be` value.
@@ -327,7 +329,7 @@ Represents one whole `if`/`else if`/`else` chain.
 
 ### 6.4. `ConditionalBlock`
 Represents one `if`, `else if`, or `else` branch.
-- `condition` (Expression or none): The condition. For an `else` block, it is absent.
+- `condition` (Expression or none): The condition. A single value is represented as a comparison: `if (flag)` has the condition `flag != 0`. For an `else` block, it is absent.
 - `body` (ordered list of Field or Conditional): The content of the branch in declaration order, including nested conditionals.
 - `fields` (map of name to Field): A lookup by name of the fields directly in `body`.
 

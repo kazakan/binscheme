@@ -40,6 +40,7 @@ parser and the codec implement.
   refers to a field of a nested scheme.
 - Spec: enum values that match no member are kept as integers.
 - Spec: precedence of condition operators and which `if` an `else` belongs to.
+- Spec: a condition can be a single value: `if (flag)` means `if (flag != 0)`.
 - Spec: integers in conditions are compared by mathematical value.
 - Spec: which recursive schemes are allowed, and limits on nesting depth and on
   arrays whose elements can be empty. The caller can raise or lower both limits.
