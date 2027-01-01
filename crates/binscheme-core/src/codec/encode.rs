@@ -52,7 +52,7 @@ pub fn run<S: Source>(codec: &Codec, value: &S::Value, source: &S) -> Result<Vec
         placed: Vec::new(),
     };
     let open = program.schemes[codec.root].open;
-    encoder.region(open, |encoder| encoder.scheme(codec.root, value, &[], 1))
+    encoder.region(open, |encoder| encoder.scheme(codec.root, value, &[], 0, 1))
 }
 
 /// What is known about the value in a slot before the field is written.
@@ -122,14 +122,15 @@ fn fail<T, E: Failure>(message: impl Into<String>) -> Result<T, E> {
 }
 
 impl<'a, S: Source> Encoder<'a, S> {
-    /// The values of the parameters must be the last slots. `known` holds what the outer
-    /// scheme knows about other slots. Leaves the slots of the scheme for the caller,
+    /// The values of the parameters must be the last slots. `known` holds pairs of another
+    /// slot and a slot of the outer scheme at `outer`, which may know its value. Leaves the slots of the scheme for the caller,
     /// who must remove them.
     fn scheme(
         &mut self,
         id: usize,
         value: &S::Value,
-        known: &[(usize, State, i128)],
+        known: &[(usize, usize)],
+        outer: usize,
         depth: usize,
     ) -> Result<(), S::Error> {
         if depth > self.limits.max_depth {
@@ -142,19 +143,32 @@ impl<'a, S: Source> Encoder<'a, S> {
         let base = self.slots.len() - plan.parameters;
         self.slots.resize(base + plan.slots, 0);
         self.states.resize(base + plan.slots, State::Unknown);
-        for &(slot, state, value) in known {
-            self.states[base + slot] = state;
-            self.slots[base + slot] = value;
+        for &(slot, from) in known {
+            let state = self.states[outer + from];
+            if state != State::Missing {
+                self.set(base + slot, state, self.slots[outer + from]);
+            }
         }
         let endian = self.endian;
-        if plan.dynamic {
+        if let Some(fields) = &plan.plain_sizes {
+            // A value for a field whose condition does not apply is an error anyway.
+            let mut pass = Pass::default();
+            for (name, ty) in fields {
+                if let Some(value) = self.source.field(value, *name)? {
+                    self.measure(ty, &value, base, &mut pass)
+                        .map_err(|e| in_field(e, &self.program.names()[*name]))?;
+                }
+            }
+        } else if plan.dynamic {
             self.settle(plan, value, base, depth)?;
             self.endian = endian;
         }
         let mut used = 0;
         self.body(&plan.body, value, base, depth, &mut used)?;
         self.endian = endian;
-        self.regions.retain(|(b, ..)| *b != base);
+        if !self.regions.is_empty() {
+            self.regions.retain(|(b, ..)| *b != base);
+        }
         if used != given {
             let mut names = Vec::new();
             self.active_names(&plan.body, base, &mut names);
@@ -403,6 +417,7 @@ impl<'a, S: Source> Encoder<'a, S> {
     }
 
     /// Computes the value of a field from the actual size of the data.
+    #[inline]
     fn add_size(&mut self, size: &SizePlan, actual: usize, base: usize, pass: &mut Pass) {
         // Most sizes are just a field.
         if let SizePlan::Slot(slot, _) = size {
@@ -461,7 +476,9 @@ impl<'a, S: Source> Encoder<'a, S> {
         let placed = std::mem::take(&mut self.placed);
         let used_bits = std::mem::take(&mut self.used_bits);
         write(self)?;
-        self.fill_offsets(open)?;
+        if !self.placed.is_empty() {
+            self.fill_offsets(open)?;
+        }
         self.used_bits = used_bits;
         self.placed = placed;
         Ok(std::mem::replace(&mut self.output, output))
@@ -525,6 +542,7 @@ impl<'a, S: Source> Encoder<'a, S> {
     }
 
     /// Writes a field at an offset. It is added to the output at the end of the region.
+    #[cold]
     fn at_offset(
         &mut self,
         field: &'a FieldPlan,
@@ -595,15 +613,9 @@ impl<'a, S: Source> Encoder<'a, S> {
         let TypePlan::Scheme(id, arguments) = ty else {
             return self.value(ty, value, base, depth);
         };
-        let known = field.exports.iter().map(|&(inner, outer)| {
-            let slot = base + outer;
-            (inner, self.states[slot], self.slots[slot])
-        });
-        let known = known.filter(|(_, state, _)| !matches!(state, State::Unknown | State::Missing));
-        let known: Vec<_> = known.collect();
         let inner = self.slots.len();
         self.push_arguments(arguments, base)?;
-        self.scheme(*id, value, &known, depth + 1)?;
+        self.scheme(*id, value, &field.exports, base, depth + 1)?;
         for &(from, to) in &field.exports {
             self.set(base + to, State::Given, self.slots[inner + from]);
         }
@@ -659,6 +671,7 @@ impl<'a, S: Source> Encoder<'a, S> {
         Ok(())
     }
 
+    #[inline]
     fn field(
         &mut self,
         field: &'a FieldPlan,
@@ -758,7 +771,7 @@ impl<'a, S: Source> Encoder<'a, S> {
             TypePlan::Scheme(id, arguments) => {
                 let inner = self.slots.len();
                 self.push_arguments(arguments, base)?;
-                self.scheme(*id, value, &[], depth + 1)?;
+                self.scheme(*id, value, &[], 0, depth + 1)?;
                 self.remove_slots(inner);
                 Ok(())
             }
@@ -827,7 +840,7 @@ impl<'a, S: Source> Encoder<'a, S> {
         };
         let inner = self.slots.len();
         self.push_arguments(arguments, base)?;
-        self.scheme(*id, value, &[], depth + 1)?;
+        self.scheme(*id, value, &[], 0, depth + 1)?;
         let ends = self.evaluate(condition, inner)? != 0;
         self.remove_slots(inner);
         match (ends, last) {
@@ -840,6 +853,17 @@ impl<'a, S: Source> Encoder<'a, S> {
     /// Continues the current run of bits, from the highest bit of each byte down.
     fn bits(&mut self, value: i128, bits: u8) -> Result<(), S::Error> {
         check_range(value, 0, (1 << bits) - 1)?;
+        let end = self.used_bits + bits;
+        if end <= 8 {
+            // Most bit fields lie in one byte.
+            let part = (value as u8) << (8 - end);
+            match self.output.last_mut() {
+                Some(byte) if self.used_bits > 0 => *byte |= part,
+                _ => self.output.push(part),
+            }
+            self.used_bits = end % 8;
+            return Ok(());
+        }
         let mut left = bits;
         while left > 0 {
             if self.used_bits == 0 {

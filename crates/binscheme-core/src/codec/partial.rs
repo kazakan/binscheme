@@ -2,7 +2,7 @@
 
 use std::marker::PhantomData;
 
-use super::decode::{Decoder, Place};
+use super::decode::{Decoder, Start};
 use super::plan::{active, FieldPlan, NameId, Node, Program, TypePlan};
 use super::value::Values;
 use super::{check_end, in_field, Builder, Codec, CodecError, EnumId, Failure};
@@ -131,18 +131,22 @@ fn select<B: Builder>(
         if let Some(selected) = selection.get(field.name) {
             // Each column reads the field from its start.
             let start = decoder.place();
-            for &column in &selected.columns {
-                found(column, decoder.field_with(builder, field, base, depth)?);
-                decoder.go_to(start);
-            }
-            if !selected.inner.0.is_empty() {
-                let slots = decoder.slots.len();
-                if let Some(id) = decoder.enter(&field.ty, base)? {
-                    select(decoder, id, depth + 1, &selected.inner, builder, found)?;
+            for (index, &column) in selected.columns.iter().enumerate() {
+                if index > 0 {
+                    decoder.go_to(start);
                 }
-                decoder.slots.truncate(slots);
-                decoder.go_to(start);
+                found(column, decoder.field_with(builder, field, base, depth)?);
             }
+            if selected.inner.0.is_empty() {
+                return Ok(());
+            }
+            decoder.go_to(start);
+            let slots = decoder.slots.len();
+            if let Some(id) = decoder.enter(&field.ty, base)? {
+                select(decoder, id, depth + 1, &selected.inner, builder, found)?;
+            }
+            decoder.slots.truncate(slots);
+            decoder.go_to(start);
         }
         decoder.field(field, base, depth)
     })
@@ -232,7 +236,7 @@ impl Codec {
         let mut starts = Vec::with_capacity(self.program.schemes[self.root].body.len());
         decoder.outermost(self, |decoder| {
             decoder.fields(self.root, 1, &mut |decoder, field, base| {
-                starts.push(decoder.place());
+                starts.push(decoder.start());
                 decoder.field(field, base, 1)
             })
         })?;
@@ -255,7 +259,7 @@ pub struct View<D> {
     codec: Codec,
     data: D,
     /// Where each field that is there starts.
-    starts: Vec<Place>,
+    starts: Vec<Start>,
     slots: Vec<i128>,
 }
 
@@ -287,7 +291,7 @@ impl<D: AsRef<[u8]>> View<D> {
         };
         let skip = Skip::<B::Error>(PhantomData);
         let mut decoder = Decoder::new(program, self.codec.limits, self.data.as_ref(), &skip);
-        decoder.go_to(self.starts[index - 1]);
+        decoder.go_to_start(self.starts[index - 1]);
         decoder.slots.clone_from(&self.slots);
         let mut read = || -> Result<Option<B::Value>, B::Error> {
             let Some(rest) = rest else {

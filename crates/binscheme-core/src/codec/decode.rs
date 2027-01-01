@@ -47,6 +47,14 @@ pub trait Builder {
     }
 }
 
+/// Where a field of the outermost scheme starts.
+#[derive(Debug, Clone, Copy)]
+pub struct Start {
+    position: usize,
+    used_bits: u8,
+    endian: Option<Endian>,
+}
+
 /// Where a decoder is. A field is read in the same way from the same place.
 #[derive(Debug, Clone, Copy)]
 pub struct Place {
@@ -122,6 +130,21 @@ impl<'a, B: Builder> Decoder<'a, B> {
 
     pub fn place(&self) -> Place {
         self.place
+    }
+
+    pub fn start(&self) -> Start {
+        Start {
+            position: self.position,
+            used_bits: self.used_bits,
+            endian: self.place.endian,
+        }
+    }
+
+    /// Goes to a field of a scheme that takes up all of the data.
+    pub fn go_to_start(&mut self, start: Start) {
+        self.position = start.position;
+        self.used_bits = start.used_bits;
+        self.place.endian = start.endian;
     }
 
     pub fn go_to(&mut self, place: Place) {
@@ -323,19 +346,11 @@ impl<'a, B: Builder> Decoder<'a, B> {
                     if field.new_run {
                         self.used_bits = 0;
                     }
-                    let back = match &field.offset {
-                        None => None,
-                        Some(offset) => {
-                            let back = self.jump(offset, base);
-                            Some(back.map_err(|e| in_field(e, &self.program.names()[field.name]))?)
-                        }
+                    let result = match &field.offset {
+                        None => visit(self, field, base),
+                        Some(offset) => self.at_offset(field, offset, base, visit),
                     };
-                    visit(self, field, base)
-                        .map_err(|e| in_field(e, &self.program.names()[field.name]))?;
-                    if let Some(back) = back {
-                        self.jump_back(back)
-                            .map_err(|e| in_field(e, &self.program.names()[field.name]))?;
-                    }
+                    result.map_err(|e| in_field(e, &self.program.names()[field.name]))?;
                 }
                 Node::Endian(endian) => self.endian = Some(*endian),
                 Node::Conditional(branches) => {
@@ -350,9 +365,16 @@ impl<'a, B: Builder> Decoder<'a, B> {
         Ok(())
     }
 
-    /// Goes to an offset in the region. Returns the positions before and after that.
+    /// Calls `visit` at an offset in the region, and comes back.
     #[cold]
-    fn jump(&mut self, offset: &Expr, base: usize) -> Result<(usize, usize), B::Error> {
+    #[allow(clippy::type_complexity)]
+    fn at_offset(
+        &mut self,
+        field: &'a FieldPlan,
+        offset: &Expr,
+        base: usize,
+        visit: &mut dyn FnMut(&mut Self, &'a FieldPlan, usize) -> Result<(), B::Error>,
+    ) -> Result<(), B::Error> {
         let offset = self.evaluate(offset, base)?;
         let size = (self.region.end - self.region.start) as i128;
         if !(0..=size).contains(&offset) {
@@ -362,12 +384,7 @@ impl<'a, B: Builder> Decoder<'a, B> {
         }
         let start = self.region.start + offset as usize;
         let back = std::mem::replace(&mut self.position, start);
-        Ok((back, start))
-    }
-
-    /// Returns from an offset after something was read there.
-    #[cold]
-    fn jump_back(&mut self, (back, start): (usize, usize)) -> Result<(), B::Error> {
+        visit(self, field, base)?;
         let end = std::mem::replace(&mut self.position, back);
         self.used_bits = 0;
         self.region.last = self.region.last.max(end);
@@ -405,6 +422,16 @@ impl<'a, B: Builder> Decoder<'a, B> {
         let start = self.position;
         let value = match &field.ty {
             TypePlan::Integer(ty) | TypePlan::Enum(_, ty) => self.integer(*ty)?,
+            // Most bit fields lie in one byte.
+            TypePlan::Bit(bits) if self.used_bits + bits <= 8 => {
+                if self.used_bits == 0 {
+                    self.take(1)?;
+                }
+                let byte = self.data[self.position - 1];
+                let end = self.used_bits + bits;
+                self.used_bits = end % 8;
+                i128::from(byte >> (8 - end) & (u8::MAX >> (8 - bits)))
+            }
             TypePlan::Bit(bits) => {
                 let (bytes, start) = self.take_bits(u128::from(*bits))?;
                 i128::from(bits_at(bytes, u64::from(start), *bits))
@@ -427,6 +454,7 @@ impl<'a, B: Builder> Decoder<'a, B> {
                 self.position = region_end;
                 return Ok(value);
             }
+            ty if field.exports.is_empty() => return self.value(ty, base, depth),
             ty => return self.exporting(field, ty, base, depth),
         };
         if let (true, Some(expected)) = (field.constant, field.default_integer) {
@@ -551,13 +579,28 @@ impl<'a, B: Builder> Decoder<'a, B> {
     }
 
     fn enumeration(&self, id: EnumId, value: i128) -> Result<B::Value, B::Error> {
-        match self.program.enums[id].by_value.get(&value) {
-            Some(&member) => self.builder.member(id, member),
+        match self.program.enums[id].member(value) {
+            Some(member) => self.builder.member(id, member),
             None => self.builder.integer(value),
         }
     }
 
+    #[inline]
     fn size(&self, size: &SizePlan, base: usize) -> Result<u64, B::Error> {
+        if let SizePlan::Fixed(size) = size {
+            return Ok(*size);
+        }
+        if let SizePlan::Slot(slot, _) = size {
+            if let Ok(size) = u64::try_from(self.slots[base + slot]) {
+                return Ok(size);
+            }
+        }
+        self.other_size(size, base)
+    }
+
+    /// The sizes that are calculated or not valid.
+    #[inline(never)]
+    fn other_size(&self, size: &SizePlan, base: usize) -> Result<u64, B::Error> {
         let (value, text) = match size {
             SizePlan::Fixed(size) => return Ok(*size),
             SizePlan::Slot(slot, path) => (self.slots[base + slot], path),
@@ -732,6 +775,13 @@ impl<'a, B: Builder> Decoder<'a, B> {
         base: usize,
     ) -> Result<B::Value, B::Error> {
         let start = self.position;
+        if let (Some(value), Encoding::Utf8, SizePlan::Fixed(_) | SizePlan::Slot(..)) =
+            (self.builder.skipped(), encoding, size)
+        {
+            let size = self.size(size, base)?;
+            self.take(size)?;
+            return Ok(value);
+        }
         let bytes = self.string_bytes(encoding, size, base)?;
         if let Some(value) = self.builder.skipped() {
             return Ok(value);

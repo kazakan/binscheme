@@ -37,6 +37,9 @@ pub(super) struct SchemePlan {
     pub parameters: usize,
     /// Whether writing has to find out about sizes or offsets first.
     pub dynamic: bool,
+    /// The fields with dynamic sizes, if every such size is just a field and the sizes can
+    /// be found without looking at the conditions. This is faster than the general way.
+    pub plain_sizes: Option<Vec<(NameId, TypePlan)>>,
     /// Whether the scheme reaches to the end of the region, so that nothing can follow.
     pub open: bool,
     /// A lower bound of the bytes the scheme takes.
@@ -50,8 +53,17 @@ pub(super) struct SchemePlan {
 pub(super) struct EnumPlan {
     pub name: String,
     pub members: Vec<(String, i128)>,
-    /// The first member with each value.
-    pub by_value: HashMap<i128, usize>,
+    /// The first member with each value, sorted by value.
+    by_value: Vec<(i128, usize)>,
+}
+
+impl EnumPlan {
+    /// The position of the first member with a value.
+    #[inline]
+    pub fn member(&self, value: i128) -> Option<usize> {
+        let index = self.by_value.binary_search_by_key(&value, |m| m.0).ok()?;
+        Some(self.by_value[index].1)
+    }
 }
 
 /// Nearly every node is a field, so fields are not boxed.
@@ -79,12 +91,22 @@ pub(super) enum Expr {
 
 impl Expr {
     /// Fails for a division by zero and when a result has more than 128 bits.
+    #[inline]
     pub fn evaluate(&self, slots: &[i128]) -> Result<i128, &'static str> {
-        let (left, op, right) = match self {
-            Self::Constant(value) => return Ok(*value),
-            Self::Slot(slot) => return Ok(slots[*slot]),
-            Self::Binary(left, op, right) => (left.evaluate(slots)?, *op, right),
-        };
+        match self {
+            Self::Constant(value) => Ok(*value),
+            Self::Slot(slot) => Ok(slots[*slot]),
+            Self::Binary(left, op, right) => Self::calculate(left, *op, right, slots),
+        }
+    }
+
+    fn calculate(
+        left: &Self,
+        op: Operator,
+        right: &Self,
+        slots: &[i128],
+    ) -> Result<i128, &'static str> {
+        let left = left.evaluate(slots)?;
         match op {
             Operator::Or if left != 0 => Ok(1),
             Operator::And if left == 0 => Ok(0),
@@ -260,6 +282,7 @@ impl Program {
                 slot_plans: Vec::new(),
                 parameters: compiler.parameters(id).len(),
                 dynamic,
+                plain_sizes: None,
                 open: false,
                 min_size: 0,
                 fixed_levels: None,
@@ -269,12 +292,13 @@ impl Program {
         for (scheme, plans) in schemes.iter_mut().zip(slot_plans) {
             scheme.slot_plans = plans;
         }
+        set_plain_sizes(&mut schemes);
         set_sizes(&mut schemes);
         let enums = schema.enums.iter().map(|e| {
-            let mut by_value = HashMap::new();
-            for (i, member) in e.values.iter().enumerate() {
-                by_value.entry(member.value).or_insert(i);
-            }
+            let members = e.values.iter().enumerate();
+            let mut by_value: Vec<_> = members.map(|(i, m)| (m.value, i)).collect();
+            by_value.sort_unstable();
+            by_value.dedup_by_key(|m| m.0);
             EnumPlan {
                 name: e.name.clone(),
                 members: e.values.iter().map(|m| (m.name.clone(), m.value)).collect(),
@@ -665,6 +689,49 @@ fn each_field<'a>(body: &'a [Node], visit: &mut impl FnMut(&'a FieldPlan)) {
                 }
             }
         }
+    }
+}
+
+/// Sets [`SchemePlan::plain_sizes`].
+fn set_plain_sizes(schemes: &mut [SchemePlan]) {
+    let plain = schemes.iter().map(|scheme| {
+        let mut names = HashMap::new();
+        each_field(&scheme.body, &mut |field| {
+            *names.entry(field.name).or_insert(0) += 1;
+        });
+        let mut plain = true;
+        let mut fields = Vec::new();
+        each_field(&scheme.body, &mut |field| {
+            plain &= field.offset.is_none() && !matches!(field.ty, TypePlan::Sized { .. });
+            if field.dynamic {
+                plain &= names[&field.name] == 1 && field.default.is_none();
+                fields.push((field.name, field.ty.clone()));
+            }
+            field.ty.each_size(&mut |size| {
+                plain &= matches!(size, SizePlan::Slot(..));
+            });
+        });
+        plain.then_some(fields)
+    });
+    let plain: Vec<_> = plain.collect();
+    for (scheme, fields) in schemes.iter_mut().zip(plain) {
+        scheme.plain_sizes = fields;
+    }
+    // An inner scheme that has to look ahead needs to know which values the caller gives.
+    loop {
+        let needs_more = |scheme: &SchemePlan| {
+            let mut found = false;
+            each_field(&scheme.body, &mut |field| {
+                if let (TypePlan::Scheme(id, _), false) = (&field.ty, field.exports.is_empty()) {
+                    found |= schemes[*id].dynamic && schemes[*id].plain_sizes.is_none();
+                }
+            });
+            scheme.plain_sizes.is_some() && found
+        };
+        let Some(id) = schemes.iter().position(needs_more) else {
+            break;
+        };
+        schemes[id].plain_sizes = None;
     }
 }
 
