@@ -171,7 +171,7 @@ impl Expr {
         // Something close to the target, which shows the problem in the error message.
         let Range { min, max } = ranges[0];
         let close = match op {
-            Operator::Mul => min.min(max),
+            Operator::Mul | Operator::Shl => min.min(max),
             _ => min.max(max),
         };
         let solution = inner.solve_range(slot, Range::new(close, close), slots)?;
@@ -237,6 +237,11 @@ impl Range {
         if other == i128::MIN {
             return None;
         }
+        // A shift to the left is a multiplication. Shifts by more than 126 are left out.
+        let (op, other) = match (op, in_left) {
+            (Operator::Shl, true) if (0..127).contains(&other) => (Operator::Mul, 1 << other),
+            _ => (op, other),
+        };
         // The sign of a factor or a divisor is that of the result.
         let signed = op == Operator::Mul || (op == Operator::Div && in_left);
         let (Self { min, max }, other) = if signed && other < 0 {
@@ -267,6 +272,21 @@ impl Range {
                 };
                 Self::new(first, last)
             }
+            // `>>` rounds down.
+            (Operator::Shr, true) if (0..127).contains(&other) => {
+                let (factor, most) = (1 << other, (1 << other) - 1);
+                let first = match min {
+                    1.. => min.checked_mul(factor)?,
+                    _ => min.saturating_mul(factor),
+                };
+                let last = match max {
+                    0.. => max.saturating_mul(factor).saturating_add(most),
+                    // The product is a multiple of `factor`, so this cannot overflow.
+                    _ => max.checked_mul(factor)? + most,
+                };
+                Self::new(first, last)
+            }
+            (Operator::Shl | Operator::Shr, false) if other != 0 => self.shifts(op, other),
             (Operator::Div, false) => {
                 let quotients = if other < 0 { self.negated() } else { self };
                 let positive = quotients.divisors(other.abs())?;
@@ -281,6 +301,32 @@ impl Range {
             _ => return None,
         };
         Some([range, Self::EMPTY])
+    }
+
+    /// The distances by which `op` shifts `number`, which is not 0, into this range.
+    #[cfg_attr(kani, kani::requires(self.is_valid() && number != 0 && matches!(op, Operator::Shl | Operator::Shr)))]
+    #[cfg_attr(kani, kani::ensures(|range| range.is_valid() && (range.is_empty() || range.min >= 0)))]
+    #[cfg_attr(kani, kani::ensures(|range| proofs::shifts_into(*range, self, op, number)))]
+    fn shifts(self, op: Operator, number: i128) -> Self {
+        // With the distance, the results only grow or only shrink. Too far is an error.
+        let grows = (op == Operator::Shl) == (number > 0);
+        let result = |distance| op.apply(number, distance);
+        let first = first_distance(|distance| match result(distance) {
+            Ok(result) if grows => result >= self.min,
+            Ok(result) => result <= self.max,
+            Err(_) => true,
+        });
+        let after = first_distance(|distance| match result(distance) {
+            Ok(result) if grows => result > self.max,
+            Ok(result) => result < self.min,
+            Err(_) => true,
+        });
+        match (first, after) {
+            (None, _) => Self::EMPTY,
+            (Some(first), Some(after)) => Self::new(first, after - 1),
+            // Nothing changes after the last bit.
+            (Some(first), None) => Self::new(first, i128::MAX),
+        }
     }
 
     /// The positive divisors for which `dividend`, which is not negative, gives a quotient
@@ -302,6 +348,17 @@ impl Range {
         };
         Some(Self::new(min, max))
     }
+}
+
+/// The first number below 128 for which `test` is true, if it stays true from there on.
+fn first_distance(test: impl Fn(i128) -> bool) -> Option<i128> {
+    let mut first = 0;
+    for step in [64, 32, 16, 8, 4, 2, 1] {
+        if !test(first + step - 1) {
+            first += step;
+        }
+    }
+    test(first).then_some(first)
 }
 
 /// The body of the branch that applies, if any.

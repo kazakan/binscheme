@@ -179,6 +179,11 @@ pub enum Operator {
     Le,
     Gt,
     Ge,
+    BitOr,
+    BitXor,
+    BitAnd,
+    Shl,
+    Shr,
     Add,
     Sub,
     Mul,
@@ -187,6 +192,7 @@ pub enum Operator {
 }
 
 const TOO_LARGE: &str = "the result is too large";
+const NEGATIVE_SHIFT: &str = "shift by a negative number";
 
 impl Operator {
     pub fn as_str(self) -> &'static str {
@@ -199,6 +205,11 @@ impl Operator {
             Self::Le => "<=",
             Self::Gt => ">",
             Self::Ge => ">=",
+            Self::BitOr => "|",
+            Self::BitXor => "^",
+            Self::BitAnd => "&",
+            Self::Shl => "<<",
+            Self::Shr => ">>",
             Self::Add => "+",
             Self::Sub => "-",
             Self::Mul => "*",
@@ -211,6 +222,7 @@ impl Operator {
     #[inline]
     #[cfg_attr(kani, kani::ensures(|result| result.is_err() || right != 0 || !matches!(self, Self::Div | Self::Rem)))]
     #[cfg_attr(kani, kani::ensures(|result| !self.is_condition() || matches!(result, Ok(0 | 1))))]
+    #[cfg_attr(kani, kani::ensures(|result| result.is_err() || right >= 0 || !matches!(self, Self::Shl | Self::Shr)))]
     pub(crate) fn apply(self, left: i128, right: i128) -> Result<i128, &'static str> {
         let result = match self {
             Self::Or => i128::from(left != 0 || right != 0),
@@ -221,6 +233,13 @@ impl Operator {
             Self::Le => i128::from(left <= right),
             Self::Gt => i128::from(left > right),
             Self::Ge => i128::from(left >= right),
+            Self::BitOr => left | right,
+            Self::BitXor => left ^ right,
+            Self::BitAnd => left & right,
+            Self::Shl => return shift_left(left, right),
+            Self::Shr if right < 0 => return Err(NEGATIVE_SHIFT),
+            // Further than this, only the sign is left.
+            Self::Shr => left >> right.min(127),
             Self::Div | Self::Rem if right == 0 => return Err("division by zero"),
             Self::Add => return left.checked_add(right).ok_or(TOO_LARGE),
             Self::Sub => return left.checked_sub(right).ok_or(TOO_LARGE),
@@ -229,6 +248,22 @@ impl Operator {
             Self::Rem => return left.checked_rem(right).ok_or(TOO_LARGE),
         };
         Ok(result)
+    }
+}
+
+/// `left` times 2 to the power of `right`.
+#[cfg_attr(kani, kani::ensures(|result| match result {
+    Ok(value) if left == 0 => *value == 0,
+    Ok(value) => 0 <= right && right < 128 && value >> right == left && value.trailing_zeros() >= right as u32,
+    // The bits that do not fit are not all like the sign.
+    Err(_) => right < 0 || (left != 0 && (right > 127 || left >> (127 - right) != left >> 127)),
+}))]
+fn shift_left(left: i128, right: i128) -> Result<i128, &'static str> {
+    match right {
+        ..0 => Err(NEGATIVE_SHIFT),
+        _ if left == 0 => Ok(0),
+        0..128 if left << right >> right == left => Ok(left << right),
+        _ => Err(TOO_LARGE),
     }
 }
 

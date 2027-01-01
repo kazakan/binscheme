@@ -4,7 +4,14 @@ use super::*;
 /// operators and small numbers.
 #[test]
 fn solve_agrees_with_trying_every_value() {
-    const OPERATORS: [Operator; 4] = [Operator::Add, Operator::Sub, Operator::Mul, Operator::Div];
+    const OPERATORS: [Operator; 6] = [
+        Operator::Add,
+        Operator::Sub,
+        Operator::Mul,
+        Operator::Div,
+        Operator::Shl,
+        Operator::Shr,
+    ];
     let steps = || {
         let others = (-4..=4).chain([7]);
         others.flat_map(|other| OPERATORS.map(|op| [(op, true, other), (op, false, other)]))
@@ -30,13 +37,20 @@ fn solve_agrees_with_trying_every_value() {
                 match expected {
                     // Every value, or none, gives the same.
                     _ if found.is_none() => {
-                        let no_effect = |s: &(_, _, i128)| {
-                            s.2 == 0 && matches!(s.0, Operator::Mul | Operator::Div)
+                        let no_effect = |&(op, in_left, other): &(Operator, bool, i128)| match op {
+                            Operator::Mul | Operator::Div => other == 0,
+                            Operator::Shl | Operator::Shr if in_left => other < 0,
+                            Operator::Shl | Operator::Shr => other == 0,
+                            _ => false,
                         };
                         assert!(no_effect(first) || no_effect(second), "{e:?} = {target}");
                     }
                     Some(index) => assert_eq!(found, Some(values[index]), "{e:?} = {target}"),
-                    None => assert!(!leads, "{e:?} = {target}: {found:?}"),
+                    // Shifts can need larger values than those.
+                    None => assert!(
+                        !leads || found.unwrap().abs() > 400,
+                        "{e:?} = {target}: {found:?}"
+                    ),
                 }
             }
         }

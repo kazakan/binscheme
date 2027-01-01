@@ -35,7 +35,7 @@ impl Range {
 /// Whether `ranges` hold the values that lead into `target`, and no others.
 pub fn undoes(ranges: [Range; 2], target: Range, op: Operator, in_left: bool, other: i128) -> bool {
     let value: i128 = match op {
-        Operator::Mul | Operator::Div => kani::any::<i16>().into(),
+        Operator::Mul | Operator::Div | Operator::Shl | Operator::Shr => kani::any::<i16>().into(),
         _ => kani::any(),
     };
     if value == i128::MIN {
@@ -51,6 +51,16 @@ pub fn undoes(ranges: [Range; 2], target: Range, op: Operator, in_left: bool, ot
         Ok(result) => found == target.contains(result),
         Err(_) => true,
     }
+}
+
+/// Whether `range` holds the distances that shift `number` into `target`, and no others.
+pub fn shifts_into(range: Range, target: Range, op: Operator, number: i128) -> bool {
+    let distance = kani::any();
+    let leads = match op.apply(number, distance) {
+        Ok(result) => target.contains(result),
+        Err(_) => false,
+    };
+    range.contains(distance) == leads
 }
 
 fn any_range() -> Range {
@@ -94,6 +104,31 @@ fn undo_multiplication() {
 #[kani::unwind(3)]
 fn undo_division_by_the_value() {
     small_range().before(Operator::Div, false, small());
+}
+
+// One proof for each operator, because Kani then leaves out the slow `*` and `/`.
+#[kani::proof_for_contract(Range::before)]
+#[kani::unwind(3)]
+fn undo_shifts_to_the_left() {
+    small_range().before(Operator::Shl, true, i128::from(kani::any::<u8>() % 8));
+}
+
+#[kani::proof_for_contract(Range::before)]
+#[kani::unwind(3)]
+fn undo_shifts_to_the_right() {
+    small_range().before(Operator::Shr, true, i128::from(kani::any::<u8>() % 8));
+}
+
+#[kani::proof_for_contract(Range::shifts)]
+#[kani::unwind(9)]
+fn distances_to_the_left() {
+    small_range().shifts(Operator::Shl, small());
+}
+
+#[kani::proof_for_contract(Range::shifts)]
+#[kani::unwind(9)]
+fn distances_to_the_right() {
+    small_range().shifts(Operator::Shr, small());
 }
 
 #[kani::proof_for_contract(Range::divisors)]

@@ -282,7 +282,23 @@ A string with `until 0` ends at the first zero code unit, which is not part of t
 #### 4.3.4. Sizes
 A size is an integer, a field reference, or a calculation with them. `$FIELD_REF` names an integer field that is serialized before the field using it, or a parameter of the scheme (see 4.7). To reach a field of a nested scheme, separate the names with `.`, as in `$header.length`.
 
-The operators are `+`, `-`, `*`, `/` and `%`, with the precedence of C, and parentheses. `/` rounds towards zero. A negative result, a division by zero and a result outside of -2^127 to 2^127 - 1 are errors.
+The operators are `+`, `-`, `*`, `/`, `%`, `<<`, `>>`, `&`, `^` and `|`, with the precedence of C (see 4.4), and parentheses. `/` rounds towards zero. A negative size or offset, a division by zero and a result outside of -2^127 to 2^127 - 1 are errors.
+
+The last five work on the bits of a number:
+
+*   `a & b`, `a ^ b` and `a | b` combine the bits of two numbers: and, exclusive or, or.
+*   `a << b` is `a` times 2^`b`. `a >> b` is `a` divided by 2^`b`, rounded down. A negative `b` is an error.
+
+Numbers have no fixed width. A negative number acts as if its two's complement had endless `1` bits in front, so `-1 & 0xFF` is `255` and `-1 >> 4` is `-1`. There is no operator that inverts all bits, because its result would depend on a width. `$x ^ 0xFFFF` inverts the lowest 16 bits.
+
+```
+scheme Frame {
+    uint16_be type_and_length; // 4 bits and 12 bits
+    array<uint8_be, $type_and_length & 0x0FFF> data;
+    uint8_be block_size;       // the exponent of a power of two
+    array<uint8_be, 1 << $block_size> block;
+};
+```
 
 ```
 scheme Datagram {
@@ -295,9 +311,9 @@ scheme Datagram {
 The size counts elements for an `array` and bytes for a string or `sized`.
 
 When writing:
-*   If no value is given for a referenced field, it is computed from the actual size of the data. In a calculation this is possible if the field occurs in it once, not within `%`, and the other fields in it have a value: one that is given, one that is computed, or a default value.
+*   If no value is given for a referenced field, it is computed from the actual size of the data. In a calculation this is possible if the field occurs in it once, not within `%`, `&`, `^` or `|`, and the other fields in it have a value: one that is given, one that is computed, or a default value.
 *   If several fields could be computed from the same calculation, those with a default value take it, in declaration order, until one is left.
-*   If several values are possible because `/` rounds, the one closest to 0 is used, and the positive one of two.
+*   If several values are possible because `/` or `>>` rounds, the one closest to 0 is used, and the positive one of two.
 *   If a value is given and the size calculated from it differs from the actual size, it is an error.
 *   If several fields refer to the same size field, they must lead to the same value.
 *   A size that does not fit in the referenced field's type is an error.
@@ -333,19 +349,33 @@ The bytes are a region of their own: what is inside cannot read past its end, an
 
 You can conditionally include fields based on the value of a previously defined field using `if`/`else if`/`else` blocks. This is useful for defining variant data structures like network packets.
 
-**Operators:** `&&`, `||`, `==`, `!=`, `>`, `>=`, `<`, `<=`, `+`, `-`, `*`, `/`, `%`
+**Operators:** `&&`, `||`, `==`, `!=`, `>`, `>=`, `<`, `<=`, `|`, `^`, `&`, `<<`, `>>`, `+`, `-`, `*`, `/`, `%`
 
 Precedence follows C. From the tightest to the loosest:
 
 1.  `( )`
 2.  `*`, `/`, `%`
 3.  `+`, `-`
-4.  `>`, `>=`, `<`, `<=`
-5.  `==`, `!=`
-6.  `&&`
-7.  `||`
+4.  `<<`, `>>`
+5.  `>`, `>=`, `<`, `<=`
+6.  `==`, `!=`
+7.  `&`
+8.  `^`
+9.  `|`
+10. `&&`
+11. `||`
 
-The arithmetic operators work as in 4.3.4.
+The operators that calculate work as in 4.3.4.
+
+In C, `flags & 4 == 4` means `flags & (4 == 4)`, while many other languages read it as `(flags & 4) == 4`. To avoid this trap, `&`, `^` or `|` next to a comparison without parentheses is an error:
+
+```
+scheme Options {
+    uint8_be flags;
+    if (flags & 0x80) { uint32_be id; }           // the highest bit is set
+    if ((flags & 0x03) == 2) { uint16_be size; }  // the parentheses are required
+};
+```
 
 Operators of the same precedence group from left to right. For example, `a == 1 || a == 2 && b == 3` means `a == 1 || (a == 2 && b == 3)`.
 
@@ -525,7 +555,7 @@ Field names must be unique within a scheme, except that different branches of th
 ### 6.5. `Expression`
 Represents a binary operation in a condition, a size, an offset or an argument.
 - `left`, `right`: An `Expression`, a `FieldReference`, an `EnumMemberReference`, or an integer.
-- `op` (text): The operator, such as `==`, `&&` or `+`.
+- `op` (text): The operator, such as `==`, `&&`, `+` or `<<`.
 
 ### 6.6. `Field`
 Represents a single field within a `Scheme` or `ConditionalBlock`.

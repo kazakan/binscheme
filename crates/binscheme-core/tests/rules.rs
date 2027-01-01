@@ -266,6 +266,52 @@ fn condition_precedence() {
 }
 
 #[test]
+fn bit_operators() {
+    let condition = |text: &str| {
+        show(&only_condition(&format!(
+            "scheme A {{ uint8_be a; uint8_be b; if ({text}) {{ uint8_be x; }} }}"
+        )))
+    };
+    assert_eq!(condition("a | b ^ 1 & 2"), "(a | (b ^ (1 & 2)))");
+    assert_eq!(condition("a & 1 << 2 + b"), "(a & (1 << (2 + b)))");
+    assert_eq!(condition("a >> 1 << b"), "((a >> 1) << b)");
+    assert_eq!(condition("a & 1 && b | 2"), "((a & 1) && (b | 2))");
+    // Like in C, and without a trap.
+    assert_eq!(condition("a << 1 > b >> 1"), "((a << 1) > (b >> 1))");
+    assert_eq!(condition("(a & 3) == (b | 1)"), "((a & 3) == (b | 1))");
+    assert_eq!(condition("a & (b == 1)"), "(a & (b == 1))");
+
+    let with = |condition: &str| format!("scheme A {{ uint8_be a;\nif ({condition}) {{ A b; }} }}");
+    let message = "`&` next to `==` needs parentheses";
+    syntax(&with("a & 4 == 4"), 2, 11, message);
+    syntax(&with("4 == a & 4"), 2, 7, message);
+    syntax(&with("a == 1 ^ 2 != 3"), 2, 7, "`^` next to `==`");
+    syntax(&with("a < 1 | 2"), 2, 7, "`|` next to `<`");
+    syntax(&with("~a"), 2, 5, "unexpected character `~`");
+    syntax(&with("a & & a"), 2, 9, "expected a field");
+
+    let schema = ok("scheme A { array<uint8_be, 1 << 3 | 1> a; uint8_be n;
+                     array<array<uint8_be,$n>>1>,$n&3>b; }");
+    let fields = &schema.schemes["A"];
+    let Type::Array { element, size } = &fields.field("b").unwrap().ty else {
+        panic!("not an array");
+    };
+    assert!(matches!(size, Size::Expression(e) if show(e) == "(n & 3)"));
+    assert!(
+        matches!(&**element, Type::Array { size: Size::Expression(e), .. } if show(e) == "(n >> 1)")
+    );
+    let Type::Array { size, .. } = &fields.field("a").unwrap().ty else {
+        panic!("not an array");
+    };
+    assert_eq!(*size, Size::Fixed(9));
+    schema_error(
+        "scheme A { array<uint8_be, 1 << 2 - 3> a; }",
+        "shift by a negative number",
+    );
+    schema_error("scheme A { array<uint8_be, 1 << 127> a; }", "too large");
+}
+
+#[test]
 fn condition_references() {
     // A field hides an enum with the same name.
     let condition = only_condition(
