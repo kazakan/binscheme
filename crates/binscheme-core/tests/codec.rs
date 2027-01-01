@@ -537,12 +537,219 @@ fn instances_can_be_encoded() {
     assert_eq!(bytes, [1, 2, 2, 0]);
 }
 
+const PARTS: &str = "
+    enum E : uint8_be { A = 1 }
+    scheme Size { bit2 flags; bit3 n; }
+    scheme Head { Size size; uint8_be kind; }
+    scheme Point { uint8_be x; E e; }
+    scheme S {
+        Head head;
+        bit1 b; array<bit3, $head.size.n> bits; bit1 c;
+        if (head.kind == 1) { string_utf8<$head.size.n> body; } else { Point body; }
+        Point point;
+        array<Point, $head.size.n> points;
+        string_utf16_le<4> name;
+    }";
+
+fn parts() -> (Codec, [Vec<u8>; 2]) {
+    let codec = codec(PARTS, "S");
+    let bits = [0b1001_0101];
+    let first = [&[0x50, 1][..], &bits, b"hi", &[3, 1, 4, 2, 5, 1], b"x\0y\0"].concat();
+    let second = [&[0x00, 0, 0x40][..], &[6, 1, 7, 9], b"z\0\0\0"].concat();
+    (codec, [first, second])
+}
+
+fn member() -> Value {
+    Value::EnumMember(EnumMemberReference {
+        enum_name: "E".to_string(),
+        member: "A".to_string(),
+    })
+}
+
+#[test]
+fn views_read_single_fields() {
+    let (codec, [first, second]) = parts();
+    for data in [&first, &second] {
+        let all = codec.decode(data).unwrap();
+        let view = codec.view(data).unwrap();
+        let names: Vec<_> = all.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(view.names(), names);
+        for (name, value) in all {
+            assert!(view.contains(&name));
+            assert_eq!(view.get(&name).unwrap(), Some(value));
+        }
+    }
+
+    let view = codec.view(first.clone()).unwrap();
+    assert_eq!(view.get("head.size.n").unwrap(), Some(int(2)));
+    assert_eq!(view.get("bits").unwrap(), Some(ints(&[1, 2])));
+    assert_eq!(view.get("body").unwrap(), Some(text("hi")));
+    assert_eq!(view.get("point.e").unwrap(), Some(member()));
+    for missing in [
+        "",
+        "nope",
+        "body.x",
+        "point.nope",
+        "points.x",
+        "head.",
+        ".head",
+        "x",
+    ] {
+        assert_eq!(view.get(missing).unwrap(), None, "{missing}");
+        assert!(!view.contains(missing));
+    }
+    let view = codec.view(&second).unwrap();
+    assert_eq!(view.get("body.x").unwrap(), Some(int(6)));
+}
+
+#[test]
+fn views_check_sizes_first_and_text_later() {
+    let (codec, [mut data, _]) = parts();
+    data.push(0);
+    error(codec.view(&data), "", "1 bytes are left");
+    data.pop();
+    for end in 0..data.len() {
+        let expected = codec.decode(&data[..end]).unwrap_err();
+        assert_eq!(codec.view(&data[..end]).unwrap_err(), expected);
+    }
+    data[3] = 0xff;
+    let view = codec.view(&data).unwrap();
+    assert!(view.contains("body"));
+    assert!(view.get("point").is_ok());
+    assert_eq!(
+        view.get("body").unwrap_err(),
+        codec.decode(&data).unwrap_err()
+    );
+}
+
+#[test]
+fn many_values_and_columns() {
+    let (codec, [first, second]) = parts();
+    let stream = [&first[..], &second, &first].concat();
+    let values = codec.decode_many(&stream).unwrap();
+    let expected = [&first, &second, &first].map(|data| codec.decode(data).unwrap());
+    assert_eq!(values, expected);
+
+    let paths = [
+        "body.x",
+        "head.size.n",
+        "head",
+        "head.size",
+        "body",
+        "c",
+        "head.size.n",
+    ];
+    let columns = codec.decode_columns(&stream, &paths).unwrap();
+    assert_eq!(columns[0], [None, Some(int(6)), None]);
+    for (path, column) in paths.iter().zip(&columns) {
+        let views = [&first, &second, &first].map(|d| codec.view(d).unwrap().get(path).unwrap());
+        assert_eq!(column[..], views, "{path}");
+    }
+
+    assert!(codec.decode_many(b"").unwrap().is_empty());
+    assert_eq!(codec.decode_columns(b"", &["c"]).unwrap(), [[]]);
+    let no_fields: [&str; 0] = [];
+    assert!(codec
+        .decode_columns(&stream, &no_fields)
+        .unwrap()
+        .is_empty());
+    for unknown in ["", "nope", "points.x", "head.kind.x", "x"] {
+        error(
+            codec.decode_columns(b"", &[unknown]),
+            unknown,
+            "no such field",
+        );
+    }
+}
+
+#[test]
+fn errors_in_many_values_have_an_index_and_an_offset() {
+    let (codec, [first, _]) = parts();
+    let mut stream = first.repeat(3);
+    stream.pop();
+    let many = codec.decode_many(&stream).unwrap_err();
+    assert_eq!(
+        (many.path(), many.offset()),
+        ("[2].name", Some(first.len() * 3 - 4))
+    );
+    assert_eq!(codec.decode_columns(&stream, &["c"]).unwrap_err(), many);
+
+    stream = first.repeat(2);
+    stream[first.len() + 3] = 0xff;
+    let many = codec.decode_many(&stream).unwrap_err();
+    assert_eq!(
+        (many.path(), many.offset()),
+        ("[1].body", Some(first.len() + 3))
+    );
+    assert_eq!(codec.decode_columns(&stream, &["body"]).unwrap_err(), many);
+    assert!(codec.decode_columns(&stream, &["c"]).is_ok());
+}
+
+#[test]
+fn values_without_bytes_cannot_follow_each_other() {
+    let codec = codec("scheme S { array<uint8_be, 0> a; }", "S");
+    error(codec.decode_many(b"x"), "[0]", "takes no bytes");
+    error(codec.decode_columns(b"x", &["a"]), "[0]", "takes no bytes");
+}
+
+#[test]
+fn skipped_values_have_the_same_limits() {
+    let source = "scheme A { uint8_be x; } scheme B { A a; } scheme E { array<uint8_be, 0> e; }
+                  scheme S { uint8_be n; array<B, $n> bs; array<array<E, 3>, $n> es; }";
+    let codec = codec(source, "S");
+    let data = [2, 1, 1];
+    assert!(codec.view(data).is_ok());
+    let limits = [(2, 65536), (3, 2), (3, 3)].map(|(max_depth, max_empty_elements)| Limits {
+        max_depth,
+        max_empty_elements,
+    });
+    for (limits, valid) in limits.into_iter().zip([false, false, true]) {
+        let codec = codec.clone().with_limits(limits);
+        let decoded = codec.decode(&data);
+        assert_eq!(decoded.is_ok(), valid);
+        assert_eq!(codec.view(data).err(), decoded.err());
+    }
+}
+
+fn partial_readers_agree(codec: &Codec, bytes: &[u8]) {
+    let view = codec.view(bytes);
+    match codec.decode(bytes) {
+        Ok(value) => {
+            let view = view.unwrap();
+            assert!(view
+                .names()
+                .into_iter()
+                .eq(value.iter().map(|(name, _)| name)));
+            for (name, value) in value {
+                assert_eq!(view.get(&name).unwrap(), Some(value));
+            }
+        }
+        // A view does not check the text.
+        Err(e) if e.message().contains("the text is not valid") => {}
+        Err(e) => assert_eq!(view.unwrap_err(), e),
+    }
+    if let Ok(values) = codec.decode_many(bytes) {
+        let names: Vec<_> = values.iter().flatten().map(|(name, _)| name).collect();
+        let columns = codec.decode_columns(bytes, &names).unwrap();
+        for (name, column) in names.iter().zip(columns) {
+            let expected = values.iter().map(|fields| {
+                let mut fields = fields.iter();
+                fields
+                    .find(|(n, _)| n == *name)
+                    .map(|(_, value)| value.clone())
+            });
+            assert!(column.into_iter().eq(expected), "{name}");
+        }
+    }
+}
+
 /// Whatever the input is, decoding ends without a panic, and what it returns can be
 /// written again to the same value.
 #[test]
 fn random_input() {
     let sources = [
         BRANCHES,
+        PARTS,
         "enum E : uint8_be { A = 1 } scheme P { bit3 a; bit2 b; string_utf8<$b> s; E e; }
          scheme S { uint8_be n; array<P, $n> ps; array<bit3, $n> bs; float32 f; string_utf16_le<4> u;
                     if (n < 3) { S next; } else { int16_le z; } }",
@@ -559,9 +766,11 @@ fn random_input() {
         let mut read = 0;
         for _ in 0..20_000 {
             let bytes: Vec<_> = (0..random() % 40).map(|_| (random() % 5) as u8).collect();
+            partial_readers_agree(&codec, &bytes);
             let Ok((value, size)) = codec.decode_prefix(&bytes) else {
                 continue;
             };
+            partial_readers_agree(&codec, &bytes[..size]);
             read += 1;
             let written = codec.encode(&value).unwrap();
             assert_eq!(written.len(), size);

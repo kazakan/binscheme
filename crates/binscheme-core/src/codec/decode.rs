@@ -1,5 +1,6 @@
 use super::plan::{
-    active, min_bits, min_size, EnumId, FieldPlan, NameId, Node, Program, SizePlan, TypePlan,
+    active, fixed_levels, min_bits, min_size, EnumId, FieldPlan, NameId, Node, Program, SizePlan,
+    TypePlan,
 };
 use super::{in_element, in_field, CodecError, Failure, Limits, StackGuard};
 use crate::model::{Encoding, Endian, IntegerType};
@@ -35,44 +36,86 @@ pub trait Builder {
     fn start_list(&self) -> Self::List;
     fn element(&self, list: &mut Self::List, value: Self::Value) -> Result<(), Self::Error>;
     fn finish_list(&self, list: Self::List) -> Self::Value;
+
+    /// A stand-in for every value, when the caller only needs to know where values end.
+    /// Parts of the data are then passed over, and text is not checked.
+    fn skipped(&self) -> Option<Self::Value> {
+        None
+    }
 }
 
-pub fn run<B: Builder>(
-    program: &Program,
-    root: usize,
-    limits: Limits,
-    data: &[u8],
-    builder: &B,
-) -> Result<(B::Value, usize), B::Error> {
-    let mut decoder = Decoder {
-        program,
-        limits,
-        stack: StackGuard::new(),
-        data,
-        builder,
-        position: 0,
-        used_bits: 0,
-        slots: Vec::new(),
-    };
-    let value = decoder.scheme(root, 1)?;
-    Ok((value, decoder.position))
-}
-
-struct Decoder<'a, B> {
+pub(super) struct Decoder<'a, B> {
     program: &'a Program,
     limits: Limits,
     stack: StackGuard,
     data: &'a [u8],
     builder: &'a B,
-    position: usize,
+    pub position: usize,
     /// How many bits of the byte before `position` the current run of bits has used. 0
     /// when the run goes on with a new byte.
-    used_bits: u8,
+    pub used_bits: u8,
     /// The slots of the schemes that are being read, the innermost last.
-    slots: Vec<i128>,
+    pub slots: Vec<i128>,
 }
 
 impl<'a, B: Builder> Decoder<'a, B> {
+    pub fn new(program: &'a Program, limits: Limits, data: &'a [u8], builder: &'a B) -> Self {
+        Self {
+            program,
+            limits,
+            stack: StackGuard::new(),
+            data,
+            builder,
+            position: 0,
+            used_bits: 0,
+            slots: Vec::new(),
+        }
+    }
+
+    /// Like [`field`](Self::field), but builds the value with another builder.
+    pub fn field_with<C: Builder>(
+        &mut self,
+        builder: &C,
+        field: &FieldPlan,
+        base: usize,
+        depth: usize,
+    ) -> Result<C::Value, C::Error> {
+        let mut decoder = Decoder {
+            program: self.program,
+            limits: self.limits,
+            stack: self.stack,
+            data: self.data,
+            builder,
+            position: self.position,
+            used_bits: self.used_bits,
+            slots: std::mem::take(&mut self.slots),
+        };
+        let result = decoder.field(field, base, depth);
+        self.position = decoder.position;
+        self.used_bits = decoder.used_bits;
+        self.slots = decoder.slots;
+        result
+    }
+
+    /// Reads one value after another until the data ends.
+    pub fn repeat(
+        &mut self,
+        mut read: impl FnMut(&mut Self) -> Result<(), B::Error>,
+    ) -> Result<(), B::Error> {
+        let mut index = 0;
+        while self.position < self.data.len() {
+            let start = self.position;
+            read(self).map_err(|e| in_element(e, index))?;
+            self.slots.clear();
+            if self.position == start {
+                let error = self.fail("takes no bytes, so the values after it cannot be found");
+                return error.map_err(|e| in_element(e, index));
+            }
+            index += 1;
+        }
+        Ok(())
+    }
+
     fn fail<T>(&self, message: impl Into<String>) -> Result<T, B::Error> {
         Err(CodecError::new(message).at(self.position).into())
     }
@@ -106,7 +149,23 @@ impl<'a, B: Builder> Decoder<'a, B> {
     }
 
     /// Leaves the slots of the scheme for the caller, who must remove them.
-    fn scheme(&mut self, id: usize, depth: usize) -> Result<B::Value, B::Error> {
+    pub fn scheme(&mut self, id: usize, depth: usize) -> Result<B::Value, B::Error> {
+        let mut fields = self.builder.start_fields();
+        self.fields(id, depth, &mut |decoder, field, base| {
+            let value = decoder.field(field, base, depth)?;
+            decoder.builder.field(&mut fields, field.name, value)
+        })?;
+        Ok(self.builder.finish_fields(fields))
+    }
+
+    /// Calls `visit` at the start of every field of a scheme, with the position of its
+    /// slots. It must read the field. Leaves the slots like [`scheme`](Self::scheme).
+    pub fn fields(
+        &mut self,
+        id: usize,
+        depth: usize,
+        visit: &mut impl FnMut(&mut Self, &'a FieldPlan, usize) -> Result<(), B::Error>,
+    ) -> Result<(), B::Error> {
         if depth > self.limits.max_depth {
             let limit = self.limits.max_depth;
             return self.fail(format!("schemes are nested more than {limit} levels deep"));
@@ -115,51 +174,59 @@ impl<'a, B: Builder> Decoder<'a, B> {
         let plan = &self.program.schemes[id];
         let base = self.slots.len();
         self.slots.resize(base + plan.slots, 0);
-        let mut fields = self.builder.start_fields();
-        self.body(&plan.body, base, depth, &mut fields)?;
-        Ok(self.builder.finish_fields(fields))
+        self.body(&plan.body, base, visit)
     }
 
     fn body(
         &mut self,
         body: &'a [Node],
         base: usize,
-        depth: usize,
-        fields: &mut B::Fields,
+        visit: &mut impl FnMut(&mut Self, &'a FieldPlan, usize) -> Result<(), B::Error>,
     ) -> Result<(), B::Error> {
         for node in body {
             match node {
                 Node::Field(field) => {
-                    let value = self
-                        .field(field, base, depth)
+                    if field.new_run {
+                        self.used_bits = 0;
+                    }
+                    visit(self, field, base)
                         .map_err(|e| in_field(e, &self.program.names()[field.name]))?;
-                    self.builder.field(fields, field.name, value)?;
                 }
                 Node::Conditional(branches) => {
                     let body = active(branches, &self.slots[base..]);
-                    self.body(body, base, depth, fields)?;
+                    self.body(body, base, visit)?;
                 }
             }
         }
         Ok(())
     }
 
-    fn field(
+    /// Passes over `size` bytes of values of a type, if the builder does not need them
+    /// and reading them could not fail.
+    fn skip(&mut self, ty: &TypePlan, size: u64, depth: usize) -> Option<B::Value> {
+        let value = self.builder.skipped()?;
+        let levels = fixed_levels(ty, &self.program.schemes)?;
+        let left = (self.data.len() - self.position) as u64;
+        if depth.saturating_add(levels) > self.limits.max_depth || size > left {
+            return None;
+        }
+        self.position += size as usize;
+        Some(value)
+    }
+
+    pub fn field(
         &mut self,
         field: &'a FieldPlan,
         base: usize,
         depth: usize,
     ) -> Result<B::Value, B::Error> {
-        if field.new_run {
-            self.used_bits = 0;
-        }
         let value = match &field.ty {
             TypePlan::Integer(ty) | TypePlan::Enum(_, ty) => self.integer(*ty)?,
             TypePlan::Bit(bits) => {
                 let (bytes, start) = self.take_bits(u128::from(*bits))?;
                 i128::from(bits_at(bytes, u64::from(start), *bits))
             }
-            TypePlan::Scheme(id) => {
+            TypePlan::Scheme(id) if !field.exports.is_empty() => {
                 let inner = self.slots.len();
                 let value = self.scheme(*id, depth + 1)?;
                 for &(from, to) in &field.exports {
@@ -200,6 +267,10 @@ impl<'a, B: Builder> Decoder<'a, B> {
                 })
             }
             TypePlan::Scheme(id) => {
+                let size = self.program.schemes[*id].min_size;
+                if let Some(value) = self.skip(ty, size, depth) {
+                    return Ok(value);
+                }
                 let inner = self.slots.len();
                 let value = self.scheme(*id, depth + 1)?;
                 self.slots.truncate(inner);
@@ -289,6 +360,11 @@ impl<'a, B: Builder> Decoder<'a, B> {
                 "{count} elements need at least {needed} bytes, but only {left} are left"
             ));
         }
+        if element_size > 0 && element_bits.is_none() {
+            if let Some(value) = self.skip(element, needed, depth) {
+                return Ok(value);
+            }
+        }
         if let TypePlan::Integer(ty) = element {
             let bytes = self.take(count * element_size)?;
             if ty.bits == 8 && !ty.signed {
@@ -322,6 +398,13 @@ impl<'a, B: Builder> Decoder<'a, B> {
         let start = self.position;
         let invalid = |what: &str| CodecError::new(format!("the text is not valid {what}"));
         let mut bytes = self.take(size)?;
+        if encoding != Encoding::Utf8 && bytes.len() % 2 != 0 {
+            let message = format!("a UTF-16 string cannot take {size} bytes");
+            return Err(CodecError::new(message).at(start).into());
+        }
+        if let Some(value) = self.builder.skipped() {
+            return Ok(value);
+        }
         if encoding == Encoding::Utf8 {
             while let (true, [rest @ .., 0]) = (fixed, bytes) {
                 bytes = rest;
@@ -330,10 +413,6 @@ impl<'a, B: Builder> Decoder<'a, B> {
                 Ok(text) => self.builder.string(text),
                 Err(e) => Err(invalid("UTF-8").at(start + e.valid_up_to()).into()),
             };
-        }
-        if bytes.len() % 2 != 0 {
-            let message = format!("a UTF-16 string cannot take {size} bytes");
-            return Err(CodecError::new(message).at(start).into());
         }
         while let (true, [rest @ .., 0, 0]) = (fixed, bytes) {
             bytes = rest;
