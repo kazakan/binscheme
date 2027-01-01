@@ -1,4 +1,6 @@
-use super::plan::{active, min_size, EnumId, FieldPlan, NameId, Node, Program, SizePlan, TypePlan};
+use super::plan::{
+    active, min_bits, min_size, EnumId, FieldPlan, NameId, Node, Program, SizePlan, TypePlan,
+};
 use super::{in_element, in_field, CodecError, Failure, Limits, StackGuard};
 use crate::model::{Encoding, Endian, IntegerType};
 
@@ -17,7 +19,7 @@ pub trait Builder {
     fn string(&self, value: &str) -> Result<Self::Value, Self::Error>;
     /// An array of unsigned 8-bit integers.
     fn bytes(&self, value: &[u8]) -> Result<Self::Value, Self::Error>;
-    /// An array of wider or signed integers.
+    /// An array of other integers.
     fn integers(
         &self,
         values: impl ExactSizeIterator<Item = i64>,
@@ -49,7 +51,7 @@ pub fn run<B: Builder>(
         data,
         builder,
         position: 0,
-        bits: 0,
+        used_bits: 0,
         slots: Vec::new(),
     };
     let value = decoder.scheme(root, 1)?;
@@ -63,8 +65,9 @@ struct Decoder<'a, B> {
     data: &'a [u8],
     builder: &'a B,
     position: usize,
-    /// The byte that the current run of bit fields is in.
-    bits: u8,
+    /// How many bits of the byte before `position` the current run of bits has used. 0
+    /// when the run goes on with a new byte.
+    used_bits: u8,
     /// The slots of the schemes that are being read, the innermost last.
     slots: Vec<i128>,
 }
@@ -83,6 +86,23 @@ impl<'a, B: Builder> Decoder<'a, B> {
         let size = size as usize;
         self.position += size;
         Ok(&rest[..size])
+    }
+
+    /// The bits that are left in the last byte of the current run.
+    fn unread_bits(&self) -> u8 {
+        (8 - self.used_bits) % 8
+    }
+
+    /// Continues the current run of bits. Returns the bytes that hold them and the
+    /// position of the first bit.
+    fn take_bits(&mut self, bits: u128) -> Result<(&'a [u8], u8), B::Error> {
+        let start = self.used_bits;
+        let first = self.position - usize::from(start > 0);
+        let new = bits.saturating_sub(u128::from(self.unread_bits()));
+        // At most 7/8 of a 64-bit count, rounded up.
+        self.take(new.div_ceil(8) as u64)?;
+        self.used_bits = ((u128::from(start) + bits) % 8) as u8;
+        Ok((&self.data[first..self.position], start))
     }
 
     /// Leaves the slots of the scheme for the caller, who must remove them.
@@ -130,13 +150,14 @@ impl<'a, B: Builder> Decoder<'a, B> {
         base: usize,
         depth: usize,
     ) -> Result<B::Value, B::Error> {
+        if field.new_run {
+            self.used_bits = 0;
+        }
         let value = match &field.ty {
             TypePlan::Integer(ty) | TypePlan::Enum(_, ty) => self.integer(*ty)?,
-            TypePlan::Bit(bit) => {
-                if bit.first {
-                    self.bits = self.take(1)?[0];
-                }
-                i128::from(self.bits >> bit.shift & ((1 << bit.bits) - 1))
+            TypePlan::Bit(bits) => {
+                let (bytes, start) = self.take_bits(u128::from(*bits))?;
+                i128::from(bits_at(bytes, u64::from(start), *bits))
             }
             TypePlan::Scheme(id) => {
                 let inner = self.slots.len();
@@ -168,7 +189,7 @@ impl<'a, B: Builder> Decoder<'a, B> {
                 let value = self.integer(*ty)?;
                 self.enumeration(*id, value)
             }
-            TypePlan::Bit(_) => unreachable!("bit fields are only read as fields"),
+            TypePlan::Bit(_) => unreachable!("arrays read their bits themselves"),
             TypePlan::Float { bits, endian } => {
                 let bytes = self.take(u64::from(bits / 8))?;
                 let raw = unsigned(bytes, *endian);
@@ -233,8 +254,21 @@ impl<'a, B: Builder> Decoder<'a, B> {
         base: usize,
         depth: usize,
     ) -> Result<B::Value, B::Error> {
+        if let TypePlan::Bit(bits) = element {
+            let (bytes, start) = self.take_bits(u128::from(count) * u128::from(*bits))?;
+            let values = (0..count as usize).map(|index| {
+                let position = u64::from(start) + index as u64 * u64::from(*bits);
+                i64::from(bits_at(bytes, position, *bits))
+            });
+            return self.builder.integers(values);
+        }
         let left = (self.data.len() - self.position) as u64;
-        let element_size = min_size(element, &self.program.schemes);
+        let element_bits = min_bits(element);
+        let element_size = match element_bits {
+            Some(bits) => bits,
+            None => min_size(element, &self.program.schemes),
+        };
+        let needed = count.saturating_mul(element_size);
         if element_size == 0 {
             let limit = self.limits.max_empty_elements;
             if count > limit {
@@ -243,10 +277,16 @@ impl<'a, B: Builder> Decoder<'a, B> {
                      be empty"
                 ));
             }
-        } else if count.saturating_mul(element_size) > left {
+        } else if element_bits.is_some() {
+            let left = left.saturating_mul(8) + u64::from(self.unread_bits());
+            if needed > left {
+                return self.fail(format!(
+                    "{count} elements need at least {needed} bits, but only {left} are left"
+                ));
+            }
+        } else if needed > left {
             return self.fail(format!(
-                "{count} elements need at least {} bytes, but only {left} are left",
-                count.saturating_mul(element_size)
+                "{count} elements need at least {needed} bytes, but only {left} are left"
             ));
         }
         if let TypePlan::Integer(ty) = element {
@@ -316,6 +356,15 @@ fn unsigned(bytes: &[u8], endian: Endian) -> u64 {
         Endian::Big => bytes.iter().fold(0, add),
         Endian::Little => bytes.iter().rev().fold(0, add),
     }
+}
+
+/// Up to 7 bits from a bit position. They can be spread over two bytes.
+fn bits_at(bytes: &[u8], position: u64, bits: u8) -> u8 {
+    let byte = (position / 8) as usize;
+    let next = bytes.get(byte + 1).copied().unwrap_or(0);
+    let pair = u16::from_be_bytes([bytes[byte], next]);
+    let after = 16 - (position % 8) as u8 - bits;
+    (pair >> after) as u8 & ((1 << bits) - 1)
 }
 
 fn sign_extend(raw: u64, bits: u8) -> i64 {

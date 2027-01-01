@@ -101,24 +101,17 @@ impl<'a> Symbols<'a> {
     fn body(&self, items: &'a [ast::Item], scope: &mut Scope<'a>) -> Result<Body> {
         let mut body = Body::default();
         let mut added = Vec::new();
-        // Bits already used in the current byte by a run of bit fields.
-        let mut used_bits = 0;
+        // How many bits of the current byte a run of bits may have used so far. There is
+        // more than one possibility after a dynamic-size array.
+        let mut offsets = vec![0];
         for item in items {
             match item {
                 ast::Item::Field(field) => {
                     let name = &field.name.text;
-                    if let TypeKind::Bit { bits } = field.ty.kind {
-                        if used_bits + bits > 8 {
-                            let message = format!(
-                                "`{name}` crosses a byte boundary: only {} bits are left",
-                                8 - used_bits
-                            );
-                            return Err(Error::schema(field.ty.pos, message));
-                        }
-                        used_bits = (used_bits + bits) % 8;
-                    } else {
-                        used_bits = 0;
-                    }
+                    offsets = match bit_layout(&field.ty) {
+                        Some(layout) => layout.after(&offsets, field)?,
+                        None => vec![0],
+                    };
                     let ty = self.field_type(&field.ty, scope)?;
                     let default = match &field.default {
                         Some(value) => Some(self.default(&ty, value)?),
@@ -130,7 +123,7 @@ impl<'a> Symbols<'a> {
                     body.items.push(Item::Field(Field { name, ty, default }));
                 }
                 ast::Item::Conditional(branches) => {
-                    used_bits = 0;
+                    offsets = vec![0];
                     let mut conditional = Conditional {
                         branches: Vec::new(),
                     };
@@ -172,18 +165,10 @@ impl<'a> Symbols<'a> {
                     return Err(Error::schema(ty.pos, format!("unknown type `{name}`")));
                 }
             }
-            TypeKind::Array { element, size } => {
-                if matches!(element.kind, TypeKind::Bit { .. }) {
-                    return Err(Error::schema(
-                        element.pos,
-                        "arrays of bit types are not supported",
-                    ));
-                }
-                Type::Array {
-                    element: Box::new(self.field_type(element, scope)?),
-                    size: self.size(size, scope)?,
-                }
-            }
+            TypeKind::Array { element, size } => Type::Array {
+                element: Box::new(self.field_type(element, scope)?),
+                size: self.size(size, scope)?,
+            },
             TypeKind::String { encoding, size } => {
                 if let ast::Size::Fixed(bytes, pos) = *size {
                     if *encoding != Encoding::Utf8 && bytes % 2 != 0 {
@@ -640,6 +625,67 @@ fn enumeration(definition: &ast::Enum) -> Result<Enum> {
         base_type,
         values,
     })
+}
+
+/// How a bit field or an array of a bit type moves the position in the current byte.
+struct BitLayout {
+    /// The bits it takes, or takes a multiple of if it has a dynamic size. For an array,
+    /// only the remainder by 8 is right.
+    bits: u64,
+    dynamic: bool,
+    array: bool,
+}
+
+fn bit_layout(ty: &ast::Type) -> Option<BitLayout> {
+    match &ty.kind {
+        TypeKind::Bit { bits } => Some(BitLayout {
+            bits: u64::from(*bits),
+            dynamic: false,
+            array: false,
+        }),
+        TypeKind::Array { element, size } => {
+            let element = bit_layout(element)?;
+            let (count, dynamic) = match size {
+                ast::Size::Fixed(count, _) => (count % 8, element.dynamic),
+                ast::Size::Field(_) => (1, true),
+            };
+            Some(BitLayout {
+                bits: element.bits * count % 8,
+                dynamic,
+                array: true,
+            })
+        }
+        _ => None,
+    }
+}
+
+impl BitLayout {
+    /// The possible positions after the field, given those before it.
+    fn after(&self, before: &[u64], field: &ast::Field) -> Result<Vec<u64>> {
+        let name = &field.name.text;
+        // Elements of an array may cross a byte boundary, but a bit field may not.
+        let crosses = |used: &&u64| !self.array && **used + self.bits > 8;
+        if let Some(used) = before.iter().find(crosses) {
+            let message = if let [_] = before {
+                format!(
+                    "`{name}` crosses a byte boundary: only {} bits are left",
+                    8 - used
+                )
+            } else {
+                format!(
+                    "`{name}` can cross a byte boundary, depending on the size of the array \
+                     before it"
+                )
+            };
+            return Err(Error::schema(field.ty.pos, message));
+        }
+        let times = if self.dynamic { 0..8 } else { 1..2 };
+        let after = times.flat_map(|n| before.iter().map(move |used| (used + n * self.bits) % 8));
+        let mut after: Vec<_> = after.collect();
+        after.sort_unstable();
+        after.dedup();
+        Ok(after)
+    }
 }
 
 fn unknown_field(path: &ast::Path) -> Error {
