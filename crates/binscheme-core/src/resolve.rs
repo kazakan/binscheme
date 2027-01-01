@@ -252,6 +252,7 @@ impl<'a> Symbols<'a> {
     fn field_type(&self, ty: &ast::Type, scope: &Scope<'a>) -> Result<Type> {
         Ok(match &ty.kind {
             TypeKind::Integer(integer) => Type::Integer(*integer),
+            TypeKind::Varint(varint) => Type::Varint(*varint),
             &TypeKind::Float { bits, endian } => Type::Float { bits, endian },
             &TypeKind::Bit { bits } => Type::Bit { bits },
             TypeKind::Named(name, arguments) => {
@@ -402,7 +403,7 @@ impl<'a> Symbols<'a> {
         };
         if let Some(ty) = self.lookup(path, scope)? {
             let usable = match &ty.kind {
-                TypeKind::Integer(_) | TypeKind::Bit { .. } => true,
+                TypeKind::Integer(_) | TypeKind::Varint(_) | TypeKind::Bit { .. } => true,
                 TypeKind::Named(name, _) => {
                     place != Place::Size && self.enums.contains_key(name.as_str())
                 }
@@ -474,6 +475,7 @@ impl<'a> Symbols<'a> {
         };
         match (ty, &value.kind) {
             (Type::Integer(t), ValueKind::Integer(v)) => integer(*v, t.min(), t.max()),
+            (Type::Varint(t), ValueKind::Integer(v)) => integer(*v, t.min(), t.max()),
             (Type::Bit { bits }, ValueKind::Integer(v)) => integer(*v, 0, (1 << bits) - 1),
             (Type::Bit { bits: 1 }, ValueKind::Bool(v)) => Ok(Value::Integer(i128::from(*v))),
             (Type::Float { bits, .. }, ValueKind::Integer(_) | ValueKind::Float(_)) => {
@@ -616,6 +618,7 @@ impl<'a> Symbols<'a> {
         };
         match &ty.kind {
             TypeKind::Integer(integer) => Type::Integer(*integer),
+            TypeKind::Varint(varint) => Type::Varint(*varint),
             &TypeKind::Float { bits, endian } => Type::Float { bits, endian },
             &TypeKind::Bit { bits } => Type::Bit { bits },
             TypeKind::Named(name, _) if self.enums.contains_key(name.as_str()) => {
@@ -852,7 +855,7 @@ fn unknown_field(path: &ast::Path) -> Error {
 
 fn describe(ty: &Type) -> String {
     match ty {
-        Type::Integer(_) | Type::Bit { .. } => "an integer".to_string(),
+        Type::Integer(_) | Type::Varint(_) | Type::Bit { .. } => "an integer".to_string(),
         Type::Float { .. } => "a number".to_string(),
         Type::Enum(name) => format!("a member of enum `{name}` or an integer"),
         Type::String { .. } => "a string".to_string(),

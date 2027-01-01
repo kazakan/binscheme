@@ -152,6 +152,13 @@ fn integers() {
     });
 }
 
+#[kani::proof_for_contract(Decoder::varint)]
+#[kani::stub(std::fmt::format, no_text)]
+#[kani::unwind(12)]
+fn varints() {
+    with_decoder(|decoder| std::mem::forget(decoder.varint(kani::any())));
+}
+
 /// Reads any text at any place: it stays in the region.
 fn check_text(encoding: Encoding, size: SizePlan) {
     with_decoder(|decoder| {

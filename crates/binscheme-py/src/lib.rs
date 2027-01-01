@@ -105,7 +105,7 @@ impl<'py> Builder<'py> {
         })?;
         let enums = self.map(&schema.enums, |e| {
             let values = self.map(&e.values, |m| self.integer(m.value))?;
-            self.build("Enum", (&e.name, self.integer_type(e.base_type)?, values))
+            self.build("Enum", (&e.name, self.base_type(e.base_type)?, values))
         })?;
         let instances = self.map(&schema.instances, |i| {
             self.build(
@@ -153,7 +153,8 @@ impl<'py> Builder<'py> {
 
     fn field_type(&self, ty: &Type) -> PyResult<Object<'py>> {
         match ty {
-            Type::Integer(integer) => self.integer_type(*integer),
+            Type::Integer(ty) => self.base_type(BaseType::Integer(*ty)),
+            Type::Varint(ty) => self.base_type(BaseType::Varint(*ty)),
             Type::Float { bits, endian } => self.build("FloatType", (*bits, endian_name(*endian))),
             Type::Bit { bits } => self.build("BitType", (*bits,)),
             Type::Scheme { name, arguments } => {
@@ -178,8 +179,19 @@ impl<'py> Builder<'py> {
         }
     }
 
-    fn integer_type(&self, ty: IntegerType) -> PyResult<Object<'py>> {
-        self.build("IntegerType", (ty.bits, ty.signed, endian_name(ty.endian)))
+    fn base_type(&self, ty: BaseType) -> PyResult<Object<'py>> {
+        match ty {
+            BaseType::Integer(ty) => {
+                self.build("IntegerType", (ty.bits, ty.signed, endian_name(ty.endian)))
+            }
+            BaseType::Varint(ty) => {
+                let encoding = match ty.encoding {
+                    VarintEncoding::Leb128 => "leb128",
+                    VarintEncoding::ZigZag => "zigzag",
+                };
+                self.build("VarintType", (ty.bits, ty.signed, encoding))
+            }
+        }
     }
 
     fn size(&self, size: &Size) -> PyResult<Object<'py>> {

@@ -5,8 +5,9 @@ use super::plan::{
     active, fixed_levels, min_bits, min_size, EnumId, Expr, FieldPlan, NameId, Node, Program,
     SizePlan, TypePlan,
 };
+use super::varint::{self, Problem};
 use super::{in_element, in_field, Codec, CodecError, Failure, Limits, StackGuard};
-use crate::model::{Encoding, Endian, IntegerType, Value};
+use crate::model::{BaseType, Encoding, Endian, IntegerType, Value, VarintType};
 
 /// Builds the values that a codec reads.
 pub trait Builder {
@@ -442,7 +443,10 @@ impl<'a, B: Builder> Decoder<'a, B> {
     ) -> Result<B::Value, B::Error> {
         let start = self.position;
         let value = match &field.ty {
-            TypePlan::Integer(ty) | TypePlan::Enum(_, ty) => self.integer(*ty)?,
+            TypePlan::Integer(ty) | TypePlan::Enum(_, BaseType::Integer(ty)) => {
+                self.integer(*ty)?
+            }
+            TypePlan::Varint(ty) | TypePlan::Enum(_, BaseType::Varint(ty)) => self.varint(*ty)?,
             // Most bit fields lie in one byte.
             TypePlan::Bit(bits) if self.used_bits + bits <= 8 => {
                 if self.used_bits == 0 {
@@ -541,8 +545,15 @@ impl<'a, B: Builder> Decoder<'a, B> {
                 let value = self.integer(*ty)?;
                 self.builder.integer(value)
             }
+            TypePlan::Varint(ty) => {
+                let value = self.varint(*ty)?;
+                self.builder.integer(value)
+            }
             TypePlan::Enum(id, ty) => {
-                let value = self.integer(*ty)?;
+                let value = match ty {
+                    BaseType::Integer(ty) => self.integer(*ty)?,
+                    BaseType::Varint(ty) => self.varint(*ty)?,
+                };
                 self.enumeration(*id, value)
             }
             TypePlan::Bit(_) => unreachable!("arrays read their bits themselves"),
@@ -597,6 +608,28 @@ impl<'a, B: Builder> Decoder<'a, B> {
         } else {
             i128::from(raw)
         })
+    }
+
+    #[cfg_attr(kani, kani::requires(self.is_valid() && ty.is_valid()))]
+    #[cfg_attr(kani, kani::modifies(&self.place))]
+    #[cfg_attr(kani, kani::ensures(|result| self.is_valid()))]
+    #[cfg_attr(kani, kani::ensures(|result| result.is_ok() == (self.position > old(self.position))))]
+    #[inline(never)] // Keeps the code for the other types small.
+    fn varint(&mut self, ty: VarintType) -> Result<i128, B::Error> {
+        let bytes = &self.data[self.position..self.region.end];
+        match varint::read(bytes, ty) {
+            Ok((value, size)) => {
+                self.position += size;
+                Ok(value)
+            }
+            Err(Problem::Unfinished) => self.fail("the data ends before the number does"),
+            Err(Problem::TooLong) => self.fail(format!("takes more than {} bytes", ty.max_bytes())),
+            Err(Problem::OutOfRange(value)) => self.fail(format!(
+                "{value} is out of range ({} to {})",
+                ty.min(),
+                ty.max()
+            )),
+        }
     }
 
     fn enumeration(&self, id: EnumId, value: i128) -> Result<B::Value, B::Error> {

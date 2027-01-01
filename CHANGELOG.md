@@ -35,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Spec: types ending in `_dyn`, such as `uint32_dyn`, use the byte order that
   `endian = le;` or `endian = be;` sets while the data is read.
 - Spec: `at ($offset) Header header;` reads a field at a position.
+- Spec: integers of variable length, such as `uint32_leb128` and `int64_zigzag`, as in
+  Protocol Buffers, DWARF and WebAssembly. In Python their type is `VarintType`.
 - Spec: the bit operators `&`, `|`, `^`, `<<` and `>>` in sizes and conditions, such as
   `array<uint8_be, $header & 0x0FFF>` and `if (flags & 0x80)`. Next to a comparison,
   `&`, `|` and `^` need parentheses, because languages disagree on what comes first.
@@ -48,8 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   change. They are not part of the built package.
 - Spec: bit fields that follow each other may cross byte boundaries, as elements of
   bit arrays already did. A schema such as `bit5 a; bit4 b;` is no longer rejected.
-- Spec: the new built-in types, such as `bit13`, `uint24_be` and `uint32_dyn`, can no
-  longer be used as names of schemes and enums.
+- Spec: the new built-in types, such as `bit13`, `uint24_be`, `uint32_dyn` and
+  `uint32_leb128`, can no longer be used as names of schemes and enums.
 - `binscheme_core::model` has new variants and fields for the additions above, so
   exhaustive matches in Rust programs need an update.
 

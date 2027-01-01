@@ -8,8 +8,8 @@ use std::collections::{BTreeMap as HashMap, BTreeSet as HashSet};
 use std::collections::{HashMap, HashSet};
 
 use crate::model::{
-    Body, Conditional, Encoding, Endian, Expression, FieldReference, IntegerType, Item, Operand,
-    Operator, SchemaCollection, Size, Type, Value,
+    BaseType, Body, Conditional, Encoding, Endian, Expression, FieldReference, IntegerType, Item,
+    Operand, Operator, SchemaCollection, Size, Type, Value, VarintType,
 };
 
 /// An index into [`Program::names`].
@@ -402,6 +402,7 @@ pub(super) struct FieldPlan {
 #[derive(Debug, Clone)]
 pub(super) enum TypePlan {
     Integer(IntegerType),
+    Varint(VarintType),
     Float {
         bits: u8,
         endian: Endian,
@@ -410,7 +411,7 @@ pub(super) enum TypePlan {
     Bit(u8),
     /// A scheme and the values of its parameters.
     Scheme(usize, Vec<Expr>),
-    Enum(EnumId, IntegerType),
+    Enum(EnumId, BaseType),
     Array {
         element: Box<TypePlan>,
         size: SizePlan,
@@ -709,6 +710,7 @@ impl<'a> Compiler<'a> {
     fn field_type(&mut self, scheme: usize, ty: &Type, scope: &Scope<'a>) -> TypePlan {
         match ty {
             Type::Integer(integer) => TypePlan::Integer(*integer),
+            Type::Varint(varint) => TypePlan::Varint(*varint),
             &Type::Float { bits, endian } => TypePlan::Float { bits, endian },
             &Type::Bit { bits } => TypePlan::Bit(bits),
             Type::Scheme { name, arguments } => TypePlan::Scheme(
@@ -1155,9 +1157,16 @@ fn set_sizes(schemes: &mut [SchemePlan]) {
 pub(super) fn fixed_levels(ty: &TypePlan, schemes: &[SchemePlan]) -> Option<usize> {
     match ty {
         TypePlan::Scheme(id, arguments) if arguments.is_empty() => schemes[*id].fixed_levels,
-        TypePlan::Scheme(..) | TypePlan::Sized { .. } => None,
+        TypePlan::Scheme(..)
+        | TypePlan::Sized { .. }
+        | TypePlan::Varint(_)
+        | TypePlan::Enum(_, BaseType::Varint(_)) => None,
         // Without a byte order, these cannot be read.
-        TypePlan::Integer(ty) | TypePlan::Enum(_, ty) if ty.endian == Endian::Dynamic => None,
+        TypePlan::Integer(ty) | TypePlan::Enum(_, BaseType::Integer(ty))
+            if ty.endian == Endian::Dynamic =>
+        {
+            None
+        }
         TypePlan::Float { endian, .. } if *endian == Endian::Dynamic => None,
         TypePlan::Array { element, size } => {
             // The number of empty elements is limited, so they have to be counted.
@@ -1271,7 +1280,8 @@ pub(super) fn min_bits(ty: &TypePlan) -> Option<u64> {
 /// A lower bound of the bytes a type takes that is not a bit type or an array of one.
 pub(super) fn min_size(ty: &TypePlan, schemes: &[SchemePlan]) -> u64 {
     match ty {
-        TypePlan::Integer(integer) | TypePlan::Enum(_, integer) => u64::from(integer.bits / 8),
+        TypePlan::Integer(ty) | TypePlan::Enum(_, BaseType::Integer(ty)) => u64::from(ty.bits / 8),
+        TypePlan::Varint(_) | TypePlan::Enum(_, BaseType::Varint(_)) => 1,
         TypePlan::Float { bits, .. } => u64::from(bits / 8),
         TypePlan::Bit(_) => 1,
         TypePlan::Scheme(id, _) => schemes[*id].min_size,

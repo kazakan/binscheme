@@ -395,3 +395,42 @@ def test_list_that_shrinks_while_it_is_written():
     values = [Clearing(), 2, 3]
     with pytest.raises(CodecError, match="changed while it was written"):
         codec.encode({"x": values})
+
+
+def test_variable_length_integers_and_bit_operators():
+    schema = loads("""
+        enum Kind : uint8_leb128 { NUMBER = 0, TEXT = 2 }
+        scheme Message {
+            uint32_leb128 tag;
+            if ((tag & 7) == Kind.TEXT) {
+                uint32_leb128 length;
+                string_utf8<$length> text;
+            } else {
+                int64_zigzag number;
+            }
+        }
+        scheme Numbers { uint8_be n; array<int64_leb128, $n>>1> items; }
+    """)
+    message = schema.codec("Message")
+    # The example of the Protocol Buffers documentation.
+    assert message.encode({"tag": 2 << 3 | 2, "text": "testing"}) == b"\x12\x07testing"
+    for number in (0, -1, 150, 2**63 - 1, -(2**63)):
+        value = {"tag": 8, "number": number}
+        assert message.decode(message.encode(value)) == value
+    data = message.encode({"tag": 8, "number": 1}) + b"\x12\x02hi"
+    assert message.decode_columns(data, ["number", "text"]) == {
+        "number": [1, None],
+        "text": [None, "hi"],
+    }
+    assert message.view(b"\x12\x02hi")["text"] == "hi"
+    with pytest.raises(CodecError, match="more than 5 bytes"):
+        message.decode(b"\x80" * 6)
+
+    numbers = schema.codec("Numbers")
+    data = numbers.encode({"items": [300, -1]})
+    assert data == b"\x04\xac\x02\x7f"
+    assert numbers.decode(data) == {"n": 4, "items": [300, -1]}
+
+    assert schema.enums["Kind"].base_type == ds.VarintType(8, False, "leb128")
+    size = schema.schemes["Numbers"].fields["items"].type.size
+    assert size == ds.Expression(ds.FieldReference("n"), ">>", 1)

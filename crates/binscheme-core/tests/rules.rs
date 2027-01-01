@@ -128,6 +128,34 @@ fn primitive_types() {
     }
 }
 
+#[test]
+fn variable_length_types() {
+    let loaded = ok(
+        "scheme A { uint32_leb128 a; int8_leb128 b = -128; int64_zigzag c; }
+                     enum E : int16_zigzag { A = -32768 }",
+    );
+    let varint = |bits, signed, encoding| VarintType {
+        bits,
+        signed,
+        encoding,
+    };
+    let types: Vec<_> = loaded.schemes["A"].body.fields().map(|f| &f.ty).collect();
+    let expected = [
+        varint(32, false, VarintEncoding::Leb128),
+        varint(8, true, VarintEncoding::Leb128),
+        varint(64, true, VarintEncoding::ZigZag),
+    ];
+    assert!(types.into_iter().eq(&expected.map(Type::Varint)));
+    let base = BaseType::Varint(varint(16, true, VarintEncoding::ZigZag));
+    assert_eq!(loaded.enums["E"].base_type, base);
+    for name in ["uint32_zigzag", "float32_leb128", "int33_leb128", "leb128"] {
+        schema_type_error(name, &format!("unknown type `{name}`"));
+    }
+    let too_large = "out of range (0 to 255)";
+    schema("scheme A { uint8_leb128 x = 256; }", 1, 29, too_large);
+    syntax("scheme int8_zigzag { bit1 x; }", 1, 8, "a built-in type");
+}
+
 fn schema_type_error(name: &str, message: &str) {
     schema(&format!("scheme A {{ {name} x; }}"), 1, 12, message);
 }

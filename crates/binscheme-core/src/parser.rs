@@ -1,7 +1,7 @@
 use crate::ast::*;
 use crate::error::{Error, Pos, Result};
 use crate::lexer::{tokenize, Token};
-use crate::model::{Encoding, Endian, IntegerType, Operator};
+use crate::model::{BaseType, Encoding, Endian, IntegerType, Operator, VarintEncoding, VarintType};
 
 /// Limits how deeply conditionals, types, values and parentheses nest, so that a
 /// schema file cannot overflow the stack.
@@ -219,8 +219,10 @@ impl Parser {
             Token::Ident(text) => primitive_type(text),
             _ => None,
         };
-        let Some(TypeKind::Integer(base_type)) = base else {
-            return self.expected("an integer type");
+        let base_type = match base {
+            Some(TypeKind::Integer(ty)) => BaseType::Integer(ty),
+            Some(TypeKind::Varint(ty)) => BaseType::Varint(ty),
+            _ => return self.expected("an integer type"),
         };
         self.bump();
         self.expect("{")?;
@@ -630,6 +632,24 @@ fn primitive_type(name: &str) -> Option<TypeKind> {
             _ => None,
         };
     }
+    if let Some((base, encoding)) = name.rsplit_once('_') {
+        let encoding = match encoding {
+            "leb128" => Some(VarintEncoding::Leb128),
+            "zigzag" => Some(VarintEncoding::ZigZag),
+            _ => None,
+        };
+        if let Some(encoding) = encoding {
+            let (bits, signed) = integer_bits(base)?;
+            // Zigzag is a way to write the sign.
+            return (signed || encoding == VarintEncoding::Leb128).then_some(TypeKind::Varint(
+                VarintType {
+                    bits,
+                    signed,
+                    encoding,
+                },
+            ));
+        }
+    }
     let (base, endian) = match name.rsplit_once('_') {
         Some((base, "be")) => (base, Some(Endian::Big)),
         Some((base, "le")) => (base, Some(Endian::Little)),
@@ -642,28 +662,35 @@ fn primitive_type(name: &str) -> Option<TypeKind> {
         let endian = endian.unwrap_or(Endian::Big);
         Some(TypeKind::Float { bits, endian })
     };
-    let integer = |signed, bits| {
-        endian.map(|endian| {
-            TypeKind::Integer(IntegerType {
-                bits,
-                signed,
-                endian,
-            })
-        })
-    };
     match base {
         "float32" => float(32),
         "float64" => float(64),
-        "int8" => integer(true, 8),
-        "int16" => integer(true, 16),
-        "int24" => integer(true, 24),
-        "int32" => integer(true, 32),
-        "int64" => integer(true, 64),
-        "uint8" => integer(false, 8),
-        "uint16" => integer(false, 16),
-        "uint24" => integer(false, 24),
-        "uint32" => integer(false, 32),
-        "uint64" => integer(false, 64),
-        _ => None,
+        _ => {
+            let (bits, signed) = integer_bits(base)?;
+            endian.map(|endian| {
+                TypeKind::Integer(IntegerType {
+                    bits,
+                    signed,
+                    endian,
+                })
+            })
+        }
     }
+}
+
+/// The bits of a name like `uint16`, and whether the type is signed.
+fn integer_bits(name: &str) -> Option<(u8, bool)> {
+    Some(match name {
+        "int8" => (8, true),
+        "int16" => (16, true),
+        "int24" => (24, true),
+        "int32" => (32, true),
+        "int64" => (64, true),
+        "uint8" => (8, false),
+        "uint16" => (16, false),
+        "uint24" => (24, false),
+        "uint32" => (32, false),
+        "uint64" => (64, false),
+        _ => return None,
+    })
 }

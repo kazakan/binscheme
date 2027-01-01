@@ -19,6 +19,15 @@ class IntegerType(Type):
 
 
 @dataclass
+class VarintType(Type):
+    """An integer that takes more bytes the further it is from 0."""
+
+    bits: int
+    signed: bool
+    encoding: str  # "leb128" or "zigzag"
+
+
+@dataclass
 class FloatType(Type):
     bits: int
     endian: str  # "be", "le" or "dyn"
@@ -161,7 +170,7 @@ class Scheme(_HasBody):
 @dataclass
 class Enum:
     name: str
-    base_type: IntegerType
+    base_type: Union[IntegerType, VarintType]
     values: Dict[str, int] = field(default_factory=dict)
 
 

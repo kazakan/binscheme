@@ -4,8 +4,8 @@ use super::plan::{
     active, sets_endian, Branch, EnumId, Expr, FieldPlan, NameId, Node, Program, SchemePlan,
     SizePlan, SlotPlan, TypePlan,
 };
-use super::{in_element, in_field, Codec, CodecError, Failure, Limits, StackGuard};
-use crate::model::{Encoding, Endian, IntegerType, Value};
+use super::{in_element, in_field, varint, Codec, CodecError, Failure, Limits, StackGuard};
+use crate::model::{BaseType, Encoding, Endian, IntegerType, Value, VarintType};
 
 /// Gives a codec access to the values that it writes.
 ///
@@ -715,8 +715,12 @@ impl<'a, S: Source> Encoder<'a, S> {
             self.used_bits = 0;
         }
         let value = match (&field.ty, &given) {
-            (TypePlan::Integer(_) | TypePlan::Bit(_), Some(value)) => self.source.integer(value)?,
-            (TypePlan::Integer(_) | TypePlan::Bit(_), None) => self.omitted_integer(field, base)?,
+            (TypePlan::Integer(_) | TypePlan::Varint(_) | TypePlan::Bit(_), Some(value)) => {
+                self.source.integer(value)?
+            }
+            (TypePlan::Integer(_) | TypePlan::Varint(_) | TypePlan::Bit(_), None) => {
+                self.omitted_integer(field, base)?
+            }
             (TypePlan::Enum(id, _), Some(value)) => self.source.enumeration(value, *id)?,
             (TypePlan::Enum(..), None) => match field.default_integer {
                 Some(value) => value,
@@ -764,7 +768,9 @@ impl<'a, S: Source> Encoder<'a, S> {
         }
         match &field.ty {
             TypePlan::Bit(bits) => self.bits(value, *bits)?,
-            TypePlan::Integer(ty) | TypePlan::Enum(_, ty) => self.integer(value, *ty)?,
+            TypePlan::Integer(ty) => self.integer(value, *ty)?,
+            TypePlan::Varint(ty) => self.varint(value, *ty)?,
+            TypePlan::Enum(_, ty) => self.base(value, *ty)?,
             _ => unreachable!("other types return above"),
         }
         if let Some(slot) = field.slot {
@@ -795,7 +801,8 @@ impl<'a, S: Source> Encoder<'a, S> {
     ) -> Result<(), S::Error> {
         match ty {
             TypePlan::Integer(ty) => self.integer(self.source.integer(value)?, *ty),
-            TypePlan::Enum(id, ty) => self.integer(self.source.enumeration(value, *id)?, *ty),
+            TypePlan::Varint(ty) => self.varint(self.source.integer(value)?, *ty),
+            TypePlan::Enum(id, ty) => self.base(self.source.enumeration(value, *id)?, *ty),
             TypePlan::Bit(bits) => self.bits(self.source.integer(value)?, *bits),
             TypePlan::Float { bits, endian } => {
                 self.float(self.source.float(value)?, *bits, *endian)
@@ -1026,6 +1033,20 @@ impl<'a, S: Source> Encoder<'a, S> {
     fn integer(&mut self, value: i128, ty: IntegerType) -> Result<(), S::Error> {
         check_range(value, ty.min(), ty.max())?;
         self.write(value as u64, ty.bits, ty.endian)
+    }
+
+    fn varint(&mut self, value: i128, ty: VarintType) -> Result<(), S::Error> {
+        check_range(value, ty.min(), ty.max())?;
+        let (bytes, size) = varint::write(value, ty);
+        self.output.extend_from_slice(&bytes[..size]);
+        Ok(())
+    }
+
+    fn base(&mut self, value: i128, ty: BaseType) -> Result<(), S::Error> {
+        match ty {
+            BaseType::Integer(ty) => self.integer(value, ty),
+            BaseType::Varint(ty) => self.varint(value, ty),
+        }
     }
 
     fn float(&mut self, value: f64, bits: u8, endian: Endian) -> Result<(), S::Error> {

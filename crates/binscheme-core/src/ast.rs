@@ -1,7 +1,7 @@
 //! What the parser reads, before names are resolved and rules are checked.
 
 use crate::error::Pos;
-use crate::model::{Encoding, Endian, IntegerType, Operator};
+use crate::model::{BaseType, Encoding, Endian, IntegerType, Operator, VarintType};
 
 #[derive(Debug)]
 pub struct Name {
@@ -72,6 +72,7 @@ pub struct Type {
 #[derive(Debug)]
 pub enum TypeKind {
     Integer(IntegerType),
+    Varint(VarintType),
     Float { bits: u8, endian: Endian },
     Bit { bits: u8 },
     Named(String, Vec<Expr>),
@@ -107,7 +108,7 @@ pub enum Expr {
 #[derive(Debug)]
 pub struct Enum {
     pub name: Name,
-    pub base_type: IntegerType,
+    pub base_type: BaseType,
     pub members: Vec<(Name, i128)>,
 }
 
