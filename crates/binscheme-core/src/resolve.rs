@@ -139,7 +139,7 @@ impl<'a> Symbols<'a> {
                             Some(ast::Expr::Binary(left, op, right)) => {
                                 Some(self.expression(left, *op, right, scope)?)
                             }
-                            Some(_) => unreachable!("the parser only accepts binary conditions"),
+                            Some(_) => unreachable!("the parser only makes binary conditions"),
                             None => None,
                         };
                         let body = self.body(&branch.body, scope)?;

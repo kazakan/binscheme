@@ -264,6 +264,25 @@ fn conditions_compare_mathematical_values() {
 }
 
 #[test]
+fn single_values_in_conditions() {
+    let source = "enum E : int8_be { NONE = 0, SOME = -1 } scheme H { bit1 flag; }
+        scheme S { H h; E e; if (h.flag) { uint8_be x; } else if (e) { uint16_be x; }
+                   if (h.flag && e) { uint8_be y; } }";
+    let codec = codec(source, "S");
+    let bytes = |h: u8, e: u8, rest: &[u8]| [&[h, e], rest].concat();
+    for (input, names) in [
+        (bytes(0, 0, &[]), vec!["h", "e"]),
+        (bytes(0x80, 0, &[1]), vec!["h", "e", "x"]),
+        (bytes(0, 0xff, &[0, 1]), vec!["h", "e", "x"]),
+        (bytes(0x80, 0xff, &[1, 2]), vec!["h", "e", "x", "y"]),
+    ] {
+        let value = codec.decode(&input).unwrap();
+        assert!(value.iter().map(|(name, _)| name).eq(names));
+        assert_eq!(codec.encode(&value).unwrap(), input);
+    }
+}
+
+#[test]
 fn omitted_fields() {
     let codec = codec(
         "enum E : uint8_be { A = 3 } scheme P { uint8_be x; }
