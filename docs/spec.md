@@ -157,7 +157,7 @@ scheme Player {
 
 A scheme may contain itself, directly or through other schemes, only if every such path passes through a dynamic-size array or a conditional block. Any other recursion could never end and is a schema error.
 
-When reading and writing, an implementation must limit how deeply schemes are nested and report an error beyond the limit. The default limit is 64, and the caller may change it.
+When reading and writing, an implementation must limit how deeply schemes are nested and report an error beyond the limit. The default limit is 64. An implementation must let the caller raise or lower it.
 
 #### 4.3.2. Array
 A fixed-size or dynamically-sized list of elements.
@@ -184,7 +184,7 @@ scheme NameList {
 
 When reading, an implementation must not trust the element count before checking it:
 *   If every element takes at least one byte, a count that needs more bytes than remain in the input is an error, reported before memory is reserved for the elements.
-*   If an element can take zero bytes, for example a scheme whose fields are all conditional, the input size does not bound the count. A count above a limit is an error. The default limit is 65536, and the caller may change it.
+*   If an element can take zero bytes, for example a scheme whose fields are all conditional, the input size does not bound the count. A count above a limit is an error. The default limit is 65536. An implementation must let the caller raise or lower it. Arrays whose elements take at least one byte have no such limit.
 
 #### 4.3.3. String Types
 A sequence of characters. The size parameter indicates the number of bytes.

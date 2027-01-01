@@ -24,7 +24,7 @@ The parser does not implement the spec changes yet.
 - Spec: precedence of condition operators and which `if` an `else` belongs to.
 - Spec: integers in conditions are compared by mathematical value.
 - Spec: which recursive schemes are allowed, and limits on nesting depth and on
-  arrays whose elements can be empty.
+  arrays whose elements can be empty. The caller can raise or lower both limits.
 
 ### Changed
 
