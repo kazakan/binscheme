@@ -1,7 +1,7 @@
 """The schema model of docs/spec.md, chapter 6."""
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Optional, Union
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Union
 
 from ._core import Codec, Schema
 
@@ -15,13 +15,13 @@ class Type:
 class IntegerType(Type):
     bits: int
     signed: bool
-    endian: str  # "be" or "le"
+    endian: str  # "be", "le" or "dyn"
 
 
 @dataclass
 class FloatType(Type):
     bits: int
-    endian: str  # "be" or "le"
+    endian: str  # "be", "le" or "dyn"
 
 
 @dataclass
@@ -32,6 +32,7 @@ class BitType(Type):
 @dataclass
 class SchemeType(Type):
     name: str
+    arguments: List["Operand"] = field(default_factory=list)
 
 
 @dataclass
@@ -50,20 +51,45 @@ class EnumMemberReference:
 
 
 @dataclass
+class Rest:
+    """The size of an array or a string that reaches to the end of the data."""
+
+
+@dataclass
+class Until:
+    """The size of an array that ends with the first element that fulfils a condition."""
+
+    condition: "Expression"
+
+
+@dataclass
+class UntilZero:
+    """The size of a string that ends with a zero."""
+
+
+@dataclass
 class ArrayType(Type):
     element_type: Type
-    size: Union[int, FieldReference]
+    size: Union[int, FieldReference, "Expression", Rest, Until]
 
 
 @dataclass
 class StringType(Type):
     encoding: str  # "string_utf8", "string_utf16_le" or "string_utf16_be"
-    size: Union[int, FieldReference]
+    size: Union[int, FieldReference, "Expression", Rest, UntilZero]
+
+
+@dataclass
+class SizedType(Type):
+    """A value that takes exactly size bytes."""
+
+    type: Type
+    size: Union[int, FieldReference, "Expression"]
 
 
 @dataclass
 class Expression:
-    """A binary operation in a condition."""
+    """A binary operation in a condition, a size, an offset or an argument."""
 
     left: "Operand"
     op: str
@@ -78,6 +104,8 @@ class Field:
     name: str
     type: Type
     default: Any = None
+    constant: bool = False
+    offset: Optional[Operand] = None
 
 
 class _HasBody:
@@ -93,7 +121,7 @@ class _HasBody:
         for item in self.body:
             if isinstance(item, Field):
                 yield item
-            else:
+            elif isinstance(item, Conditional):
                 for branch in item.branches:
                     yield from branch.iter_fields()
 
@@ -113,13 +141,21 @@ class Conditional:
     branches: List[ConditionalBlock] = field(default_factory=list)
 
 
-Item = Union[Field, Conditional]
+@dataclass
+class EndianStatement:
+    """Sets the byte order of the "dyn" types after it."""
+
+    endian: str  # "be" or "le"
+
+
+Item = Union[Field, Conditional, EndianStatement]
 
 
 @dataclass
 class Scheme(_HasBody):
     name: str
     body: List[Item] = field(default_factory=list)
+    parameters: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -144,20 +180,36 @@ class SchemaCollection:
     _core: Optional[Schema] = field(default=None, repr=False, compare=False)
 
     def codec(
-        self, scheme: str, *, max_depth: int = 64, max_empty_elements: int = 65536
+        self,
+        scheme: str,
+        parameters: Optional[Mapping[str, int]] = None,
+        *,
+        max_depth: int = 64,
+        max_empty_elements: int = 65536,
+        max_overlap: int = 8,
     ) -> Codec:
         """Returns a codec that reads and writes the binary form of a scheme.
 
+        parameters holds the values for a scheme with parameters.
+
         max_depth limits how deeply schemes are nested. Nesting that is too deep for the
         stack is an error whatever max_depth is. max_empty_elements limits the
-        length of arrays whose elements can take zero bytes.
+        length of arrays whose elements can take zero bytes. max_overlap limits how many
+        times the size of the input the fields at offsets may take in total.
 
         The codec follows the schema as it was loaded, not later changes to these
-        objects. Raises KeyError when there is no such scheme.
+        objects. Raises KeyError when there is no such scheme, and ValueError when the
+        parameters are not those of the scheme.
         """
         if self._core is None:
             raise ValueError("only a schema that load() or loads() returned has codecs")
-        return self._core.codec(scheme, max_depth, max_empty_elements)
+        return self._core.codec(
+            scheme,
+            max_depth,
+            max_empty_elements,
+            max_overlap,
+            list((parameters or {}).items()),
+        )
 
     def __getstate__(self):
         # The compiled schema cannot be copied or pickled.

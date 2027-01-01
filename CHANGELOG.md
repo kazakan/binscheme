@@ -15,6 +15,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sequence_id` or `position.x`, into one list per field.
 - `Codec::view()`, `Codec::decode_many()` and `Codec::decode_columns()`, the same for
   Rust programs.
+- Everything in the `Spec:` entries below works in `decode()`, `encode()`, `view()`,
+  `decode_many()` and `decode_columns()`, from Python and from Rust.
+- `SchemaCollection.codec()` takes values for the parameters of a scheme, and the limit
+  `max_overlap` for data that is read more than once through offsets. In Rust these are
+  `Codec::with_parameters()` and `Limits::max_overlap`.
+- `Rest`, `Until`, `UntilZero`, `SizedType` and `EndianStatement` in the Python model,
+  with `Field.constant`, `Field.offset`, `Scheme.parameters` and `SchemeType.arguments`.
+- Spec: calculated sizes, such as `array<uint8_be, $length - 8>`, with `+ - * / %` and
+  parentheses. Conditions can calculate too. Omitted size fields are still computed.
+- Spec: `...` as a size takes the rest of the data.
+- Spec: `sized<Body, $length>` limits a field to a number of bytes.
+- Spec: `const` fields, such as `const uint16_be magic = 0xCAFE;`, which are written
+  by themselves and checked when read.
+- Spec: hexadecimal integers, such as `0xFF`.
+- Spec: `array<Chunk, until (type == 0)>` repeats until a condition is true, and
+  `string_utf8<until 0>` ends at a zero byte.
+- Spec: bit fields of up to 64 bits (`bit64`), and `uint24` and `int24`.
+- Spec: types ending in `_dyn`, such as `uint32_dyn`, use the byte order that
+  `endian = le;` or `endian = be;` sets while the data is read.
+- Spec: `at ($offset) Header header;` reads a field at a position.
+- Spec: parameters, such as `scheme Body(type) { ... }`, used as `Body($type)`.
+
+### Changed
+
+- Spec: bit fields that follow each other may cross byte boundaries, as elements of
+  bit arrays already did. A schema such as `bit5 a; bit4 b;` is no longer rejected.
+- Spec: the new built-in types, such as `bit13`, `uint24_be` and `uint32_dyn`, can no
+  longer be used as names of schemes and enums.
+- `binscheme_core::model` has new variants and fields for the additions above, so
+  exhaustive matches in Rust programs need an update.
 
 ## [0.1.0] - 2027-01-01
 

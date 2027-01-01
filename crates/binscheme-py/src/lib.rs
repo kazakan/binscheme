@@ -101,7 +101,7 @@ impl<'py> Builder<'py> {
 
     fn schema(&self, schema: SchemaCollection) -> PyResult<Object<'py>> {
         let schemes = self.map(&schema.schemes, |s| {
-            self.build("Scheme", (&s.name, self.body(&s.body)?))
+            self.build("Scheme", (&s.name, self.body(&s.body)?, &s.parameters))
         })?;
         let enums = self.map(&schema.enums, |e| {
             let values = self.map(&e.values, |m| self.integer(m.value))?;
@@ -121,8 +121,11 @@ impl<'py> Builder<'py> {
         self.list(&body.items, |item| match item {
             Item::Field(field) => {
                 let default = field.default.as_ref().map(|v| self.value(v)).transpose()?;
-                self.build("Field", (&field.name, self.field_type(&field.ty)?, default))
+                let offset = field.offset.as_ref().map(|o| self.operand(o)).transpose()?;
+                let ty = self.field_type(&field.ty)?;
+                self.build("Field", (&field.name, ty, default, field.constant, offset))
             }
+            Item::Endian(endian) => self.build("EndianStatement", (endian_name(*endian),)),
             Item::Conditional(conditional) => {
                 let branches = self.list(&conditional.branches, |branch| {
                     let condition = branch.condition.as_ref();
@@ -153,10 +156,16 @@ impl<'py> Builder<'py> {
             Type::Integer(integer) => self.integer_type(*integer),
             Type::Float { bits, endian } => self.build("FloatType", (*bits, endian_name(*endian))),
             Type::Bit { bits } => self.build("BitType", (*bits,)),
-            Type::Scheme(name) => self.build("SchemeType", (name,)),
+            Type::Scheme { name, arguments } => {
+                let arguments = self.list(arguments, |a| self.operand(a))?;
+                self.build("SchemeType", (name, arguments))
+            }
             Type::Enum(name) => self.build("EnumType", (name,)),
             Type::Array { element, size } => {
                 self.build("ArrayType", (self.field_type(element)?, self.size(size)?))
+            }
+            Type::Sized { inner, size } => {
+                self.build("SizedType", (self.field_type(inner)?, self.size(size)?))
             }
             Type::String { encoding, size } => {
                 let encoding = match encoding {
@@ -177,6 +186,10 @@ impl<'py> Builder<'py> {
         match size {
             Size::Fixed(size) => self.integer(i128::from(*size)),
             Size::Field(field) => self.build("FieldReference", (field.path(),)),
+            Size::Expression(e) => self.expression(e),
+            Size::Rest => self.build("Rest", ()),
+            Size::Until(condition) => self.build("Until", (self.expression(condition)?,)),
+            Size::UntilZero => self.build("UntilZero", ()),
         }
     }
 
@@ -209,5 +222,6 @@ fn endian_name(endian: Endian) -> &'static str {
     match endian {
         Endian::Big => "be",
         Endian::Little => "le",
+        Endian::Dynamic => "dyn",
     }
 }

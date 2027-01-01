@@ -27,9 +27,9 @@ impl Token {
 }
 
 /// Longer symbols come before their prefixes.
-const SYMBOLS: [&str; 21] = [
-    "==", "!=", ">=", "<=", "&&", "||", "{", "}", "(", ")", "[", "]", "<", ">", ",", ";", ":", "=",
-    ".", "$", "-",
+const SYMBOLS: [&str; 26] = [
+    "...", "==", "!=", ">=", "<=", "&&", "||", "{", "}", "(", ")", "[", "]", "<", ">", ",", ";",
+    ":", "=", ".", "$", "+", "-", "*", "/", "%",
 ];
 
 pub fn tokenize(source: &str) -> Result<Vec<(Token, Pos)>> {
@@ -140,9 +140,18 @@ impl<'a> Lexer<'a> {
 
     fn number(&mut self, pos: Pos) -> Result<Token> {
         let start = self.offset();
+        if let Some(digits) = self.rest().strip_prefix("0x") {
+            let end = digits.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+            let digits = &digits[..end.unwrap_or(digits.len())];
+            self.take_while(|c| c.is_ascii_alphanumeric() || c == '_');
+            // `from_str_radix` accepts a sign, but there is none among these characters.
+            return i128::from_str_radix(digits, 16)
+                .map(Token::Integer)
+                .map_err(|_| Error::syntax(pos, format!("invalid number `0x{digits}`")));
+        }
         self.take_while(|c| c.is_ascii_digit());
         let mut is_float = false;
-        if self.peek() == Some('.') {
+        if self.peek() == Some('.') && !self.rest().starts_with("..") {
             is_float = true;
             self.bump();
             self.take_while(|c| c.is_ascii_digit());

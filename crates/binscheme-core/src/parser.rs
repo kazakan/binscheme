@@ -6,7 +6,7 @@ use crate::model::{Encoding, Endian, IntegerType, Operator};
 /// Limits how deeply conditionals, types, values and parentheses nest, so that a
 /// schema file cannot overflow the stack.
 const MAX_NESTING: usize = 128;
-/// Limits the operators in one condition, for the same reason.
+/// Limits the operators in one expression, for the same reason.
 const MAX_OPERATORS: usize = 1000;
 
 const KEYWORDS: [&str; 7] = ["import", "enum", "scheme", "if", "else", "true", "false"];
@@ -54,6 +54,12 @@ impl Parser {
 
     fn at(&self, symbol: &str) -> bool {
         matches!(self.peek(), Token::Symbol(s) if *s == symbol)
+    }
+
+    /// Looks at the token after the next one, or further ahead.
+    fn peek_after(&self, distance: usize) -> &Token {
+        let last = self.tokens.len() - 1;
+        &self.tokens[last.min(self.next + distance)].0
     }
 
     fn at_word(&self, word: &str) -> bool {
@@ -143,9 +149,29 @@ impl Parser {
         }
         if self.eat_word("scheme") {
             let name = self.definition_name("a scheme name")?;
+            let mut parameters = Vec::new();
+            if self.eat("(") {
+                if name.text == "at" {
+                    return Err(Error::syntax(
+                        name.pos,
+                        "a scheme with parameters cannot have the name `at`",
+                    ));
+                }
+                loop {
+                    parameters.push(self.name("the name of a parameter")?);
+                    if !self.eat(",") {
+                        break;
+                    }
+                }
+                self.expect(")")?;
+            }
             let body = self.body()?;
             self.eat(";");
-            return Ok(Definition::Scheme(Scheme { name, body }));
+            return Ok(Definition::Scheme(Scheme {
+                name,
+                parameters,
+                body,
+            }));
         }
         if self.eat_word("enum") {
             let definition = self.enumeration()?;
@@ -236,6 +262,8 @@ impl Parser {
             }
             items.push(if self.eat_word("if") {
                 Item::Conditional(self.nested(Self::conditional)?)
+            } else if self.at_word("endian") && *self.peek_after(1) == Token::Symbol("=") {
+                Item::Endian(self.endian()?)
             } else {
                 Item::Field(self.field()?)
             });
@@ -250,13 +278,8 @@ impl Parser {
         let mut branches = Vec::new();
         loop {
             self.expect("(")?;
-            let mut condition = self.expression(1, &mut 0)?;
+            let condition = self.condition()?;
             self.expect(")")?;
-            if !matches!(condition, Expr::Binary(..)) {
-                // `if (flag)` means `if (flag != 0)`.
-                let zero = Box::new(Expr::Integer(0));
-                condition = Expr::Binary(Box::new(condition), Operator::Ne, zero);
-            }
             branches.push(Branch {
                 condition: Some(condition),
                 body: self.body()?,
@@ -274,8 +297,45 @@ impl Parser {
         }
     }
 
-    fn expression(&mut self, min_precedence: u8, operators: &mut usize) -> Result<Expr> {
-        let mut left = self.operand(operators)?;
+    /// Reads the byte order after `endian`. The words before this were only peeked at:
+    /// they are not reserved, so that they can still name schemes and fields.
+    fn endian(&mut self) -> Result<Endian> {
+        self.bump();
+        self.expect("=")?;
+        let endian = if self.eat_word("le") {
+            Endian::Little
+        } else if self.eat_word("be") {
+            Endian::Big
+        } else {
+            return self.expected("`le` or `be`");
+        };
+        self.expect(";")?;
+        Ok(endian)
+    }
+
+    fn condition(&mut self) -> Result<Expr> {
+        let condition = self.expression(1, Names::Plain, &mut 0)?;
+        if matches!(condition, Expr::Binary(..)) {
+            return Ok(condition);
+        }
+        // `if (flag)` means `if (flag != 0)`.
+        let zero = Box::new(Expr::Integer(0));
+        Ok(Expr::Binary(Box::new(condition), Operator::Ne, zero))
+    }
+
+    /// Reads a size, an offset or an argument.
+    fn calculation(&mut self) -> Result<Expr> {
+        self.expression(ARITHMETIC, Names::Dollar, &mut 0)
+    }
+
+    /// `operators` counts the operators of the whole expression.
+    fn expression(
+        &mut self,
+        min_precedence: u8,
+        names: Names,
+        operators: &mut usize,
+    ) -> Result<Expr> {
+        let mut left = self.operand(names, operators)?;
         while let Token::Symbol(symbol) = *self.peek() {
             let Some((op, precedence)) = operator(symbol) else {
                 break;
@@ -287,26 +347,37 @@ impl Parser {
             if *operators > MAX_OPERATORS {
                 return Err(Error::syntax(
                     self.pos(),
-                    format!("more than {MAX_OPERATORS} operators in one condition"),
+                    format!("more than {MAX_OPERATORS} operators in one expression"),
                 ));
             }
             self.bump();
-            let right = self.expression(precedence + 1, operators)?;
+            let right = self.expression(precedence + 1, names, operators)?;
             left = Expr::Binary(Box::new(left), op, Box::new(right));
         }
         Ok(left)
     }
 
-    fn operand(&mut self, operators: &mut usize) -> Result<Expr> {
+    fn operand(&mut self, names: Names, operators: &mut usize) -> Result<Expr> {
         if self.eat("(") {
-            let inner = self.nested(|p| p.expression(1, operators))?;
+            let lowest = match names {
+                Names::Plain => 1,
+                Names::Dollar => ARITHMETIC,
+            };
+            let inner = self.nested(|p| p.expression(lowest, names, operators))?;
             self.expect(")")?;
             return Ok(inner);
         }
-        match self.peek() {
-            Token::Integer(_) | Token::Symbol("-") => Ok(Expr::Integer(self.integer()?)),
-            Token::Ident(_) => Ok(Expr::Path(self.path("a field or an enum member")?)),
-            _ => self.expected("a field, an enum member or an integer"),
+        match (self.peek(), names) {
+            (Token::Integer(_) | Token::Symbol("-"), _) => Ok(Expr::Integer(self.integer()?)),
+            (Token::Ident(_), Names::Plain) => {
+                Ok(Expr::Path(self.path("a field or an enum member")?))
+            }
+            (_, Names::Plain) => self.expected("a field, an enum member or an integer"),
+            (Token::Symbol("$"), Names::Dollar) => {
+                self.bump();
+                Ok(Expr::Path(self.path("a field name after `$`")?))
+            }
+            (_, Names::Dollar) => self.expected("an integer or a `$` field reference"),
         }
     }
 
@@ -323,15 +394,36 @@ impl Parser {
     }
 
     fn field(&mut self) -> Result<Field> {
+        let mut offset = None;
+        if self.at_word("at") && *self.peek_after(1) == Token::Symbol("(") {
+            self.bump();
+            self.bump();
+            offset = Some(self.calculation()?);
+            self.expect(")")?;
+        }
+        let constant = self.at_word("const")
+            && matches!(self.peek_after(1), Token::Ident(_))
+            && matches!(self.peek_after(2), Token::Ident(_) | Token::Symbol("<"));
+        if constant {
+            self.bump();
+        }
         let ty = self.field_type()?;
         let name = self.name("a field name")?;
         let default = if self.eat("=") {
             Some(self.value()?)
+        } else if constant {
+            return self.expected("`=` and the value of the constant");
         } else {
             None
         };
         self.expect(";")?;
-        Ok(Field { name, ty, default })
+        Ok(Field {
+            name,
+            ty,
+            default,
+            constant,
+            offset,
+        })
     }
 
     fn field_type(&mut self) -> Result<Type> {
@@ -341,31 +433,69 @@ impl Parser {
             self.expect("<")?;
             let element = Box::new(self.nested(Self::field_type)?);
             self.expect(",")?;
-            let size = self.size()?;
+            let size = self.size(Self::until_condition)?;
             self.expect(">")?;
             TypeKind::Array { element, size }
+        } else if name.text == "sized" && self.eat("<") {
+            let inner = Box::new(self.nested(Self::field_type)?);
+            self.expect(",")?;
+            let size = Size::Expression(self.calculation()?, pos);
+            self.expect(">")?;
+            TypeKind::Sized { inner, size }
         } else if let Some(encoding) = string_encoding(&name.text) {
             self.expect("<")?;
-            let size = self.size()?;
+            let size = self.size(Self::until_zero)?;
             self.expect(">")?;
             TypeKind::String { encoding, size }
+        } else if let Some(primitive) = primitive_type(&name.text) {
+            primitive
         } else {
-            primitive_type(&name.text).unwrap_or(TypeKind::Named(name.text))
+            let mut arguments = Vec::new();
+            if self.eat("(") {
+                loop {
+                    arguments.push(self.calculation()?);
+                    if !self.eat(",") {
+                        break;
+                    }
+                }
+                self.expect(")")?;
+            }
+            TypeKind::Named(name.text, arguments)
         };
         Ok(Type { kind, pos })
     }
 
-    fn size(&mut self) -> Result<Size> {
+    /// `until` reads what follows that word.
+    fn size(&mut self, until: impl FnOnce(&mut Self) -> Result<Size>) -> Result<Size> {
         let pos = self.pos();
-        if self.eat("$") {
-            return Ok(Size::Field(self.path("a field name after `$`")?));
+        if self.eat("...") {
+            return Ok(Size::Rest);
         }
-        let Token::Integer(value) = *self.peek() else {
+        if self.eat_word("until") {
+            return until(self);
+        }
+        if !matches!(
+            self.peek(),
+            Token::Integer(_) | Token::Symbol("$" | "(" | "-")
+        ) {
             return self.expected("a size or a `$` field reference");
-        };
+        }
+        Ok(Size::Expression(self.calculation()?, pos))
+    }
+
+    fn until_condition(&mut self) -> Result<Size> {
+        self.expect("(")?;
+        let condition = self.condition()?;
+        self.expect(")")?;
+        Ok(Size::Until(condition))
+    }
+
+    fn until_zero(&mut self) -> Result<Size> {
+        if *self.peek() != Token::Integer(0) {
+            return self.expected("`0`");
+        }
         self.bump();
-        let size = u64::try_from(value).map_err(|_| Error::syntax(pos, "the size is too large"))?;
-        Ok(Size::Fixed(size, pos))
+        Ok(Size::UntilZero)
     }
 
     fn value(&mut self) -> Result<Value> {
@@ -426,6 +556,18 @@ impl Parser {
     }
 }
 
+/// How an expression refers to fields.
+#[derive(Clone, Copy)]
+enum Names {
+    /// `name`, in conditions.
+    Plain,
+    /// `$name`, in sizes, offsets and arguments.
+    Dollar,
+}
+
+/// The lowest precedence of the operators that calculate. Those below compare.
+const ARITHMETIC: u8 = 5;
+
 /// An operator and its precedence; a higher number binds tighter.
 fn operator(symbol: &str) -> Option<(Operator, u8)> {
     Some(match symbol {
@@ -437,6 +579,11 @@ fn operator(symbol: &str) -> Option<(Operator, u8)> {
         "<=" => (Operator::Le, 4),
         ">" => (Operator::Gt, 4),
         ">=" => (Operator::Ge, 4),
+        "+" => (Operator::Add, ARITHMETIC),
+        "-" => (Operator::Sub, ARITHMETIC),
+        "*" => (Operator::Mul, 6),
+        "/" => (Operator::Div, 6),
+        "%" => (Operator::Rem, 6),
         _ => return None,
     })
 }
@@ -452,14 +599,17 @@ fn string_encoding(name: &str) -> Option<Encoding> {
 
 fn primitive_type(name: &str) -> Option<TypeKind> {
     if let Some(bits) = name.strip_prefix("bit") {
-        return match bits.as_bytes() {
-            [digit @ b'1'..=b'7'] => Some(TypeKind::Bit { bits: digit - b'0' }),
+        return match bits.parse() {
+            Ok(number @ 1..=64) if number.to_string() == bits => {
+                Some(TypeKind::Bit { bits: number })
+            }
             _ => None,
         };
     }
     let (base, endian) = match name.rsplit_once('_') {
         Some((base, "be")) => (base, Some(Endian::Big)),
         Some((base, "le")) => (base, Some(Endian::Little)),
+        Some((base, "dyn")) => (base, Some(Endian::Dynamic)),
         Some(_) => return None,
         None => (name, None),
     };
@@ -482,10 +632,12 @@ fn primitive_type(name: &str) -> Option<TypeKind> {
         "float64" => float(64),
         "int8" => integer(true, 8),
         "int16" => integer(true, 16),
+        "int24" => integer(true, 24),
         "int32" => integer(true, 32),
         "int64" => integer(true, 64),
         "uint8" => integer(false, 8),
         "uint16" => integer(false, 16),
+        "uint24" => integer(false, 24),
         "uint32" => integer(false, 32),
         "uint64" => integer(false, 64),
         _ => None,

@@ -47,7 +47,14 @@ packet.decode(data)
 # {'sequence_id': 7, 'type': <PacketType.CHAT_MESSAGE: 1>, 'msg_len': 5, 'message': 'hello'}
 ```
 
-`codec()` raises `KeyError` when there is no such scheme. A schema that was copied or unpickled has no codecs; load it again.
+A scheme with [parameters](spec.md#47-parameters) needs their values:
+
+```python
+images = binscheme_parser.loads('scheme Image(w, h) { array<uint16_le, $w * $h> pixels; }')
+image = images.codec('Image', {'w': 640, 'h': 480})
+```
+
+`codec()` raises `KeyError` when there is no such scheme, and `ValueError` when the parameters are not those of the scheme. A schema that was copied or unpickled has no codecs; load it again.
 
 ### Decoding
 
@@ -114,7 +121,9 @@ A view of a `bytearray` or a `memoryview` copies the data, so later changes do n
 
 Fields can be left out:
 
-- A size field is computed from the data that refers to it. If it is given, it must match the data.
+- A size field is computed from the data that refers to it, also in a calculation such as `$length - 8`. If it is given, it must match the data.
+- A constant has its value. If it is given, it must be that value.
+- The offset of a field at an offset is not computed, so it must be given.
 - Other fields take their default value. Integers and bit fields without one are `0`; for other types a missing value is an error.
 
 Names that the scheme does not have, and fields of branches that do not apply, are errors.
@@ -125,7 +134,7 @@ Names that the scheme does not have, and fields of branches that do not apply, a
 
 ### Limits
 
-Two limits protect against malicious input. Both can be changed for each codec:
+Three limits protect against malicious input. All can be changed for each codec:
 
 ```python
 packet = net_schema.codec('Packet', max_depth=16, max_empty_elements=1000)
@@ -133,6 +142,7 @@ packet = net_schema.codec('Packet', max_depth=16, max_empty_elements=1000)
 
 - `max_depth` (64) is how deeply schemes can be nested. Nesting that would overflow the stack is an error whatever this limit is.
 - `max_empty_elements` (65536) is the longest array whose elements can take zero bytes.
+- `max_overlap` (8) is how many times the size of the input the [fields at offsets](spec.md#46-fields-at-an-offset) may take in total. They can overlap, so a small input could stand for a huge value.
 
 ## Navigating the Schema
 
@@ -223,7 +233,8 @@ The classes are in `binscheme_parser.data_structures`. Their names and attribute
 | map of name to X | `dict[str, X]` |
 | ordered list of X | `list[X]` |
 | none, or an absent value | `None` |
+| true or false | `bool` |
 
 Values in the schema, such as defaults and instances, are `int`, `float`, `str`, `EnumMemberReference`, `list` for an array and `dict` for a nested scheme. `true` and `false` are stored as `1` and `0`.
 
-`endian` is `"be"` or `"le"`. `encoding` is `"string_utf8"`, `"string_utf16_le"` or `"string_utf16_be"`.
+`endian` is `"be"`, `"le"` or `"dyn"`. `encoding` is `"string_utf8"`, `"string_utf16_le"` or `"string_utf16_be"`.
