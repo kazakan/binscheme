@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "binscheme-parser"
 version = "0.0.1"
-description = "A parser for the binScheme language, a declarative language for defining binary data layouts."
+description = "A parser and codec for the binScheme language, a declarative language for defining binary data layouts."
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [
