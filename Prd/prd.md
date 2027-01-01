@@ -10,14 +10,34 @@ This document specifies the syntax and features of the `.binscheme` language.
 
 A `.binscheme` file is a UTF-8 encoded text file. The file extension should be `.binscheme`.
 
-### 2.1. Imports
+The key words "must", "must not" and "may" in this document describe requirements on every implementation, whatever language it is written in.
 
-You can import other `.binscheme` files to use their definitions. This allows for modular and reusable schemas. Imports must be at the top of the file.
+### 2.1. Comments and Terminators
+
+Two comment forms are allowed anywhere whitespace is allowed. Comments do not nest.
+
+```
+// Line comment, up to the end of the line
+/* Block comment,
+   may span several lines */
+```
+
+The `;` after the closing `}` of a `scheme` or `enum` definition is optional. The `;` after a field, an import and an instance definition is required.
+
+### 2.2. Imports
+
+You can import other `.binscheme` files to use their definitions. This allows for modular and reusable schemas. Imports must be at the top of the file, before any definition.
 
 ```
 import "shared/common_types.binscheme";
 import "game/player_stats.binscheme";
 ```
+
+*   A relative path is resolved against the directory of the file that contains the `import`, not the working directory.
+*   Imported definitions, including those the imported file itself imports, share one flat namespace with the importing file.
+*   A file reached through several import paths is loaded once. This is not a name conflict.
+*   Two different definitions with the same name are an error, whether they are in one file or in several. Schemes, enums and instances share the namespace.
+*   A circular import is an error, and so is a file that cannot be found.
 
 ## 3. Scheme Definition
 
@@ -28,6 +48,8 @@ scheme SCHEME_NAME {
     FIELD_DEFINITION+;
 };
 ```
+
+Fields are serialized in declaration order, with no implicit padding other than the bit padding described in 4.1.3.
 
 **Example:**
 ```
@@ -63,16 +85,29 @@ scheme Settings {
 
 #### 4.1.2. Float Types
 Standard IEEE 754 floating-point numbers.
-*   `float32` (4 bytes)
-*   `float64` (8 bytes)
+*   `float32_be`, `float32_le` (4 bytes)
+*   `float64_be`, `float64_le` (8 bytes)
+
+`float32` and `float64` without a suffix are big endian: they are aliases of `float32_be` and `float64_be`.
 
 #### 4.1.3. Bit Types
-For integers smaller than a byte. These are packed into bytes by the serializer. Consecutive bit fields are packed into bytes starting from the most significant bit (MSB) to the least significant bit (LSB). A bit field cannot cross a byte boundary.
+For integers smaller than a byte. These are packed into bytes by the serializer. Consecutive bit fields are packed into bytes starting from the most significant bit (MSB) to the least significant bit (LSB). A bit field cannot cross a byte boundary; a declaration that would do so is a schema error.
 *   `bit1` (0-1)
 *   `bit2` (0-3)
 *   `bit3` (0-7)
 *   ...
 *   `bit7` (0-127)
+
+A run of consecutive bit fields ends at the next field that is not a bit field, at the start or end of a conditional block, and at the end of the scheme. If the run ends partway through a byte, the remaining bits are written as `0` and the next field starts at the next byte. When reading, the padding bits are ignored.
+
+```
+scheme Flags {
+    bit1 urgent;      // byte 0, bit 7
+    bit3 priority;    // byte 0, bits 6-4
+                      // byte 0, bits 3-0 are padding
+    uint8_be code;    // byte 1
+};
+```
 
 ### 4.2. Enum Definition
 
@@ -99,6 +134,10 @@ scheme Header {
 };
 ```
 
+An enum value is serialized as its base integer type. Each member value must fit in the base type, and member names must be unique within the enum.
+
+When a value read from binary data matches no member, it is not an error: the value is kept as its integer, and writing it back produces the same bytes. This lets a reader accept data from a newer version of the schema.
+
 ### 4.3. Composite & Referenced Types
 
 #### 4.3.1. Using Other Schemes
@@ -122,7 +161,7 @@ A fixed-size or dynamically-sized list of elements.
 
 *   `TYPE`: Can be any primitive type, enum, or scheme name.
 *   `SIZE`: A literal unsigned integer for fixed-size arrays.
-*   `$FIELD_REF`: A reference to a previously defined integer field in the same or a nested scheme for dynamic sizing. The `$` prefix indicates a field reference.
+*   `$FIELD_REF`: A reference to a previously defined integer field in the same or a nested scheme for dynamic sizing. The `$` prefix indicates a field reference. See 4.3.4.
 
 **Fixed-size array:**
 ```
@@ -161,11 +200,42 @@ scheme Message {
 };
 ```
 
+For a fixed-size string, if the encoded text is shorter than `SIZE`, the remaining bytes are written as `0x00`. When reading, trailing zero code units are removed (one byte for UTF-8, two bytes for UTF-16). If the encoded text is longer than `SIZE`, it is an error: the text is never truncated.
+
+A dynamic-size string is neither padded nor stripped. The `SIZE` of a UTF-16 string must be even.
+
+#### 4.3.4. Size References
+`$FIELD_REF` names an integer field that is serialized before the field using it. To reach a field of a nested scheme, separate the names with `.`, as in `$header.length`.
+
+The referenced field counts elements for an `array` and bytes for a string.
+
+When writing:
+*   If no value is given for the referenced field, it is computed from the actual size of the data.
+*   If a value is given and it differs from the actual size, it is an error.
+*   If several fields refer to the same size field, their actual sizes must be equal.
+*   A size that does not fit in the referenced field's type is an error.
+
+A size field's default value does not count as a given value.
+
 ### 4.4. Branching (Conditional Fields)
 
 You can conditionally include fields based on the value of a previously defined field using `if`/`else if`/`else` blocks. This is useful for defining variant data structures like network packets.
 
 **Comparison operators:** `&&`, `||`, `==`, `!=`, `>`, `>=`, `<`, `<=`
+
+Precedence follows C. From the tightest to the loosest:
+
+1.  `( )`
+2.  `>`, `>=`, `<`, `<=`
+3.  `==`, `!=`
+4.  `&&`
+5.  `||`
+
+Operators of the same precedence group from left to right. For example, `a == 1 || a == 2 && b == 3` means `a == 1 || (a == 2 && b == 3)`.
+
+An `else if` or `else` belongs to the `if` chain immediately before it, with no field in between. An `else` without such an `if` is an error. Each new `if` starts a new, independent chain. Conditional blocks may be nested, and fields may follow a conditional block.
+
+A condition may refer only to fields serialized before it. Fields of nested schemes and enum members are both written with `.`; the name before the first `.` is looked up as a field first, then as an enum.
 
 **Example:**
 ```
@@ -209,18 +279,27 @@ If a `scheme` has default values, you can leverage them during instance definiti
 
 **1. Omitting Fields:** Any field not specified in the definition will use its default value from the `scheme`.
 
-**2. Creating an All-Default Instance:** To create an instance where all fields use their default values, simply declare it without an initializer block.
+**2. Creating an All-Default Instance:** To create an instance where all fields use their default values, simply declare it without an initializer block: `<SCHEME_NAME> <INSTANCE_NAME>;`.
 
 ### 5.3. Deriving Instances
 To keep the language declarative, you can create a new instance based on another while overriding specific fields. This is useful for creating variations of a template.
 
-The syntax is `<NEW_INSTANCE> = <BASE_INSTANCE> { ...overrides... };`
+The syntax is `<SCHEME_NAME> <NEW_INSTANCE> = <BASE_INSTANCE> { ...overrides... };`
+
+```
+Player guest = { age = 20 };
+Player senior_guest = guest { age = 70 };
+```
+
+The base instance must be defined earlier and must have the same scheme as the new instance.
 
 ## 6. `binScheme_parser` Technical Specification
 
 ### 6.1. Overview
 
 The `binScheme_parser` is a Python library responsible for parsing `.binscheme` files into a structured, in-memory representation. This allows developers to programmatically inspect, analyze, or build tools around the schemas defined in `.binscheme` files, such as code generators or data validators. The API is designed to be intuitive and easily navigable.
+
+The structure in 6.4 is a language-neutral model. Every implementation, such as the Python library or a native one, must expose the same information and the same order. The Python names and types shown here are the Python binding of that model; another language may use its own naming and container types.
 
 ### 6.2. Core API
 
@@ -285,12 +364,15 @@ import binscheme_parser
 net_schema = binscheme_parser.load('network.binscheme')
 packet = net_schema.schemes['Packet']
 
-# Get the first conditional block (the 'if')
-if_block = packet.conditional_blocks[0]
+# The body keeps declaration order: sequence_id, type, then the if/else chain
+conditional = packet.body[2]
 
-# The condition is represented as a tuple: (left_operand, operator, right_operand)
-left, op, right = if_block.condition
-print(f"Condition: {left.path} {op} {right.path}")
+# Get the first branch (the 'if')
+if_block = conditional.branches[0]
+
+# The condition is an expression with a left operand, an operator and a right operand
+cond = if_block.condition
+print(f"Condition: {cond.left.path} {cond.op} {cond.right.path}")
 # Expected output: Condition: type == PacketType.CHAT_MESSAGE
 
 # Inspect fields inside the conditional block
@@ -314,13 +396,25 @@ The root object returned by `load()`.
 #### `Scheme`
 Represents a single `scheme` definition.
 - `name` (str): The name of the scheme (e.g., "Player").
-- `fields` (dict[str, Field]): A dictionary of base fields defined outside of any conditional block.
-- `conditional_blocks` (list[ConditionalBlock]): An ordered list of `if`/`else if`/`else` blocks.
+- `body` (list[Field | Conditional]): Every field and `if` chain, in declaration order. This is the authoritative content of the scheme, and serialization follows it.
+- `fields` (dict[str, Field]): A lookup by name of the fields in `body` that are outside of any conditional. It is derived from `body`.
+
+#### `Conditional`
+Represents one whole `if`/`else if`/`else` chain.
+- `branches` (list[ConditionalBlock]): The branches in order. At most one of them applies: the first whose condition is true, or the `else`.
 
 #### `ConditionalBlock`
-Represents an `if`, `else if`, or `else` block.
-- `condition` (tuple or None): A three-element tuple `(left, op, right)` representing the condition. For an `else` block, this is `None`.
-- `fields` (dict[str, Field]): A dictionary of fields defined within this block.
+Represents one `if`, `else if`, or `else` branch.
+- `condition` (Expression or None): The condition. For an `else` block, this is `None`.
+- `body` (list[Field | Conditional]): The content of the branch in declaration order, including nested conditionals.
+- `fields` (dict[str, Field]): A lookup by name of the fields directly in `body`.
+
+Field names must be unique within a scheme, except that different branches of the same chain may use the same name.
+
+#### `Expression`
+Represents a binary operation in a condition.
+- `left`, `right`: An `Expression`, a `FieldReference`, an `EnumMemberReference`, or an integer.
+- `op` (str): The operator, such as `==` or `&&`.
 
 #### `Field`
 Represents a single field within a `Scheme` or `ConditionalBlock`.
@@ -338,16 +432,17 @@ Represents an `enum` definition.
 Represents a data `instance` definition.
 - `name` (str): The name of the instance.
 - `scheme_name` (str): The name of the base scheme for this instance.
-- `values` (dict[str, any]): A dictionary of the explicitly set field values.
+- `values` (dict[str, any]): A dictionary of the explicitly set field values. For a derived instance, this is the base instance's values with the overrides applied.
 
 #### Type and Reference Objects
 - **`IntegerType(Type)`**: `bits`, `signed`, `endian`
-- **`FloatType(Type)`**: `bits`
+- **`FloatType(Type)`**: `bits`, `endian`
 - **`BitType(Type)`**: `bits`
 - **`SchemeType(Type)`**: Represents a field whose type is another scheme.
+- **`EnumType(Type)`**: Represents a field whose type is an enum.
 - **`ArrayType(Type)`**: `element_type`, `size` (which is an `int` or `FieldReference`).
 - **`StringType(Type)`**: `encoding`, `size` (which is an `int` or `FieldReference`).
 - **`FieldReference`**: Represents a reference to another field (e.g., `$list_size`).
-  - `path` (str): The path to the referenced field (e.g., "list_size").
+  - `path` (str): The path to the referenced field (e.g., "list_size" or "header.length").
 - **`EnumMemberReference`**: Represents a reference to a member of an enum (e.g., `PacketType.CHAT_MESSAGE`).
   - `path` (str): The full path to the enum member.
