@@ -126,13 +126,25 @@ impl Expr {
         }
     }
 
-    /// The smallest value of a slot that makes the result `target`. The slot must occur
-    /// once. `None` when it cannot be computed. When no value leads to `target`, the
-    /// returned one does not either.
+    /// The value of a slot that makes the result `target`: the one closest to 0, and the
+    /// positive one of two. The slot must occur once. `None` when it cannot be computed.
+    /// When no value leads to `target`, the returned one does not either.
     pub fn solve(&self, slot: usize, target: i128, slots: &[i128]) -> Option<i128> {
+        let range = Range::new(target, target);
+        self.solve_range(slot, range, slots).map(|s| s.value)
+    }
+
+    /// Like [`solve`](Self::solve), for a result in a range. Inside a division, several
+    /// results lead to the same target, and only some of them may be possible.
+    fn solve_range(&self, slot: usize, target: Range, slots: &[i128]) -> Option<Solution> {
         let (left, op, right) = match self {
             Self::Constant(_) => return None,
-            Self::Slot(_) => return Some(target),
+            Self::Slot(_) => {
+                return Some(Solution {
+                    exact: true,
+                    value: 0.clamp(target.min, target.max),
+                })
+            }
             Self::Binary(left, op, right) => (left, *op, right),
         };
         let mut in_left = false;
@@ -143,18 +155,141 @@ impl Expr {
             (right, left)
         };
         let other = other.evaluate(slots).ok()?;
-        let target = match (op, in_left) {
-            (Operator::Add, _) => target.checked_sub(other)?,
-            (Operator::Sub, true) => target.checked_add(other)?,
-            (Operator::Sub, false) => other.checked_sub(target)?,
-            (Operator::Mul, _) => target.checked_div(other)?,
-            (Operator::Div, true) => target.checked_mul(other)?,
-            // The smallest divisor that gives the target is the first one after those
-            // that give more.
-            (Operator::Div, false) => other.checked_div(target.checked_add(1)?)?.checked_add(1)?,
+        let ranges = target.before(op, in_left, other)?;
+        let possible = ranges.iter().filter(|range| !range.is_empty());
+        let solutions = possible.filter_map(|range| inner.solve_range(slot, *range, slots));
+        let best = solutions.min_by_key(|s| (!s.exact, s.value.unsigned_abs(), s.value < 0));
+        if best.is_some() {
+            return best;
+        }
+        // Something close to the target, which shows the problem in the error message.
+        let Range { min, max } = ranges[0];
+        let close = match op {
+            Operator::Mul => min.min(max),
+            _ => min.max(max),
+        };
+        let solution = inner.solve_range(slot, Range::new(close, close), slots)?;
+        Some(Solution {
+            exact: false,
+            ..solution
+        })
+    }
+}
+
+struct Solution {
+    /// Whether the value leads to the target.
+    exact: bool,
+    value: i128,
+}
+
+/// The integers from `min` to `max`. Empty if `min` is larger.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Range {
+    min: i128,
+    max: i128,
+}
+
+impl Range {
+    const EMPTY: Self = Self { min: 1, max: 0 };
+
+    /// Leaves out `i128::MIN`, so that every bound can be negated.
+    fn new(min: i128, max: i128) -> Self {
+        if max == i128::MIN {
+            return Self::EMPTY;
+        }
+        let min = min.max(-i128::MAX);
+        Self { min, max }
+    }
+
+    fn is_empty(self) -> bool {
+        self.min > self.max
+    }
+
+    fn negated(self) -> Self {
+        Self::new(-self.max, -self.min)
+    }
+
+    /// Adds a number to every number in the range. Leaves out those that do not fit, and
+    /// is `None` if nothing fits.
+    fn moved(self, by: i128) -> Option<Self> {
+        let min = self.min.checked_add(by);
+        let max = self.max.checked_add(by);
+        Some(if by > 0 {
+            Self::new(min?, max.unwrap_or(i128::MAX))
+        } else {
+            Self::new(min.unwrap_or(i128::MIN), max?)
+        })
+    }
+
+    /// The values that an operation with `other` takes into this range, in up to two
+    /// ranges. `in_left` tells on which side of the operator they are. `None` if the
+    /// operation cannot be undone.
+    fn before(self, op: Operator, in_left: bool, other: i128) -> Option<[Self; 2]> {
+        if other == i128::MIN {
+            return None;
+        }
+        // The sign of a factor or a divisor is that of the result.
+        let signed = op == Operator::Mul || (op == Operator::Div && in_left);
+        let (Self { min, max }, other) = if signed && other < 0 {
+            (self.negated(), -other)
+        } else {
+            (self, other)
+        };
+        let range = match (op, in_left) {
+            (Operator::Add, _) => self.moved(-other)?,
+            (Operator::Sub, true) => self.moved(other)?,
+            (Operator::Sub, false) => self.negated().moved(other)?,
+            (Operator::Mul, _) if other > 0 => {
+                // Rounds into the range.
+                let up = i128::from(min > 0 && min % other != 0);
+                let down = i128::from(max < 0 && max % other != 0);
+                Self::new(min / other + up, max / other - down)
+            }
+            (Operator::Div, true) if other > 0 => {
+                // `/` rounds towards zero.
+                let most = other - 1;
+                let first = match min {
+                    1.. => min.checked_mul(other)?,
+                    _ => min.saturating_mul(other).saturating_sub(most),
+                };
+                let last = match max {
+                    0.. => max.saturating_mul(other).saturating_add(most),
+                    _ => max.checked_mul(other)?,
+                };
+                Self::new(first, last)
+            }
+            (Operator::Div, false) => {
+                let quotients = if other < 0 { self.negated() } else { self };
+                let positive = quotients.divisors(other.abs())?;
+                let negative = quotients.negated().divisors(other.abs())?;
+                let negative = if negative.is_empty() {
+                    negative
+                } else {
+                    negative.negated()
+                };
+                return Some([positive, negative]);
+            }
             _ => return None,
         };
-        inner.solve(slot, target, slots)
+        Some([range, Self::EMPTY])
+    }
+
+    /// The positive divisors for which `dividend`, which is not negative, gives a quotient
+    /// in this range.
+    fn divisors(self, dividend: i128) -> Option<Self> {
+        if self.max < 0 {
+            return Some(Self::EMPTY);
+        }
+        let min = match self.max.checked_add(1) {
+            Some(above) => (dividend / above).checked_add(1)?,
+            None => 1,
+        };
+        let max = if self.min > 0 {
+            dividend / self.min
+        } else {
+            i128::MAX
+        };
+        Some(Self::new(min, max))
     }
 }
 
@@ -1089,3 +1224,6 @@ pub(super) fn min_size(ty: &TypePlan, schemes: &[SchemePlan]) -> u64 {
         },
     }
 }
+
+#[cfg(test)]
+mod tests;
