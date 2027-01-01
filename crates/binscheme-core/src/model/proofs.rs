@@ -23,9 +23,9 @@ impl IntegerType {
 
 impl Operator {
     pub fn is_condition(self) -> bool {
-        !matches!(
+        matches!(
             self,
-            Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Rem
+            Self::Or | Self::And | Self::Eq | Self::Ne | Self::Lt | Self::Le | Self::Gt | Self::Ge
         )
     }
 }
@@ -38,6 +38,33 @@ fn integer_min() {
 #[kani::proof_for_contract(IntegerType::max)]
 fn integer_max() {
     kani::any::<IntegerType>().max();
+}
+
+#[kani::proof_for_contract(shift_left)]
+fn left_shifts() {
+    let _ = shift_left(kani::any(), kani::any());
+}
+
+/// `>>` rounds down, and `&`, `^` and `|` treat every bit on its own.
+#[kani::proof]
+fn bit_operators() {
+    let (left, right): (i128, i128) = kani::any();
+    let result = |op: Operator| op.apply(left, right);
+    if let Ok(value) = result(Operator::Shr) {
+        if right < 127 {
+            let lost = left - (value << right);
+            assert!(0 <= lost && lost < 1 << right);
+        } else {
+            assert!(value == if left < 0 { -1 } else { 0 });
+        }
+    }
+    let place: u32 = kani::any();
+    kani::assume(place < 128);
+    let bit = |number: i128| number >> place & 1 == 1;
+    let (a, b) = (bit(left), bit(right));
+    assert!(bit(result(Operator::BitAnd).unwrap()) == (a && b));
+    assert!(bit(result(Operator::BitOr).unwrap()) == (a || b));
+    assert!(bit(result(Operator::BitXor).unwrap()) == (a != b));
 }
 
 /// Without `*`, `/` and `%`, which take too long for all 128-bit numbers.

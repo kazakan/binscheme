@@ -836,6 +836,69 @@ fn several_values_are_computed_together() {
 }
 
 #[test]
+fn bit_operators() {
+    let source = "scheme S(p) { int8_be a; int8_be b; if ($C) { uint8_be yes; } }";
+    let holds = |condition: &str, a: i8, b: i8| {
+        let codec = codec(&source.replace("$C", condition), "S");
+        let codec = codec.with_parameters(&[("p", i128::MAX)]).unwrap();
+        let bytes = [a as u8, b as u8, 1];
+        codec.decode_prefix(&bytes).map(|(_, size)| size == 3)
+    };
+    assert_eq!(holds("a & 0x80", 0x7f, 0), Ok(false));
+    // A negative number has endless ones in front.
+    assert_eq!(holds("(a & 0xFF0) == 0xFF0", -1, 0), Ok(true));
+    assert_eq!(holds("(a | b) == -1", -2, 1), Ok(true));
+    assert_eq!(holds("(a ^ b) == -4", 1, -3), Ok(true));
+    // `>>` rounds down, `/` rounds towards zero.
+    assert_eq!(holds("a >> b == -3", -5, 1), Ok(true));
+    assert_eq!(holds("a / 2 == -2", -5, 1), Ok(true));
+    assert_eq!(holds("a >> 1000 == -1", -5, 1), Ok(true));
+    assert_eq!(holds("a << b == -40", -5, 3), Ok(true));
+    assert_eq!(holds("a << 1000 == 0", 0, 0), Ok(true));
+    error(holds("a << b", 1, 127), "", "too large");
+    error(holds("p << 1", 1, 0), "", "too large");
+    for shift in ["a << b", "a >> b"] {
+        error(holds(shift, 1, -1), "", "shift by a negative number");
+    }
+}
+
+#[test]
+fn sizes_with_bit_operators() {
+    let encode = |size: &str, count: usize| {
+        let source = format!("scheme S {{ uint16_be x; array<uint8_be, {size}> data; }}");
+        let data = Value::Bytes(vec![7; count]);
+        let codec = codec(&source, "S");
+        let bytes = codec.encode(&fields([("data", data)]))?;
+        assert!(codec.decode(&bytes).is_ok());
+        Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
+    };
+    assert_eq!(encode("$x << 2", 12), Ok(3));
+    assert_eq!(encode("$x >> 2", 3), Ok(12));
+    assert_eq!(encode("1 << $x", 8), Ok(3));
+    assert_eq!(encode("3 * (2 << $x)", 48), Ok(3));
+    assert_eq!(encode("100 >> $x", 12), Ok(3));
+    assert_eq!(encode("100 >> $x", 0), Ok(7));
+    error(encode("$x << 2", 13), "data", "has 13 elements, but");
+    error(encode("1 << $x", 9), "data", "has 9 elements, but");
+    // The other bits are not known.
+    for size in ["$x & 3", "$x | 0", "$x ^ 0"] {
+        error(encode(size, 2), "data", "has 2 elements, but");
+    }
+
+    let frame = codec(
+        "scheme S { uint16_be x; array<uint8_be, $x & 0x0FFF> data; }",
+        "S",
+    );
+    let value = |x| fields([("x", int(x)), ("data", Value::Bytes(vec![8, 9]))]);
+    both_ways(&frame, value(0x5002), &[0x50, 2, 8, 9]);
+    error(
+        frame.encode(&value(0x5003)),
+        "data",
+        "has 2 elements, but `$x & 4095` is 3",
+    );
+}
+
+#[test]
 fn sizes_are_computed_through_divisions() {
     let encode = |size: &str, n: i128, count: usize| {
         let source = format!("scheme S {{ int8_be n; int8_be x; array<uint8_be, {size}> data; }}");

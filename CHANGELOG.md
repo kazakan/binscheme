@@ -35,6 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Spec: types ending in `_dyn`, such as `uint32_dyn`, use the byte order that
   `endian = le;` or `endian = be;` sets while the data is read.
 - Spec: `at ($offset) Header header;` reads a field at a position.
+- Spec: the bit operators `&`, `|`, `^`, `<<` and `>>` in sizes and conditions, such as
+  `array<uint8_be, $header & 0x0FFF>` and `if (flags & 0x80)`. Next to a comparison,
+  `&`, `|` and `^` need parentheses, because languages disagree on what comes first.
 - Spec: parameters, such as `scheme Body(type) { ... }`, used as `Body($type)`.
 
 ### Changed

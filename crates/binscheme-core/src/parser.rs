@@ -314,7 +314,7 @@ impl Parser {
     }
 
     fn condition(&mut self) -> Result<Expr> {
-        let condition = self.expression(1, Names::Plain, &mut 0)?;
+        let condition = self.expression(1, Names::Plain, &mut 0)?.0;
         if matches!(condition, Expr::Binary(..)) {
             return Ok(condition);
         }
@@ -325,17 +325,19 @@ impl Parser {
 
     /// Reads a size, an offset or an argument.
     fn calculation(&mut self) -> Result<Expr> {
-        self.expression(ARITHMETIC, Names::Dollar, &mut 0)
+        Ok(self.expression(CALCULATION, Names::Dollar, &mut 0)?.0)
     }
 
+    /// Also returns the operator that is applied last, unless it is in parentheses.
     /// `operators` counts the operators of the whole expression.
     fn expression(
         &mut self,
         min_precedence: u8,
         names: Names,
         operators: &mut usize,
-    ) -> Result<Expr> {
+    ) -> Result<(Expr, Option<Operator>)> {
         let mut left = self.operand(names, operators)?;
+        let mut last = None;
         while let Token::Symbol(symbol) = *self.peek() {
             let Some((op, precedence)) = operator(symbol) else {
                 break;
@@ -350,20 +352,29 @@ impl Parser {
                     format!("more than {MAX_OPERATORS} operators in one expression"),
                 ));
             }
+            let pos = self.pos();
             self.bump();
-            let right = self.expression(precedence + 1, names, operators)?;
+            let (right, last_in_right) = self.expression(precedence + 1, names, operators)?;
+            if COMPARISONS.contains(&precedence) {
+                let mut sides = [last, last_in_right].into_iter().flatten();
+                if let Some(inner) = sides.find(|op| is_bitwise(*op)) {
+                    let message = format!("`{inner}` next to `{op}` needs parentheses");
+                    return Err(Error::syntax(pos, message));
+                }
+            }
             left = Expr::Binary(Box::new(left), op, Box::new(right));
+            last = Some(op);
         }
-        Ok(left)
+        Ok((left, last))
     }
 
     fn operand(&mut self, names: Names, operators: &mut usize) -> Result<Expr> {
         if self.eat("(") {
             let lowest = match names {
                 Names::Plain => 1,
-                Names::Dollar => ARITHMETIC,
+                Names::Dollar => CALCULATION,
             };
-            let inner = self.nested(|p| p.expression(lowest, names, operators))?;
+            let (inner, _) = self.nested(|p| p.expression(lowest, names, operators))?;
             self.expect(")")?;
             return Ok(inner);
         }
@@ -565,8 +576,16 @@ enum Names {
     Dollar,
 }
 
-/// The lowest precedence of the operators that calculate. Those below compare.
-const ARITHMETIC: u8 = 5;
+/// The precedences of the operators that compare.
+const COMPARISONS: std::ops::RangeInclusive<u8> = 3..=4;
+/// The lowest precedence of the operators that calculate.
+const CALCULATION: u8 = 5;
+
+/// C puts these below the comparisons, other languages above them. So a schema has to
+/// use parentheses.
+fn is_bitwise(op: Operator) -> bool {
+    matches!(op, Operator::BitOr | Operator::BitXor | Operator::BitAnd)
+}
 
 /// An operator and its precedence; a higher number binds tighter.
 fn operator(symbol: &str) -> Option<(Operator, u8)> {
@@ -579,11 +598,16 @@ fn operator(symbol: &str) -> Option<(Operator, u8)> {
         "<=" => (Operator::Le, 4),
         ">" => (Operator::Gt, 4),
         ">=" => (Operator::Ge, 4),
-        "+" => (Operator::Add, ARITHMETIC),
-        "-" => (Operator::Sub, ARITHMETIC),
-        "*" => (Operator::Mul, 6),
-        "/" => (Operator::Div, 6),
-        "%" => (Operator::Rem, 6),
+        "|" => (Operator::BitOr, CALCULATION),
+        "^" => (Operator::BitXor, 6),
+        "&" => (Operator::BitAnd, 7),
+        "<<" => (Operator::Shl, 8),
+        ">>" => (Operator::Shr, 8),
+        "+" => (Operator::Add, 9),
+        "-" => (Operator::Sub, 9),
+        "*" => (Operator::Mul, 10),
+        "/" => (Operator::Div, 10),
+        "%" => (Operator::Rem, 10),
         _ => return None,
     })
 }
