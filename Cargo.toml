@@ -1,3 +1,8 @@
 [workspace]
-members = ["crates/binscheme-core"]
+members = ["crates/binscheme-core", "crates/binscheme-py"]
 resolver = "2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

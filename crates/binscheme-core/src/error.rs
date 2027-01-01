@@ -1,4 +1,5 @@
 use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// A position in a source file. Lines and columns start at 1; columns count characters.
@@ -25,17 +26,19 @@ pub struct Error {
     message: String,
     file: Option<PathBuf>,
     pos: Option<Pos>,
+    io_kind: Option<io::ErrorKind>,
 }
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
-    pub(crate) fn io(message: impl Into<String>) -> Self {
+    pub(crate) fn io(kind: io::ErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind: ErrorKind::Io,
             message: message.into(),
             file: None,
             pos: None,
+            io_kind: Some(kind),
         }
     }
 
@@ -45,6 +48,7 @@ impl Error {
             message: message.into(),
             file: None,
             pos: Some(pos),
+            io_kind: None,
         }
     }
 
@@ -54,6 +58,7 @@ impl Error {
             message: message.into(),
             file: None,
             pos: Some(pos),
+            io_kind: None,
         }
     }
 
@@ -82,6 +87,11 @@ impl Error {
     /// The file with the problem. `None` when the schema was parsed from a string.
     pub fn file(&self) -> Option<&Path> {
         self.file.as_deref()
+    }
+
+    /// Why the file could not be read, for an error of kind [`ErrorKind::Io`].
+    pub fn io_kind(&self) -> Option<io::ErrorKind> {
+        self.io_kind
     }
 
     /// The line, starting at 1.
