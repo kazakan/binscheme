@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2027-01-01
+
 The `Spec:` entries change the language specification (`docs/spec.md`), which the
 parser and the codec implement.
 
@@ -82,5 +84,6 @@ parser and the codec implement.
 - `grammar_checker.py` checks the grammar of a `.binscheme` file.
 - Specification of the `.binscheme` language.
 
-[Unreleased]: https://github.com/kazakan/binscheme/compare/ab3e1ba...HEAD
+[Unreleased]: https://github.com/kazakan/binscheme/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/kazakan/binscheme/compare/ab3e1ba...v0.1.0
 [0.0.1]: https://pypi.org/project/binscheme-parser/0.0.1/
