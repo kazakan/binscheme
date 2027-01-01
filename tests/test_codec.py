@@ -69,6 +69,14 @@ def test_arrays():
         assert codec.encode({**value, "raw": raw}) == data
 
 
+def test_bit_arrays():
+    codec = loads("scheme S { uint8_be n; array<bit1, $n> flags; array<bit3, 3> x; }").codec("S")
+    value = {"flags": [True, False] + [1] * 7, "x": (1, 2, 3)}
+    data = b"\x09\xbf\x94\xc0"
+    assert codec.encode(value) == data
+    assert codec.decode(data) == {"n": 9, "flags": [1, 0] + [1] * 7, "x": [1, 2, 3]}
+
+
 def test_input_types(network):
     packet = network.codec("Packet")
     data = struct.pack(">IB", 1, 9)

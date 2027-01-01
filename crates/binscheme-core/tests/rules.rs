@@ -135,11 +135,31 @@ fn bit_fields_stay_inside_a_byte() {
     );
     // A conditional ends the run of bits.
     ok("scheme A { bit5 a; if (a == 1) { bit4 b; } bit4 c; }");
+    // Arrays continue the run, and only their elements may cross a byte boundary.
+    ok("scheme A { bit5 a; array<bit3, 3> b; bit2 c; }");
     schema(
-        "scheme A { array<bit3, 2> a; }",
+        "scheme A { array<bit3, 3> a; bit1 b; bit7 c; }",
         1,
-        18,
-        "arrays of bit types",
+        38,
+        "only 6 bits are left",
+    );
+    // After a dynamic size, a bit field must fit whatever the size is.
+    ok("scheme A { uint8_be n; array<bit4, $n> a; bit4 b; }");
+    ok("scheme A { uint8_be n; array<array<bit2, $n>, 4> a; bit7 b; }");
+    ok("scheme A { uint8_be n; array<bit3, $n> a; bit1 b; uint8_be c; bit7 d; }");
+    ok("scheme A { uint8_be n; array<bit3, $n> a; array<bit7, 2> b; }");
+    schema(
+        "scheme A { uint8_be n; array<bit3, $n> a; bit2 b; }",
+        1,
+        43,
+        "depending on the size of the array",
+    );
+    ok("scheme A { array<bit1, 3> a; } A x = { a = [true, 0, 1] };");
+    schema(
+        "scheme A { array<bit3, 2> a; } A x = { a = [7, 8] };",
+        1,
+        48,
+        "out of range (0 to 7)",
     );
 }
 

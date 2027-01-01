@@ -98,6 +98,8 @@ pub(super) struct FieldPlan {
     pub name: NameId,
     pub ty: TypePlan,
     pub default: Option<Value>,
+    /// Whether this starts a run of bit fields and arrays of bit types, at a new byte.
+    pub new_run: bool,
     /// The slot for the value of an integer, bit or enum field.
     pub slot: Option<usize>,
     /// For a scheme field: pairs of a slot in that scheme and a slot in this one.
@@ -111,7 +113,8 @@ pub(super) enum TypePlan {
         bits: u8,
         endian: Endian,
     },
-    Bit(BitPlan),
+    /// A bit type with this many bits.
+    Bit(u8),
     Scheme(usize),
     Enum(EnumId, IntegerType),
     Array {
@@ -122,15 +125,6 @@ pub(super) enum TypePlan {
         encoding: Encoding,
         size: SizePlan,
     },
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) struct BitPlan {
-    pub bits: u8,
-    /// How far the value is shifted left in its byte.
-    pub shift: u8,
-    /// Whether the field starts a new byte.
-    pub first: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -292,19 +286,15 @@ impl<'a> Compiler<'a> {
     ) -> Vec<Node> {
         let mut nodes = Vec::new();
         let mut added = Vec::new();
-        let mut used_bits = 0;
+        // Whether the last item was a bit field or an array of a bit type.
+        let mut in_run = false;
         for item in &body.items {
             match item {
                 Item::Field(field) => {
-                    let ty = if let Type::Bit { bits } = field.ty {
-                        let first = used_bits == 0;
-                        let shift = 8 - used_bits - bits;
-                        used_bits = (used_bits + bits) % 8;
-                        TypePlan::Bit(BitPlan { bits, shift, first })
-                    } else {
-                        used_bits = 0;
-                        self.field_type(scheme, &field.ty, scope)
-                    };
+                    let ty = self.field_type(scheme, &field.ty, scope);
+                    let is_bits = min_bits(&ty).is_some();
+                    let new_run = is_bits && !in_run;
+                    in_run = is_bits;
                     scope.insert(&field.name, (*number, &field.ty));
                     added.push(field.name.as_str());
                     *number += 1;
@@ -312,12 +302,13 @@ impl<'a> Compiler<'a> {
                         name: self.name(&field.name),
                         ty,
                         default: field.default.clone(),
+                        new_run,
                         slot: None,
                         exports: Vec::new(),
                     }));
                 }
                 Item::Conditional(conditional) => {
-                    used_bits = 0;
+                    in_run = false;
                     let mut branches = Vec::new();
                     for block in &conditional.branches {
                         let condition = block.condition.as_ref();
@@ -339,7 +330,7 @@ impl<'a> Compiler<'a> {
         match ty {
             Type::Integer(integer) => TypePlan::Integer(*integer),
             &Type::Float { bits, endian } => TypePlan::Float { bits, endian },
-            Type::Bit { .. } => unreachable!("arrays of bit types are rejected by the loader"),
+            &Type::Bit { bits } => TypePlan::Bit(bits),
             Type::Scheme(name) => TypePlan::Scheme(self.scheme_ids[name.as_str()]),
             Type::Enum(name) => TypePlan::Enum(
                 self.enum_ids[name.as_str()],
@@ -551,23 +542,51 @@ fn inner_first(schemes: &[SchemePlan]) -> Vec<usize> {
 }
 
 fn body_min_size(body: &[Node], schemes: &[SchemePlan]) -> u64 {
-    let sizes = body.iter().map(|node| match node {
-        Node::Field(field) => min_size(&field.ty, schemes),
-        // Without an `else`, nothing may apply.
-        Node::Conditional(branches) if branches.iter().all(|b| b.condition.is_some()) => 0,
-        Node::Conditional(branches) => {
-            let sizes = branches.iter().map(|b| body_min_size(&b.body, schemes));
-            sizes.min().unwrap_or(0)
-        }
-    });
-    sizes.fold(0, u64::saturating_add)
+    let mut size = 0_u64;
+    // The bits of the current run.
+    let mut run = 0_u64;
+    for node in body {
+        size = size.saturating_add(match node {
+            Node::Field(field) => match min_bits(&field.ty) {
+                Some(bits) => {
+                    let before = if field.new_run { 0 } else { run };
+                    run = before.saturating_add(bits);
+                    run.div_ceil(8) - before.div_ceil(8)
+                }
+                None => min_size(&field.ty, schemes),
+            },
+            // Without an `else`, nothing may apply.
+            Node::Conditional(branches) if branches.iter().all(|b| b.condition.is_some()) => 0,
+            Node::Conditional(branches) => {
+                let sizes = branches.iter().map(|b| body_min_size(&b.body, schemes));
+                sizes.min().unwrap_or(0)
+            }
+        });
+    }
+    size
 }
 
+/// For a bit type and arrays of it, a lower bound of the bits it takes.
+pub(super) fn min_bits(ty: &TypePlan) -> Option<u64> {
+    match ty {
+        TypePlan::Bit(bits) => Some(u64::from(*bits)),
+        TypePlan::Array { element, size } => {
+            let bits = min_bits(element)?;
+            Some(match size {
+                SizePlan::Fixed(size) => size.saturating_mul(bits),
+                SizePlan::Slot(..) => 0,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// A lower bound of the bytes a type takes that is not a bit type or an array of one.
 pub(super) fn min_size(ty: &TypePlan, schemes: &[SchemePlan]) -> u64 {
     match ty {
         TypePlan::Integer(integer) | TypePlan::Enum(_, integer) => u64::from(integer.bits / 8),
         TypePlan::Float { bits, .. } => u64::from(bits / 8),
-        TypePlan::Bit(bit) => u64::from(bit.first),
+        TypePlan::Bit(_) => 1,
         TypePlan::Scheme(id) => schemes[*id].min_size,
         TypePlan::Array { element, size } => match size {
             SizePlan::Fixed(size) => size.saturating_mul(min_size(element, schemes)),

@@ -98,7 +98,7 @@ For integers smaller than a byte. These are packed into bytes by the serializer.
 *   ...
 *   `bit7` (0-127)
 
-A run of consecutive bit fields ends at the next field that is not a bit field, at the start or end of a conditional block, and at the end of the scheme. If the run ends partway through a byte, the remaining bits are written as `0` and the next field starts at the next byte. When reading, the padding bits are ignored.
+A run of consecutive bit fields ends at the next field that is not a bit field, at the start or end of a conditional block, and at the end of the scheme. If the run ends partway through a byte, the remaining bits are written as `0` and the next field starts at the next byte. When reading, the padding bits are ignored. Arrays of a bit type are part of such a run; see 4.3.2.
 
 ```
 scheme Flags {
@@ -163,7 +163,7 @@ When reading and writing, an implementation must limit how deeply schemes are ne
 A fixed-size or dynamically-sized list of elements.
 `array<TYPE, (SIZE | $FIELD_REF)>`
 
-*   `TYPE`: Can be any primitive type, enum, or scheme name.
+*   `TYPE`: Can be any primitive type, enum, scheme name, or another array or string type.
 *   `SIZE`: A literal unsigned integer for fixed-size arrays.
 *   `$FIELD_REF`: A reference to a previously defined integer field in the same or a nested scheme for dynamic sizing. The `$` prefix indicates a field reference. See 4.3.4.
 
@@ -182,9 +182,23 @@ scheme NameList {
 };
 ```
 
+**Array of a bit type:**
+```
+scheme Samples {
+    bit2 mode;              // byte 0, bits 7-6
+    array<bit3, 4> levels;  // byte 0, bit 5 to byte 1, bit 2: 12 bits without gaps
+    bit1 last;              // byte 1, bit 1; bit 0 is padding
+    uint8_be code;          // byte 2
+};
+```
+
+An array of a bit type belongs to a run of consecutive bit fields (see 4.1.3) and continues it. Its elements follow each other without gaps, and unlike a bit field, an element may cross a byte boundary. What follows the array continues the run if it is a bit field or another array of a bit type. Otherwise the run ends and is padded as usual. The same holds for nested arrays, such as `array<array<bit3, 4>, 2>`.
+
+A bit field after a dynamic-size array must fit into its byte whatever the element count is. Otherwise the declaration is a schema error. For example, `bit4` may follow `array<bit4, $n>`, but not `array<bit3, $n>`.
+
 When reading, an implementation must not trust the element count before checking it:
-*   If every element takes at least one byte, a count that needs more bytes than remain in the input is an error, reported before memory is reserved for the elements.
-*   If an element can take zero bytes, for example a scheme whose fields are all conditional, the input size does not bound the count. A count above a limit is an error. The default limit is 65536. An implementation must let the caller raise or lower it. Arrays whose elements take at least one byte have no such limit.
+*   If every element takes at least one byte, or at least one bit in an array of a bit type, a count that needs more than remains in the input is an error, reported before memory is reserved for the elements.
+*   If an element can take zero bytes, for example a scheme whose fields are all conditional, the input size does not bound the count. A count above a limit is an error. The default limit is 65536. An implementation must let the caller raise or lower it. Other arrays have no such limit.
 
 #### 4.3.3. String Types
 A sequence of characters. The size parameter indicates the number of bytes.

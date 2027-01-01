@@ -46,6 +46,7 @@ pub fn run<S: Source>(
         stack: StackGuard::new(),
         source,
         output: Vec::new(),
+        used_bits: 0,
         slots: Vec::new(),
         sizes: Vec::new(),
     };
@@ -69,6 +70,9 @@ struct Encoder<'a, S> {
     stack: StackGuard,
     source: &'a S,
     output: Vec<u8>,
+    /// How many bits of the last byte the current run of bits has used. 0 when the run
+    /// goes on with a new byte.
+    used_bits: u8,
     /// The slots of the schemes that are being written, the innermost last.
     slots: Vec<i128>,
     /// For each slot, what it should be if it is a size field that is not given.
@@ -222,6 +226,9 @@ impl<'a, S: Source> Encoder<'a, S> {
         base: usize,
         depth: usize,
     ) -> Result<(), S::Error> {
+        if field.new_run {
+            self.used_bits = 0;
+        }
         let value = match (&field.ty, &given) {
             (TypePlan::Integer(_) | TypePlan::Bit(_), Some(value)) => self.source.integer(value)?,
             (TypePlan::Integer(_) | TypePlan::Bit(_), None) => self.omitted_integer(field, base)?,
@@ -260,14 +267,7 @@ impl<'a, S: Source> Encoder<'a, S> {
             }
         };
         match &field.ty {
-            TypePlan::Bit(bit) => {
-                check_range(value, 0, (1 << bit.bits) - 1)?;
-                if bit.first {
-                    self.output.push(0);
-                }
-                let byte = self.output.last_mut();
-                *byte.expect("a run of bits starts with a byte") |= (value as u8) << bit.shift;
-            }
+            TypePlan::Bit(bits) => self.bits(value, *bits)?,
             TypePlan::Integer(ty) | TypePlan::Enum(_, ty) => self.integer(value, *ty)?,
             _ => unreachable!("other types return above"),
         }
@@ -298,7 +298,7 @@ impl<'a, S: Source> Encoder<'a, S> {
         match ty {
             TypePlan::Integer(ty) => self.integer(self.source.integer(value)?, *ty),
             TypePlan::Enum(id, ty) => self.integer(self.source.enumeration(value, *id)?, *ty),
-            TypePlan::Bit(_) => unreachable!("bit fields are only written as fields"),
+            TypePlan::Bit(bits) => self.bits(self.source.integer(value)?, *bits),
             TypePlan::Float { bits, endian } => {
                 self.float(self.source.float(value)?, *bits, *endian)
             }
@@ -334,6 +334,23 @@ impl<'a, S: Source> Encoder<'a, S> {
                 self.string(&text, *encoding, size, base)
             }
         }
+    }
+
+    /// Continues the current run of bits, from the highest bit of each byte down.
+    fn bits(&mut self, value: i128, bits: u8) -> Result<(), S::Error> {
+        check_range(value, 0, (1 << bits) - 1)?;
+        if self.used_bits == 0 {
+            self.output.push(0);
+        }
+        // The bits in two bytes, of which the second may not be needed.
+        let end = self.used_bits + bits;
+        let [first, second] = ((value as u16) << (16 - end)).to_be_bytes();
+        *self.output.last_mut().expect("a byte was added above") |= first;
+        if end > 8 {
+            self.output.push(second);
+        }
+        self.used_bits = end % 8;
+        Ok(())
     }
 
     fn check_size(

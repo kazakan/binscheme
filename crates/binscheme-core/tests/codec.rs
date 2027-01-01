@@ -113,6 +113,112 @@ fn bit_fields_are_packed_from_the_highest_bit() {
 }
 
 #[test]
+fn bit_arrays_continue_the_run_of_bits() {
+    let source = "scheme S { bit2 a; array<bit3, 4> b; bit1 c; bit1 d; uint8_be n;
+                             array<bit4, $n> e; bit4 f; array<array<bit3, 3>, 2> g;
+                             uint8_be h; array<bit7, 1> i; }";
+    let codec = codec(source, "S");
+    let g = Value::Array(vec![ints(&[1, 2, 3]), ints(&[4, 5, 6])]);
+    let with = |e: &[i128]| {
+        fields([
+            ("a", int(0b10)),
+            ("b", ints(&[0b101, 0b001, 0b110, 0b011])),
+            ("c", int(1)),
+            ("d", int(0)),
+            ("n", int(e.len() as i128)),
+            ("e", ints(e)),
+            ("f", int(0b1001)),
+            ("g", g.clone()),
+            ("h", int(0xff)),
+            ("i", ints(&[0b1000001])),
+        ])
+    };
+    // a 10, b 101 001 110 011, c 1, d 0
+    let head = [0b1010_1001, 0b1100_1110];
+    // e 0001 0010 0011, f 1001, g 001 010 011 100 101 110 and padding
+    let odd = [
+        0b0001_0010,
+        0b0011_1001,
+        0b0010_1001,
+        0b1100_1011,
+        0b1000_0000,
+    ];
+    let bytes = [&head[..], &[3], &odd, &[0xff, 0b1000_0010]].concat();
+    both_ways(&codec, with(&[1, 2, 3]), &bytes);
+    let mut padded = bytes.clone();
+    padded[7] |= 0x3f;
+    padded[9] |= 1;
+    assert_eq!(codec.decode(&padded).unwrap(), with(&[1, 2, 3]));
+    // f 1001, g 0010 10011100 101110 and padding
+    let none = [0b1001_0010, 0b1001_1100, 0b1011_1000];
+    let bytes = [&head[..], &[0], &none, &[0xff, 0b1000_0010]].concat();
+    both_ways(&codec, with(&[]), &bytes);
+
+    error(codec.encode(&with(&[1, 16])), "e[1]", "(0 to 15)");
+    error(codec.decode(&[0, 0, 7, 0, 0, 0]), "e", "needs 4 bytes");
+    error(
+        codec.decode(&[0, 0, 0, 0, 0]),
+        "g",
+        "need at least 18 bits, but only 12",
+    );
+}
+
+#[test]
+fn bit_arrays_at_every_position() {
+    for (before, bits) in (0..8).flat_map(|before| (1..=7).map(move |bits| (before, bits))) {
+        let first = match before {
+            0 => String::new(),
+            before => format!("bit{before} a; "),
+        };
+        let source = format!("scheme S {{ uint8_be n; {first}array<bit{bits}, $n> x; }}");
+        let codec = codec(&source, "S");
+        for count in 0..18 {
+            let values: Vec<i128> = (0..count).map(|i| (i * 37 + 1) % (1 << bits)).collect();
+            // Compare with the bits written as text.
+            let mut text = "1".repeat(before);
+            text.extend(values.iter().map(|v| format!("{v:0bits$b}")));
+            text.extend(vec!["0"; text.len().next_multiple_of(8) - text.len()]);
+            let mut bytes = vec![count as u8];
+            let starts = (0..text.len()).step_by(8);
+            bytes.extend(starts.map(|i| u8::from_str_radix(&text[i..i + 8], 2).unwrap()));
+            let mut value = fields([("n", int(count)), ("x", ints(&values))]);
+            if before > 0 {
+                value.insert(1, ("a".to_string(), int((1 << before) - 1)));
+            }
+            both_ways(&codec, value, &bytes);
+            if bytes.len() > 1 {
+                assert!(codec.decode(&bytes[..bytes.len() - 1]).is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn elements_smaller_than_a_byte() {
+    // Eight elements fit in a byte, so a count above the bytes that are left is valid.
+    let source = "scheme S { uint8_be n; array<array<bit1, 1>, $n> x; }
+        scheme T { uint8_be n; array<P, $n> x; } scheme P { bit1 a; array<bit1, 7> b; bit1 c; }
+        scheme U { uint32_be n; uint8_be m; array<array<bit1, $m>, $n> x; }";
+    let small = codec(source, "S");
+    assert!(small.decode(&[16, 0xff, 0xff]).is_ok());
+    error(
+        small.decode(&[17, 0xff, 0xff]),
+        "x",
+        "need at least 17 bits, but only 16",
+    );
+    error(
+        codec(source, "T").decode(&[2, 0, 0, 0]),
+        "x",
+        "need at least 4 bytes",
+    );
+    error(
+        codec(source, "U").decode(&[0xff; 4 + 1]),
+        "x",
+        "limit of 65536",
+    );
+}
+
+#[test]
 fn enums_keep_unknown_values() {
     let codec = codec(
         "enum E : uint16_le { A = 1, B = 2, C = 2 } scheme S { E x; array<E, 2> y; }",
@@ -349,11 +455,17 @@ fn large_counts_are_rejected_before_reading() {
     let source = "scheme O { uint8_be t; } scheme E { if (1 == 2) { uint8_be x; } }
         scheme A { uint32_be n; array<O, $n> x; } scheme B { uint32_be n; array<E, $n> x; }
         scheme C { int8_be n; array<O, $n> x; }
+        scheme F { uint64_be n; array<bit7, $n> x; }
         scheme D { uint32_be n; array<array<uint64_be, 18446744073709551615>, $n> x; }";
     let most = [0xff; 4];
     error(codec(source, "A").decode(&most), "x", "only 0 are left");
     error(codec(source, "B").decode(&most), "x", "limit of 65536");
     error(codec(source, "C").decode(&[0xff]), "x", "`n` is negative");
+    error(
+        codec(source, "F").decode(&[0xff; 9]),
+        "x",
+        "only 1 are left",
+    );
     error(codec(source, "D").decode(&most), "x", "only 0 are left");
     assert!(codec(source, "B").decode(&[0, 1, 0, 0]).is_ok());
     let limits = Limits {
@@ -432,7 +544,7 @@ fn random_input() {
     let sources = [
         BRANCHES,
         "enum E : uint8_be { A = 1 } scheme P { bit3 a; bit2 b; string_utf8<$b> s; E e; }
-         scheme S { uint8_be n; array<P, $n> ps; float32 f; string_utf16_le<4> u;
+         scheme S { uint8_be n; array<P, $n> ps; array<bit3, $n> bs; float32 f; string_utf16_le<4> u;
                     if (n < 3) { S next; } else { int16_le z; } }",
     ];
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
