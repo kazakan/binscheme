@@ -452,6 +452,16 @@ fn leftover_bytes() {
 
 #[test]
 fn large_counts_are_rejected_before_reading() {
+    // The bytes of these bits do not fit 64 bits.
+    let words = codec("scheme S { uint64_be n; array<bit64, $n> x; }", "S");
+    for n in [1_u64 << 61, (1 << 61) + 1, u64::MAX] {
+        let mut data = n.to_be_bytes().to_vec();
+        error(words.decode(&data), "x", "only 0 are left");
+        data.extend([0; 8]);
+        error(words.decode(&data), "x", "only 8 are left");
+        assert!(words.view(&data).is_err());
+        assert!(words.decode_columns(&data, &["n"]).is_err());
+    }
     let source = "scheme O { uint8_be t; } scheme E { if (1 == 2) { uint8_be x; } }
         scheme A { uint32_be n; array<O, $n> x; } scheme B { uint32_be n; array<E, $n> x; }
         scheme C { int8_be n; array<O, $n> x; }
