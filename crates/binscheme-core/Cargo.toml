@@ -7,4 +7,5 @@ license = "MIT"
 repository = "https://github.com/kazakan/binscheme"
 publish = false
 
-[dependencies]
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

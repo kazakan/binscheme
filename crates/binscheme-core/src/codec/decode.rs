@@ -210,6 +210,12 @@ impl<'a, B: Builder> Decoder<'a, B> {
         Err(CodecError::new(message).at(self.position).into())
     }
 
+    #[cfg_attr(kani, kani::requires(self.is_valid()))]
+    #[cfg_attr(kani, kani::modifies(&self.place))]
+    #[cfg_attr(kani, kani::ensures(|result| self.is_valid()))]
+    #[cfg_attr(kani, kani::ensures(|result| result.is_ok() == (size <= old(self.left()))))]
+    #[cfg_attr(kani, kani::ensures(|result| self.position == old(self.position) + result.as_ref().map_or(0, |bytes| bytes.len())))]
+    #[cfg_attr(kani, kani::ensures(|result| result.as_ref().map_or(true, |bytes| bytes.len() as u64 == size)))]
     fn take(&mut self, size: u64) -> Result<&'a [u8], B::Error> {
         let left = self.left();
         if size > left {
@@ -221,17 +227,27 @@ impl<'a, B: Builder> Decoder<'a, B> {
     }
 
     /// How many bytes are left in the region.
+    #[cfg_attr(kani, kani::requires(self.is_valid()))]
+    #[cfg_attr(kani, kani::ensures(|left| self.position as u64 + left == self.region.end as u64))]
     fn left(&self) -> u64 {
         (self.region.end - self.position) as u64
     }
 
     /// The bits that are left in the last byte of the current run.
+    #[cfg_attr(kani, kani::requires(self.used_bits < 8))]
+    #[cfg_attr(kani, kani::ensures(|bits| *bits < 8 && (self.used_bits + bits) % 8 == 0))]
     fn unread_bits(&self) -> u8 {
         (8 - self.used_bits) % 8
     }
 
     /// Continues the current run of bits. Returns the bytes that hold them and the
     /// position of the first bit.
+    #[cfg_attr(kani, kani::requires(self.is_valid() && bits <= 64 * u128::from(u64::MAX)))]
+    #[cfg_attr(kani, kani::modifies(&self.place))]
+    #[cfg_attr(kani, kani::ensures(|result| self.is_valid()))]
+    #[cfg_attr(kani, kani::ensures(|result| result.is_ok() == (bits <= old(self.left_bits()))))]
+    #[cfg_attr(kani, kani::ensures(|result| result.is_err() || old(self.left_bits()) - self.left_bits() == bits))]
+    #[cfg_attr(kani, kani::ensures(|result| result.as_ref().map_or(true, |(bytes, start)| u128::from(*start) + bits <= bytes.len() as u128 * 8)))]
     fn take_bits(&mut self, bits: u128) -> Result<(&'a [u8], u8), B::Error> {
         let start = self.used_bits;
         let first = self.position - usize::from(start > 0);
@@ -285,6 +301,11 @@ impl<'a, B: Builder> Decoder<'a, B> {
     }
 
     /// Limits reading to the next bytes. Returns the region before this.
+    #[cfg_attr(kani, kani::requires(self.is_valid()))]
+    #[cfg_attr(kani, kani::modifies(&self.place))]
+    #[cfg_attr(kani, kani::ensures(|result| self.is_valid()))]
+    #[cfg_attr(kani, kani::ensures(|result| result.as_ref().map_or(true, |outer| self.region.end <= outer.end)))]
+    #[cfg_attr(kani, kani::ensures(|result| self.position == old(self.position)))]
     fn start_region(&mut self, size: &SizePlan, base: usize) -> Result<Region, B::Error> {
         let size = self.size(size, base)?;
         let left = self.left();
@@ -838,7 +859,13 @@ impl<'a, B: Builder> Decoder<'a, B> {
     }
 }
 
-fn unsigned(bytes: &[u8], endian: Endian) -> u64 {
+#[cfg_attr(kani, kani::requires(bytes.len() <= 8 && endian != Endian::Dynamic))]
+#[cfg_attr(kani, kani::ensures(|value| bytes.len() == 8 || value >> (bytes.len() * 8) == 0))]
+#[cfg_attr(kani, kani::ensures(|value| proofs::every(bytes.len(), |i| {
+    let place = if endian == Endian::Big { bytes.len() - 1 - i } else { i };
+    (value >> (place * 8)) as u8 == bytes[i]
+})))]
+pub(super) fn unsigned(bytes: &[u8], endian: Endian) -> u64 {
     let add = |value: u64, &byte: &u8| value << 8 | u64::from(byte);
     match endian {
         Endian::Dynamic => unreachable!("the caller looks up the byte order"),
@@ -848,7 +875,13 @@ fn unsigned(bytes: &[u8], endian: Endian) -> u64 {
 }
 
 /// Up to 64 bits from a bit position. They can be spread over nine bytes.
-fn bits_at(bytes: &[u8], position: u64, bits: u8) -> u64 {
+#[cfg_attr(kani, kani::requires(1 <= bits && bits <= 64))]
+#[cfg_attr(kani, kani::requires(bytes.len() as u64 * 8 >= u64::from(bits) && position <= bytes.len() as u64 * 8 - u64::from(bits)))]
+#[cfg_attr(kani, kani::ensures(|value| bits == 64 || value >> bits == 0))]
+#[cfg_attr(kani, kani::ensures(|value| proofs::every(usize::from(bits), |i| {
+    (value >> (usize::from(bits) - 1 - i)) & 1 == proofs::bit(bytes, position as usize + i)
+})))]
+pub(super) fn bits_at(bytes: &[u8], position: u64, bits: u8) -> u64 {
     let end = position + u64::from(bits);
     let bytes = &bytes[(position / 8) as usize..end.div_ceil(8) as usize];
     let after = (8 - end % 8) % 8;
@@ -877,7 +910,13 @@ fn text(bytes: &[u8], encoding: Encoding) -> Result<Cow<'_, str>, (usize, &'stat
     text.map(Cow::Owned).map_err(|_| (0, "UTF-16"))
 }
 
-fn sign_extend(raw: u64, bits: u8) -> i64 {
+#[cfg_attr(kani, kani::requires(1 <= bits && bits <= 64 && (bits == 64 || raw >> bits == 0)))]
+#[cfg_attr(kani, kani::ensures(|value| bits == 0 || bits > 64 || (*value as u64) << (64 - bits) == raw << (64 - bits)))]
+#[cfg_attr(kani, kani::ensures(|value| bits == 0 || bits > 64 || *value >> (bits - 1) == if *value < 0 { -1 } else { 0 }))]
+pub(super) fn sign_extend(raw: u64, bits: u8) -> i64 {
     let unused = 64 - u32::from(bits);
     (raw << unused) as i64 >> unused
 }
+
+#[cfg(kani)]
+pub(super) mod proofs;

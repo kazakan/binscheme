@@ -970,6 +970,7 @@ impl<'a, S: Source> Encoder<'a, S> {
     }
 
     /// Continues the current run of bits, from the highest bit of each byte down.
+    /// The unused bits of the last byte must be 0. `bits` is 1 to 64.
     fn bits(&mut self, value: i128, bits: u8) -> Result<(), S::Error> {
         check_range(value, 0, (1 << bits) - 1)?;
         let end = self.used_bits + bits;
@@ -1099,6 +1100,8 @@ enum Number {
     Float(u8),
 }
 
+#[cfg_attr(kani, kani::ensures(|result| result.is_ok() == (!value.is_finite() || (value as f32).is_finite())))]
+#[cfg_attr(kani, kani::ensures(|result| result.as_ref().map_or(true, |v| v.to_bits() == (value as f32).to_bits() || value.is_nan())))]
 fn narrow<E: Failure>(value: f64) -> Result<f32, E> {
     let narrow = value as f32;
     if value.is_finite() && !narrow.is_finite() {
@@ -1108,6 +1111,7 @@ fn narrow<E: Failure>(value: f64) -> Result<f32, E> {
 }
 
 #[inline]
+#[cfg_attr(kani, kani::ensures(|result| result.is_ok() == (min <= value && value <= max)))]
 fn check_range<E: Failure>(value: i128, min: i128, max: i128) -> Result<(), E> {
     if (min..=max).contains(&value) {
         Ok(())
@@ -1123,3 +1127,6 @@ fn contains(body: &[Node], name: &str, names: &[String]) -> bool {
         Node::Conditional(branches) => branches.iter().any(|b| contains(&b.body, name, names)),
     })
 }
+
+#[cfg(kani)]
+mod proofs;

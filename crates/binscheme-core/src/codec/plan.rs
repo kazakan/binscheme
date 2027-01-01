@@ -1,6 +1,10 @@
 //! Compiles the schema model into plans that refer to names, schemes and earlier
 //! values by number.
 
+// Kani 0.69 cannot compile `HashMap`.
+#[cfg(kani)]
+use std::collections::{BTreeMap as HashMap, BTreeSet as HashSet};
+#[cfg(not(kani))]
 use std::collections::{HashMap, HashSet};
 
 use crate::model::{
@@ -59,6 +63,8 @@ pub(super) struct EnumPlan {
 
 impl EnumPlan {
     /// The position of the first member with a value.
+    #[cfg_attr(kani, kani::requires(self.by_value.is_sorted_by(|a, b| a.0 < b.0)))]
+    #[cfg_attr(kani, kani::ensures(|found| *found == self.by_value.iter().find(|m| m.0 == value).map(|m| m.1)))]
     #[inline]
     pub fn member(&self, value: i128) -> Option<usize> {
         let index = self.by_value.binary_search_by_key(&value, |m| m.0).ok()?;
@@ -224,6 +230,9 @@ impl Range {
     /// The values that an operation with `other` takes into this range, in up to two
     /// ranges. `in_left` tells on which side of the operator they are. `None` if the
     /// operation cannot be undone.
+    #[cfg_attr(kani, kani::requires(self.is_valid()))]
+    #[cfg_attr(kani, kani::ensures(|ranges| ranges.iter().flatten().all(|range| range.is_valid())))]
+    #[cfg_attr(kani, kani::ensures(|ranges| ranges.map_or(true, |ranges| proofs::undoes(ranges, self, op, in_left, other))))]
     fn before(self, op: Operator, in_left: bool, other: i128) -> Option<[Self; 2]> {
         if other == i128::MIN {
             return None;
@@ -276,6 +285,8 @@ impl Range {
 
     /// The positive divisors for which `dividend`, which is not negative, gives a quotient
     /// in this range.
+    #[cfg_attr(kani, kani::requires(self.is_valid() && dividend >= 0))]
+    #[cfg_attr(kani, kani::ensures(|range| range.map_or(true, |range| range.is_valid() && range.min > 0)))]
     fn divisors(self, dividend: i128) -> Option<Self> {
         if self.max < 0 {
             return Some(Self::EMPTY);
@@ -1225,5 +1236,7 @@ pub(super) fn min_size(ty: &TypePlan, schemes: &[SchemePlan]) -> u64 {
     }
 }
 
+#[cfg(kani)]
+mod proofs;
 #[cfg(test)]
 mod tests;
