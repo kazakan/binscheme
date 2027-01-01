@@ -24,7 +24,11 @@ Two comment forms are allowed anywhere whitespace is allowed. Comments do not ne
 
 The `;` after the closing `}` of a `scheme` or `enum` definition is optional. The `;` after a field, an import and an instance definition is required.
 
-### 2.2. Imports
+### 2.2. Integer Literals
+
+Integers are written in decimal (`1000`) or in hexadecimal with the prefix `0x` (`0x3E8`). Both can be used wherever the syntax asks for an integer.
+
+### 2.3. Imports
 
 You can import other `.binscheme` files to use their definitions. This allows for modular and reusable schemas. Imports must be at the top of the file, before any definition.
 
@@ -49,7 +53,7 @@ scheme SCHEME_NAME {
 };
 ```
 
-Fields are serialized in declaration order, with no implicit padding other than the bit padding described in 4.1.3.
+Fields are serialized in declaration order, with no implicit padding other than the bit padding described in 4.1.3. Fields at an offset (see 4.6) are the exception.
 
 **Example:**
 ```
@@ -70,7 +74,7 @@ A field is a single piece of data within a scheme. It has a type and a name.
 ### 4.1. Primitive Types
 
 #### 4.1.1. Integer Types
-Named as `u?int(8|16|32|64)_(be|le)`. `be` stands for Big Endian, `le` for Little Endian. The default value for an integer is `0`.
+Named as `u?int(8|16|24|32|64)_(be|le|dyn)`. `be` stands for Big Endian, `le` for Little Endian. With `dyn`, the data decides; see 4.1.4. The default value for an integer is `0`.
 
 *   **Signed:** `int8_be`, `int16_le`, `int32_be`, `int64_le`, etc.
 *   **Unsigned:** `uint8_be`, `uint16_le`, `uint32_be`, `uint64_le`, etc.
@@ -87,18 +91,19 @@ scheme Settings {
 Standard IEEE 754 floating-point numbers.
 *   `float32_be`, `float32_le` (4 bytes)
 *   `float64_be`, `float64_le` (8 bytes)
+*   `float32_dyn`, `float64_dyn`; see 4.1.4
 
 `float32` and `float64` without a suffix are big endian: they are aliases of `float32_be` and `float64_be`.
 
 #### 4.1.3. Bit Types
-For integers smaller than a byte. These are packed into bytes by the serializer. Consecutive bit fields are packed into bytes starting from the most significant bit (MSB) to the least significant bit (LSB). A bit field cannot cross a byte boundary; a declaration that would do so is a schema error.
+Unsigned integers of 1 to 64 bits, named `bit1` to `bit64`. Consecutive bit fields are packed into bytes without gaps, starting from the most significant bit (MSB) to the least significant bit (LSB). A bit field may cross byte boundaries; its most significant bit comes first.
 *   `bit1` (0-1)
 *   `bit2` (0-3)
 *   `bit3` (0-7)
 *   ...
-*   `bit7` (0-127)
+*   `bit64` (0-18446744073709551615)
 
-A run of consecutive bit fields ends at the next field that is not a bit field, at the start or end of a conditional block, and at the end of the scheme. If the run ends partway through a byte, the remaining bits are written as `0` and the next field starts at the next byte. When reading, the padding bits are ignored. Arrays of a bit type are part of such a run; see 4.3.2.
+A run of consecutive bit fields ends at the next field that is not a bit field, at the start or end of a conditional block, at a field at an offset, at an `endian` statement, and at the end of the scheme. If the run ends partway through a byte, the remaining bits are written as `0` and the next field starts at the next byte. When reading, the padding bits are ignored. Arrays of a bit type are part of such a run; see 4.3.2.
 
 ```
 scheme Flags {
@@ -107,7 +112,26 @@ scheme Flags {
                       // byte 0, bits 3-0 are padding
     uint8_be code;    // byte 1
 };
+
+scheme Fragment {
+    bit3 flags;       // byte 0, bits 7-5
+    bit13 offset;     // byte 0, bit 4 to byte 1, bit 0
+};
 ```
+
+#### 4.1.4. Byte Order Chosen by the Data
+Some formats, such as TIFF, say in the data which byte order they use. Numbers with the suffix `_dyn` use the byte order that the last `endian` statement before them has set:
+
+```
+scheme Tiff {
+    uint16_be order;
+    if (order == 0x4949) { endian = le; } else { endian = be; }
+    uint16_dyn magic;
+    uint32_dyn first_directory;
+};
+```
+
+An `endian` statement may stand wherever a field may, including conditional blocks. It applies to the fields after it until the end of the scheme, also after the end of the conditional block, and to the schemes that these fields contain. It does not apply to the scheme that contains this one. Reading or writing a `_dyn` number when no byte order is set is an error.
 
 ### 4.2. Enum Definition
 
@@ -155,17 +179,18 @@ scheme Player {
 };
 ```
 
-A scheme may contain itself, directly or through other schemes, only if every such path passes through a dynamic-size array or a conditional block. Any other recursion could never end and is a schema error.
+A scheme may contain itself, directly or through other schemes, only if every such path passes through a dynamic-size array or a conditional block. An array with `until` (see 4.3.2) has at least one element, so it does not count as a dynamic-size array here. Any other recursion could never end and is a schema error.
 
 When reading and writing, an implementation must limit how deeply schemes are nested and report an error beyond the limit. The default limit is 64. An implementation must let the caller raise or lower it.
 
 #### 4.3.2. Array
 A fixed-size or dynamically-sized list of elements.
-`array<TYPE, (SIZE | $FIELD_REF)>`
+`array<TYPE, (SIZE | ... | until (CONDITION))>`
 
 *   `TYPE`: Can be any primitive type, enum, scheme name, or another array or string type.
-*   `SIZE`: A literal unsigned integer for fixed-size arrays.
-*   `$FIELD_REF`: A reference to a previously defined integer field in the same or a nested scheme for dynamic sizing. The `$` prefix indicates a field reference. See 4.3.4.
+*   `SIZE`: The number of elements: an integer, a reference to a previously defined integer field such as `$count`, or a calculation such as `$length - 8`. See 4.3.4.
+*   `...`: As many elements as there are until the end of the data. See 4.3.5.
+*   `until (CONDITION)`: Elements up to and including the first one for which the condition is true.
 
 **Fixed-size array:**
 ```
@@ -182,6 +207,22 @@ scheme NameList {
 };
 ```
 
+**Array that ends with a certain element:**
+```
+scheme Chunk {
+    uint32_be length;
+    uint32_be type;
+    array<uint8_be, $length> data;
+    uint32_be crc;
+};
+
+scheme Chunks {
+    array<Chunk, until (type == 0x49454E44)> chunks; // up to and including IEND
+};
+```
+
+The elements of an array with `until` must be schemes. The names in the condition are fields of the element that was just read, or enum members. When writing, the condition must be true for the last element and for no other, and there must be at least one element.
+
 **Array of a bit type:**
 ```
 scheme Samples {
@@ -192,20 +233,23 @@ scheme Samples {
 };
 ```
 
-An array of a bit type belongs to a run of consecutive bit fields (see 4.1.3) and continues it. Its elements follow each other without gaps, and unlike a bit field, an element may cross a byte boundary. What follows the array continues the run if it is a bit field or another array of a bit type. Otherwise the run ends and is padded as usual. The same holds for nested arrays, such as `array<array<bit3, 4>, 2>`.
+An array of a bit type belongs to a run of consecutive bit fields (see 4.1.3) and continues it. Its elements follow each other without gaps. What follows the array continues the run if it is a bit field or another array of a bit type. Otherwise the run ends and is padded as usual. The same holds for nested arrays, such as `array<array<bit3, 4>, 2>`.
 
-A bit field after a dynamic-size array must fit into its byte whatever the element count is. Otherwise the declaration is a schema error. For example, `bit4` may follow `array<bit4, $n>`, but not `array<bit3, $n>`.
+The size of an array of a bit type must not be `...`, because padding could not be told from elements.
 
 When reading, an implementation must not trust the element count before checking it:
 *   If every element takes at least one byte, or at least one bit in an array of a bit type, a count that needs more than remains in the input is an error, reported before memory is reserved for the elements.
 *   If an element can take zero bytes, for example a scheme whose fields are all conditional, the input size does not bound the count. A count above a limit is an error. The default limit is 65536. An implementation must let the caller raise or lower it. Other arrays have no such limit.
+*   In an array with `...` or `until`, an element that takes zero bytes and does not end the array is an error.
 
 #### 4.3.3. String Types
 A sequence of characters. The size parameter indicates the number of bytes.
 
-*   `string_utf8<(SIZE | $FIELD_REF)>`
-*   `string_utf16_le<(SIZE | $FIELD_REF)>`
-*   `string_utf16_be<(SIZE | $FIELD_REF)>`
+*   `string_utf8<(SIZE | ... | until 0)>`
+*   `string_utf16_le<(SIZE | ... | until 0)>`
+*   `string_utf16_be<(SIZE | ... | until 0)>`
+
+`SIZE` and `...` are written as for arrays.
 
 **Fixed-size string:**
 ```
@@ -226,32 +270,82 @@ For a fixed-size string, if the encoded text is shorter than `SIZE`, the remaini
 
 A dynamic-size string is neither padded nor stripped. The `SIZE` of a UTF-16 string must be even.
 
-#### 4.3.4. Size References
-`$FIELD_REF` names an integer field that is serialized before the field using it. To reach a field of a nested scheme, separate the names with `.`, as in `$header.length`.
+**Zero-terminated string:**
+```
+scheme Entry {
+    string_utf8<until 0> name; // the text and a 0x00 byte
+};
+```
 
-The referenced field counts elements for an `array` and bytes for a string.
+A string with `until 0` ends at the first zero code unit, which is not part of the value. When writing, the zero is added, and a text that contains a zero is an error.
+
+#### 4.3.4. Sizes
+A size is an integer, a field reference, or a calculation with them. `$FIELD_REF` names an integer field that is serialized before the field using it, or a parameter of the scheme (see 4.7). To reach a field of a nested scheme, separate the names with `.`, as in `$header.length`.
+
+The operators are `+`, `-`, `*`, `/` and `%`, with the precedence of C, and parentheses. `/` rounds towards zero. A negative result, a division by zero and a result outside of -2^127 to 2^127 - 1 are errors.
+
+```
+scheme Datagram {
+    uint16_be length; // includes the 4 bytes of this header
+    uint16_be port;
+    array<uint8_be, $length - 4> payload;
+};
+```
+
+The size counts elements for an `array` and bytes for a string or `sized`.
 
 When writing:
-*   If no value is given for the referenced field, it is computed from the actual size of the data.
-*   If a value is given and it differs from the actual size, it is an error.
-*   If several fields refer to the same size field, their actual sizes must be equal.
+*   If no value is given for a referenced field, it is computed from the actual size of the data. In a calculation this is possible if the field occurs in it once, not within `%`, and the other fields in it have a value: one that is given, one that is computed, or a default value.
+*   If several fields could be computed from the same calculation, those with a default value take it, in declaration order, until one is left.
+*   If `/` leaves several possible values, the smallest one is used.
+*   If a value is given and the size calculated from it differs from the actual size, it is an error.
+*   If several fields refer to the same size field, they must lead to the same value.
 *   A size that does not fit in the referenced field's type is an error.
+*   A size is not computed from a `sized` field if the size itself decides, in a condition, whether that field is there.
 
-A size field's default value does not count as a given value.
+A size field's default value does not count as a given value: it is only used if the value cannot be computed.
+
+#### 4.3.5. Regions and the End of the Data
+`sized<TYPE, SIZE>` is a field of any type that takes exactly `SIZE` bytes. It is used when the data gives a length in bytes for something that has a structure of its own.
+
+```
+scheme Option {
+    uint8_be kind;
+    if (kind > 1) {
+        uint8_be length; // includes kind and length
+        array<uint8_be, $length - 2> data;
+    }
+};
+
+scheme Segment {
+    bit4 header_words;
+    bit4 flags;
+    sized<array<Option, ...>, $header_words * 4 - 1> options;
+    array<uint8_be, ...> payload;
+};
+```
+
+The bytes are a region of their own: what is inside cannot read past its end, and bytes that are left over in it are an error. The value of the field is the value of `TYPE`. `sized` must be the outermost type of a field: it cannot be the element of an array or stand inside another `sized`.
+
+`...` as the size of an array or a string means everything up to the end of the innermost `sized` region, or of the whole input. Nothing may follow it there: a field after it, in the same scheme or in one that contains it, is a schema error, unless that field is at an offset. Such an array cannot be the element of an array either.
 
 ### 4.4. Branching (Conditional Fields)
 
 You can conditionally include fields based on the value of a previously defined field using `if`/`else if`/`else` blocks. This is useful for defining variant data structures like network packets.
 
-**Comparison operators:** `&&`, `||`, `==`, `!=`, `>`, `>=`, `<`, `<=`
+**Operators:** `&&`, `||`, `==`, `!=`, `>`, `>=`, `<`, `<=`, `+`, `-`, `*`, `/`, `%`
 
 Precedence follows C. From the tightest to the loosest:
 
 1.  `( )`
-2.  `>`, `>=`, `<`, `<=`
-3.  `==`, `!=`
-4.  `&&`
-5.  `||`
+2.  `*`, `/`, `%`
+3.  `+`, `-`
+4.  `>`, `>=`, `<`, `<=`
+5.  `==`, `!=`
+6.  `&&`
+7.  `||`
+
+The arithmetic operators work as in 4.3.4.
 
 Operators of the same precedence group from left to right. For example, `a == 1 || a == 2 && b == 3` means `a == 1 || (a == 2 && b == 3)`.
 
@@ -261,7 +355,7 @@ An `else if` or `else` belongs to the `if` chain immediately before it, with no 
 
 Integers are compared by their mathematical value, whatever their types. There is no C-style conversion between signed and unsigned: an `int64_be` field holding `-1` is less than every `uint64_be` value.
 
-A condition may refer only to fields serialized before it. Fields of nested schemes and enum members are both written with `.`; the name before the first `.` is looked up as a field first, then as an enum.
+A condition may refer only to fields serialized before it and to parameters of the scheme (see 4.7). Fields of nested schemes and enum members are both written with `.`; the name before the first `.` is looked up as a field first, then as an enum.
 
 **Example:**
 ```
@@ -284,6 +378,84 @@ scheme Message {
     }
 };
 ```
+
+### 4.5. Constants
+
+`const` marks a field that always has the same value, such as the signature of a file format.
+
+```
+scheme Png {
+    const uint64_be signature = 0x89504E470D0A1A0A;
+    array<uint8_be, ...> chunks;
+};
+```
+
+An integer, bit, enum or string field can be a constant. When reading, any other value is an error. When writing, the value may be omitted, and giving another value is an error.
+
+### 4.6. Fields at an Offset
+
+`at (OFFSET)` before a field says where it is in the data, instead of after the field before it.
+
+```
+scheme Directory {
+    uint16_le count;
+    array<uint32_le, $count> entries;
+};
+
+scheme File {
+    uint32_le directory_offset;
+    uint8_be version;
+    at ($directory_offset) Directory directory;
+};
+```
+
+`OFFSET` is written like a size (see 4.3.4). It counts bytes from the start of the innermost `sized` region, or of the outermost value if there is none. The field does not move the position of the fields after it: they follow the last field without `at`.
+
+When reading:
+*   A value ends where the last of its bytes ends, whether they were read at an offset or not. Bytes between them that belong to no field are ignored.
+*   Fields at offsets can overlap, so a small input could stand for a huge value. An implementation must limit the bytes that these fields take in total. Each field counts as at least one byte. The default limit is 8 times the size of the input. An implementation must let the caller raise or lower it.
+
+When writing:
+*   Offsets are not computed: a field that `OFFSET` refers to needs a value.
+*   Bytes that belong to no field are written as `0x00`.
+*   Fields may overlap only if they write the same bytes.
+*   A field that would extend something that reaches to the end of the data (`...`) is an error.
+
+### 4.7. Parameters
+
+A scheme can have parameters: integers that come from outside of it. They are used like fields that were serialized before, with `$` in a size and without it in a condition.
+
+```
+enum BlockType : uint8_be {
+    SIZE = 1,
+    TEXT = 2,
+};
+
+scheme BlockBody(type) {
+    if (type == BlockType.SIZE) {
+        uint32_be width;
+        uint32_be height;
+    } else {
+        string_utf8<...> text;
+    }
+};
+
+scheme Block {
+    BlockType type;
+    uint32_be length;
+    sized<BlockBody($type), $length> body;
+};
+
+scheme Image(width, height) {
+    array<uint16_le, $width * $height> pixels;
+};
+```
+
+A field whose type is such a scheme gives a value for each parameter, in the same order. An argument is written like a size, and it may also refer to an enum field and be negative. Parameters are not part of the data. Parameters and fields of a scheme share their names, so a field cannot have the name of a parameter.
+
+To read or write a scheme with parameters on its own, the caller gives their values.
+
+When writing, a field is not computed from its use as an argument.
 
 ## 5. Data Instance Definition
 
@@ -334,7 +506,8 @@ The root of a loaded schema.
 ### 6.2. `Scheme`
 Represents a single `scheme` definition.
 - `name` (text): The name of the scheme (e.g., "Player").
-- `body` (ordered list of Field or Conditional): Every field and `if` chain, in declaration order. This is the authoritative content of the scheme, and serialization follows it.
+- `parameters` (ordered list of text): The names of the parameters.
+- `body` (ordered list of Field, Conditional or EndianStatement): Every field and `if` chain, in declaration order. This is the authoritative content of the scheme, and serialization follows it.
 - `fields` (map of name to Field): A lookup by name of the fields in `body` that are outside of any conditional. It is derived from `body`.
 
 ### 6.3. `Conditional`
@@ -344,21 +517,23 @@ Represents one whole `if`/`else if`/`else` chain.
 ### 6.4. `ConditionalBlock`
 Represents one `if`, `else if`, or `else` branch.
 - `condition` (Expression or none): The condition. A single value is represented as a comparison: `if (flag)` has the condition `flag != 0`. For an `else` block, it is absent.
-- `body` (ordered list of Field or Conditional): The content of the branch in declaration order, including nested conditionals.
+- `body` (ordered list of Field, Conditional or EndianStatement): The content of the branch in declaration order, including nested conditionals.
 - `fields` (map of name to Field): A lookup by name of the fields directly in `body`.
 
 Field names must be unique within a scheme, except that different branches of the same chain may use the same name.
 
 ### 6.5. `Expression`
-Represents a binary operation in a condition.
+Represents a binary operation in a condition, a size, an offset or an argument.
 - `left`, `right`: An `Expression`, a `FieldReference`, an `EnumMemberReference`, or an integer.
-- `op` (text): The operator, such as `==` or `&&`.
+- `op` (text): The operator, such as `==`, `&&` or `+`.
 
 ### 6.6. `Field`
 Represents a single field within a `Scheme` or `ConditionalBlock`.
 - `name` (text): The name of the field.
 - `type` (Type): An object representing the field's type.
-- `default` (value, optional): The default value for the field, if provided.
+- `default` (value, optional): The default value for the field, or the value of a constant.
+- `constant` (true or false): Whether the field is a `const`.
+- `offset` (Expression, FieldReference, integer or none): Where the field is, if it is at an offset.
 
 ### 6.7. `Enum`
 Represents an `enum` definition.
@@ -373,14 +548,22 @@ Represents a data `instance` definition.
 - `values` (map of name to value): A map of the explicitly set field values. For a derived instance, this is the base instance's values with the overrides applied.
 
 ### 6.9. Type and Reference Objects
-- **`IntegerType(Type)`**: `bits`, `signed`, `endian`
+- **`IntegerType(Type)`**: `bits`, `signed`, `endian` (`be`, `le` or `dyn`)
 - **`FloatType(Type)`**: `bits`, `endian`
 - **`BitType(Type)`**: `bits`
-- **`SchemeType(Type)`**: Represents a field whose type is another scheme.
+- **`SchemeType(Type)`**: Represents a field whose type is another scheme. `name`, and `arguments` (ordered list of Expression, FieldReference or integer).
 - **`EnumType(Type)`**: Represents a field whose type is an enum.
-- **`ArrayType(Type)`**: `element_type`, `size` (which is an integer or `FieldReference`).
-- **`StringType(Type)`**: `encoding`, `size` (which is an integer or `FieldReference`).
+- **`ArrayType(Type)`**: `element_type`, `size` (which is an integer, `FieldReference`, `Expression`, `Rest` or `Until`). A calculation without references is stored as its result.
+- **`StringType(Type)`**: `encoding`, `size` (which is an integer, `FieldReference`, `Expression`, `Rest` or `UntilZero`).
+- **`SizedType(Type)`**: `type`, `size` (which is an integer, `FieldReference` or `Expression`).
+- **`Rest`**: The size `...`.
+- **`Until`**: The size `until (CONDITION)`, with the `condition` as an Expression.
+- **`UntilZero`**: The size `until 0`.
 - **`FieldReference`**: Represents a reference to another field (e.g., `$list_size`).
   - `path` (text): The path to the referenced field (e.g., "list_size" or "header.length").
 - **`EnumMemberReference`**: Represents a reference to a member of an enum (e.g., `PacketType.CHAT_MESSAGE`).
   - `path` (text): The full path to the enum member.
+
+### 6.10. `EndianStatement`
+Represents `endian = be;` or `endian = le;`.
+- `endian` (text): `be` or `le`.
