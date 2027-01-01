@@ -806,7 +806,7 @@ fn several_values_are_computed_together() {
     );
     let px = fields([("px", Value::Bytes(vec![1; 6]))]);
     assert_eq!(image.encode(&px).unwrap()[..2], [3, 2]);
-    // A division gives the smallest value, and `%` nothing.
+    // A division gives the value closest to 0, and `%` nothing.
     let half = codec(
         "scheme S { uint8_be n; array<uint8_be, $n / 2> x; array<uint8_be, 7 / $n> y; }",
         "S",
@@ -823,6 +823,28 @@ fn several_values_are_computed_together() {
         "is 0",
     );
     error(half.decode(&[0]), "y", "division by zero");
+}
+
+#[test]
+fn sizes_are_computed_through_divisions() {
+    let encode = |size: &str, n: i128, count: usize| {
+        let source = format!("scheme S {{ int8_be n; int8_be x; array<uint8_be, {size}> data; }}");
+        let data = Value::Bytes(vec![7; count]);
+        let result = codec(&source, "S").encode(&fields([("n", int(n)), ("data", data)]));
+        result.map(|bytes| i8::from_be_bytes([bytes[1]]))
+    };
+    // Negative values.
+    assert_eq!(encode("$n / $x", -10, 3), Ok(-3));
+    assert_eq!(encode("$n / $x", -10, 0), Ok(11));
+    assert_eq!(encode("$x / $n", -10, 3), Ok(-30));
+    assert_eq!(encode("0 - $x * $n", 2, 6), Ok(-3));
+    // 6, 7 and 8 divided by 3 are 2, but only 8 is a multiple of 4.
+    assert_eq!(encode("$x * 4 / 3", 0, 2), Ok(2));
+    assert_eq!(encode("$x * 4 / 3", 0, 5), Ok(4));
+    assert_eq!(encode("100 / ($x * 7)", 0, 4), Ok(3));
+    // No multiple of 4 divided by 3 is 3.
+    error(encode("$x * 4 / 3", 0, 3), "data", "has 3 elements, but");
+    error(encode("$n / $x", 7, 5), "data", "has 5 elements, but");
 }
 
 #[test]

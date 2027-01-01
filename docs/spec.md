@@ -297,7 +297,7 @@ The size counts elements for an `array` and bytes for a string or `sized`.
 When writing:
 *   If no value is given for a referenced field, it is computed from the actual size of the data. In a calculation this is possible if the field occurs in it once, not within `%`, and the other fields in it have a value: one that is given, one that is computed, or a default value.
 *   If several fields could be computed from the same calculation, those with a default value take it, in declaration order, until one is left.
-*   If `/` leaves several possible values, the smallest one is used.
+*   If several values are possible because `/` rounds, the one closest to 0 is used, and the positive one of two.
 *   If a value is given and the size calculated from it differs from the actual size, it is an error.
 *   If several fields refer to the same size field, they must lead to the same value.
 *   A size that does not fit in the referenced field's type is an error.
