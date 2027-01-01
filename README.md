@@ -28,3 +28,7 @@ print(schema_collection.enums)
 
 - [Language specification](https://github.com/kazakan/binscheme/blob/main/docs/spec.md): the syntax and binary format of `.binscheme` files.
 - [Python API](https://github.com/kazakan/binscheme/blob/main/docs/python-api.md): loading and navigating a schema from Python.
+
+## Rust core
+
+`crates/binscheme-core` is the Rust implementation that will replace the Python parser. It loads and checks schemas; serialization and the Python binding are not there yet. Run its tests with `cargo test`.
