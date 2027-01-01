@@ -57,3 +57,5 @@ cargo test -p binscheme-core
 pip install . pytest
 pytest
 ```
+
+Some functions have contracts that [Kani](https://model-checking.github.io/kani/) proves. [AGENTS.md](https://github.com/kazakan/binscheme/blob/main/AGENTS.md) explains how to run it, and the rules for changing the code.

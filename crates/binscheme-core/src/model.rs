@@ -169,6 +169,7 @@ pub enum Operand {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum Operator {
     Or,
     And,
@@ -208,6 +209,8 @@ impl Operator {
 
     /// Comparisons and logical operators give 1 or 0, and any other value than 0 is true.
     #[inline]
+    #[cfg_attr(kani, kani::ensures(|result| result.is_err() || right != 0 || !matches!(self, Self::Div | Self::Rem)))]
+    #[cfg_attr(kani, kani::ensures(|result| !self.is_condition() || matches!(result, Ok(0 | 1))))]
     pub(crate) fn apply(self, left: i128, right: i128) -> Result<i128, &'static str> {
         let result = match self {
             Self::Or => i128::from(left != 0 || right != 0),
@@ -261,6 +264,7 @@ impl EnumMemberReference {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum Endian {
     Big,
     Little,
@@ -276,6 +280,8 @@ pub struct IntegerType {
 }
 
 impl IntegerType {
+    #[cfg_attr(kani, kani::requires(self.is_valid()))]
+    #[cfg_attr(kani, kani::ensures(|min| *min == if self.signed { -self.max() - 1 } else { 0 }))]
     pub fn min(self) -> i128 {
         if self.signed {
             -(1 << (self.bits - 1))
@@ -284,12 +290,15 @@ impl IntegerType {
         }
     }
 
+    #[cfg_attr(kani, kani::requires(self.is_valid()))]
+    #[cfg_attr(kani, kani::ensures(|max| *max - self.min() == (1 << self.bits) - 1))]
     pub fn max(self) -> i128 {
         (1 << (self.bits - u8::from(self.signed))) - 1
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum Encoding {
     Utf8,
     Utf16Le,
@@ -404,3 +413,6 @@ macro_rules! impl_named {
     )*};
 }
 impl_named!(Scheme, Enum, EnumMember, Instance);
+
+#[cfg(kani)]
+mod proofs;

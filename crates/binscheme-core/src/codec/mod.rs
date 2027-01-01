@@ -178,6 +178,7 @@ impl StackGuard {
     }
 }
 
+#[cfg_attr(kani, kani::ensures(|result| result.is_ok() == (end >= data.len())))]
 fn check_end(data: &[u8], end: usize) -> Result<(), CodecError> {
     if end < data.len() {
         let message = format!("{} bytes are left after the value", data.len() - end);

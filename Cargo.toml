@@ -6,3 +6,13 @@ resolver = "2"
 lto = true
 codegen-units = 1
 strip = true
+
+# For `cargo kani -p binscheme-core`. See AGENTS.md.
+[workspace.metadata.kani.unstable]
+function-contracts = true
+stubbing = true
+unstable-options = true
+
+# The default of 16 makes every contract with `modifies` slow.
+[workspace.metadata.kani.flags]
+cbmc-args = ["--object-bits", "10"]
