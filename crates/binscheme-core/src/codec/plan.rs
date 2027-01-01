@@ -19,6 +19,7 @@ pub struct Program {
     pub(super) schemes: Vec<SchemePlan>,
     pub(super) enums: Vec<EnumPlan>,
     names: Vec<String>,
+    name_ids: HashMap<String, NameId>,
     scheme_ids: HashMap<String, usize>,
 }
 
@@ -33,6 +34,9 @@ pub(super) struct SchemePlan {
     pub sized: Vec<SizedField>,
     /// A lower bound of the bytes the scheme takes.
     pub min_size: u64,
+    /// When the scheme always takes `min_size` bytes: how many levels of schemes it
+    /// has, itself included.
+    pub fixed_levels: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -165,9 +169,10 @@ impl Program {
                 slots: slots.len(),
                 sized,
                 min_size: 0,
+                fixed_levels: None,
             });
         }
-        set_min_sizes(&mut schemes);
+        set_sizes(&mut schemes);
         let enums = schema.enums.iter().map(|e| {
             let mut by_value = HashMap::new();
             for (i, member) in e.values.iter().enumerate() {
@@ -182,6 +187,11 @@ impl Program {
         Self {
             enums: enums.collect(),
             schemes,
+            name_ids: compiler
+                .name_ids
+                .iter()
+                .map(|(name, &id)| (name.to_string(), id))
+                .collect(),
             names: compiler.names,
             scheme_ids: schema
                 .schemes
@@ -194,6 +204,10 @@ impl Program {
 
     pub(super) fn scheme(&self, name: &str) -> Option<usize> {
         self.scheme_ids.get(name).copied()
+    }
+
+    pub(super) fn name_id(&self, name: &str) -> Option<NameId> {
+        self.name_ids.get(name).copied()
     }
 
     /// The members of every enum, as pairs of a path like `PacketType.LOGIN` and a
@@ -473,8 +487,9 @@ pub(super) fn has_slot_size(ty: &TypePlan) -> bool {
 
 /// Computes `min_size` from 0 upwards, so that every intermediate result is a valid
 /// lower bound. One pass is exact unless schemes contain each other in a circle; those
-/// get more passes, up to a fixed number.
-fn set_min_sizes(schemes: &mut [SchemePlan]) {
+/// get more passes, up to a fixed number. Then sets `fixed_levels`, which such schemes
+/// do not have.
+fn set_sizes(schemes: &mut [SchemePlan]) {
     const MAX_PASSES: usize = 64;
     let order = inner_first(schemes);
     for _ in 0..MAX_PASSES {
@@ -486,6 +501,33 @@ fn set_min_sizes(schemes: &mut [SchemePlan]) {
         }
         if !changed {
             break;
+        }
+    }
+    for id in order {
+        let levels = schemes[id].body.iter().map(|node| match node {
+            Node::Field(field) => fixed_levels(&field.ty, schemes),
+            Node::Conditional(_) => None,
+        });
+        let inner = levels.collect::<Option<Vec<_>>>();
+        schemes[id].fixed_levels = inner.map(|l| 1 + l.into_iter().max().unwrap_or(0));
+    }
+}
+
+/// How many levels of schemes a type has, if it always takes its minimum size.
+pub(super) fn fixed_levels(ty: &TypePlan, schemes: &[SchemePlan]) -> Option<usize> {
+    match ty {
+        TypePlan::Scheme(id) => schemes[*id].fixed_levels,
+        TypePlan::Array { element, size } => {
+            // The number of empty elements is limited, so they have to be counted.
+            let empty = min_bits(element).unwrap_or_else(|| min_size(element, schemes)) == 0;
+            match size {
+                SizePlan::Fixed(_) if !empty => fixed_levels(element, schemes),
+                _ => None,
+            }
+        }
+        TypePlan::String { size, .. } => matches!(size, SizePlan::Fixed(_)).then_some(0),
+        TypePlan::Integer(_) | TypePlan::Float { .. } | TypePlan::Bit(_) | TypePlan::Enum(..) => {
+            Some(0)
         }
     }
 }

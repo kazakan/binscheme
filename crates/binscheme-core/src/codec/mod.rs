@@ -1,12 +1,14 @@
 //! Reading and writing the binary form of schemes.
 //!
 //! A [`Program`] is a schema compiled for this purpose, and a [`Codec`] runs it for
-//! one scheme. [`Codec::decode`] and [`Codec::encode`] work with [`Value`]. A language
-//! binding can implement [`Builder`] and [`Source`] to work with its own objects
-//! without a detour through `Value`.
+//! one scheme. [`Codec::decode`] and [`Codec::encode`] work with [`Value`], and
+//! [`Codec::view`] and [`Codec::decode_columns`] read only the fields that are needed.
+//! A language binding can implement [`Builder`] and [`Source`] to work with its own
+//! objects without a detour through `Value`.
 
 mod decode;
 mod encode;
+mod partial;
 mod plan;
 mod value;
 
@@ -15,9 +17,11 @@ use std::sync::Arc;
 
 pub use decode::Builder;
 pub use encode::Source;
+pub use partial::{Columns, View};
 pub use plan::{EnumId, NameId, Program};
 
 use crate::model::Value;
+use decode::Decoder;
 use value::Values;
 
 /// What a codec accepts, so that a small input cannot use up the stack or the memory.
@@ -170,6 +174,14 @@ impl StackGuard {
     }
 }
 
+fn check_end(data: &[u8], end: usize) -> Result<(), CodecError> {
+    if end < data.len() {
+        let message = format!("{} bytes are left after the value", data.len() - end);
+        return Err(CodecError::new(message).at(end));
+    }
+    Ok(())
+}
+
 /// Reads and writes the binary form of one scheme.
 #[derive(Debug, Clone)]
 pub struct Codec {
@@ -220,10 +232,7 @@ impl Codec {
     /// Like [`decode`](Self::decode), for the values of a [`Builder`].
     pub fn decode_with<B: Builder>(&self, data: &[u8], builder: &B) -> Result<B::Value, B::Error> {
         let (value, end) = self.decode_prefix_with(data, builder)?;
-        if end < data.len() {
-            let message = format!("{} bytes are left after the value", data.len() - end);
-            return Err(CodecError::new(message).at(end).into());
-        }
+        check_end(data, end)?;
         Ok(value)
     }
 
@@ -233,7 +242,30 @@ impl Codec {
         data: &[u8],
         builder: &B,
     ) -> Result<(B::Value, usize), B::Error> {
-        decode::run(&self.program, self.root, self.limits, data, builder)
+        let mut decoder = Decoder::new(&self.program, self.limits, data, builder);
+        let value = decoder.scheme(self.root, 1)?;
+        Ok((value, decoder.position))
+    }
+
+    /// Reads values that follow each other until `data` ends.
+    pub fn decode_many(&self, data: &[u8]) -> Result<Vec<Vec<(String, Value)>>, CodecError> {
+        let values = self.decode_many_with(data, &Values(&self.program))?;
+        Ok(values.into_iter().map(value::fields).collect())
+    }
+
+    /// Like [`decode_many`](Self::decode_many), for the values of a [`Builder`].
+    pub fn decode_many_with<B: Builder>(
+        &self,
+        data: &[u8],
+        builder: &B,
+    ) -> Result<Vec<B::Value>, B::Error> {
+        let mut values = Vec::new();
+        let mut decoder = Decoder::new(&self.program, self.limits, data, builder);
+        decoder.repeat(|decoder| {
+            values.push(decoder.scheme(self.root, 1)?);
+            Ok(())
+        })?;
+        Ok(values)
     }
 
     /// Like [`encode`](Self::encode), for the values of a [`Source`].
