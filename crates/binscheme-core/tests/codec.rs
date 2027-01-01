@@ -762,6 +762,154 @@ fn integers_with_24_bits() {
 }
 
 #[test]
+fn variable_length_integers() {
+    // The values and bytes are those of the specification, of DWARF 5 (7.6) and of the
+    // Protocol Buffers documentation.
+    let cases: [(&str, i128, &[u8]); 26] = [
+        ("uint16_leb128", 1, &[1]),
+        ("uint16_leb128", 64, &[0x40]),
+        ("uint16_leb128", 300, &[0xac, 2]),
+        ("int16_leb128", 1, &[1]),
+        ("int16_leb128", -1, &[0x7f]),
+        ("int16_leb128", 64, &[0xc0, 0]),
+        ("int16_leb128", 300, &[0xac, 2]),
+        ("int16_zigzag", 1, &[2]),
+        ("int16_zigzag", -1, &[1]),
+        ("int16_zigzag", 64, &[0x80, 1]),
+        ("int16_zigzag", 300, &[0xd8, 4]),
+        ("uint32_leb128", 12857, &[0xb9, 0x64]),
+        ("int32_leb128", -127, &[0x81, 0x7f]),
+        ("int32_leb128", -128, &[0x80, 0x7f]),
+        ("int32_leb128", 129, &[0x81, 1]),
+        ("int32_leb128", -129, &[0xff, 0x7e]),
+        ("uint8_leb128", 255, &[0xff, 1]),
+        ("int8_leb128", -128, &[0x80, 0x7f]),
+        ("int24_zigzag", -0x80_0000, &[0xff, 0xff, 0xff, 7]),
+        ("uint32_leb128", 0xffff_ffff, &[0xff, 0xff, 0xff, 0xff, 15]),
+        ("int32_zigzag", 0x7fff_ffff, &[0xfe, 0xff, 0xff, 0xff, 15]),
+        (
+            "uint64_leb128",
+            u64::MAX as i128,
+            &[255, 255, 255, 255, 255, 255, 255, 255, 255, 1],
+        ),
+        (
+            "int64_leb128",
+            i64::MIN as i128,
+            &[128, 128, 128, 128, 128, 128, 128, 128, 128, 0x7f],
+        ),
+        (
+            "int64_leb128",
+            i64::MAX as i128,
+            &[255, 255, 255, 255, 255, 255, 255, 255, 255, 0],
+        ),
+        (
+            "int64_zigzag",
+            i64::MIN as i128,
+            &[255, 255, 255, 255, 255, 255, 255, 255, 255, 1],
+        ),
+        ("uint64_leb128", 0, &[0]),
+    ];
+    for (ty, value, bytes) in cases {
+        let codec = codec(&format!("scheme S {{ {ty} x; }}"), "S");
+        both_ways(&codec, fields([("x", int(value))]), bytes);
+        error(codec.decode(&bytes[..bytes.len() - 1]), "x", "data ends");
+    }
+}
+
+#[test]
+fn limits_of_variable_length_integers() {
+    let read = |ty: &str, bytes: &[u8]| {
+        let codec = codec(&format!("scheme S {{ {ty} x; }}"), "S");
+        codec.decode(bytes).map(|mut fields| fields.remove(0).1)
+    };
+    // Longer than necessary, but not longer than the type allows.
+    assert_eq!(
+        read("uint32_leb128", &[0x81, 0x80, 0x80, 0x80, 0]),
+        Ok(int(1))
+    );
+    assert_eq!(read("int16_leb128", &[0xff, 0xff, 0x7f]), Ok(int(-1)));
+    let too_long = [0x81, 0x80, 0x80, 0x80, 0x80, 0];
+    error(read("uint32_leb128", &too_long), "x", "more than 5 bytes");
+    error(
+        read("uint64_leb128", &[0x80; 30]),
+        "x",
+        "more than 10 bytes",
+    );
+    // The last byte has more bits than the type.
+    error(
+        read("uint8_leb128", &[0x80, 2]),
+        "x",
+        "256 is out of range (0 to 255)",
+    );
+    error(
+        read("int8_leb128", &[0x80, 1]),
+        "x",
+        "128 is out of range (-128 to 127)",
+    );
+    error(read("int8_zigzag", &[0x80, 2]), "x", "128 is out of range");
+    let error_64 = read(
+        "uint64_leb128",
+        &[255, 255, 255, 255, 255, 255, 255, 255, 255, 2],
+    );
+    error(error_64, "x", "out of range (0 to 18446744073709551615)");
+
+    let small = codec("scheme S { uint8_leb128 x; }", "S");
+    error(
+        small.encode(&fields([("x", int(256))])),
+        "x",
+        "out of range",
+    );
+    error(small.encode(&fields([("x", int(-1))])), "x", "out of range");
+}
+
+#[test]
+fn variable_length_integers_everywhere() {
+    let codec = codec(
+        "enum E : uint16_leb128 { A = 1, B = 300 }
+         scheme S { const uint16_leb128 magic = 200; bit3 b; uint32_leb128 n; array<E, $n> es;
+                    int32_zigzag size; if (n & 1) { sized<array<int64_leb128, ...>, $size> xs; }
+                    uint8_leb128 d = 7; string_utf8<$d - 5> s; }",
+        "S",
+    );
+    let bytes = [
+        0xc8, 1, 0xa0, 3, 1, 0xac, 2, 5, 6, 0xff, 0, 0x7f, 7, b'h', b'i',
+    ];
+    let value = codec.decode(&bytes).unwrap();
+    let member = |name: &str| {
+        Value::EnumMember(EnumMemberReference {
+            enum_name: "E".to_string(),
+            member: name.to_string(),
+        })
+    };
+    let expected = fields([
+        ("magic", int(200)),
+        ("b", int(5)),
+        ("n", int(3)),
+        ("es", Value::Array(vec![member("A"), member("B"), int(5)])),
+        ("size", int(3)),
+        ("xs", ints(&[127, -1])),
+        ("d", int(7)),
+        ("s", text("hi")),
+    ]);
+    both_ways(&codec, expected, &bytes);
+    // Sizes and constants can be left out.
+    let given = ["b", "es", "xs", "s"];
+    let given: Vec<_> = value
+        .into_iter()
+        .filter(|(name, _)| given.contains(&name.as_str()))
+        .collect();
+    assert_eq!(codec.encode(&given).unwrap(), bytes);
+    error(codec.decode(&[0xc9, 1]), "magic", "must be 200, but is 201");
+    // The count is checked before the elements are read.
+    let huge = [0xc8, 1, 0, 0xff, 0xff, 0xff, 0xff, 15, 1];
+    error(
+        codec.decode(&huge),
+        "es",
+        "need at least 4294967295 bytes, but only 1 are left",
+    );
+}
+
+#[test]
 fn calculated_sizes() {
     let udp = codec(
         "scheme S { uint16_be length; array<uint8_be, $length - 2> data; }",
@@ -1461,6 +1609,9 @@ fn random_input() {
         "enum E : uint8_be { A = 1 } scheme P { bit3 a; bit2 b; string_utf8<$b> s; E e; }
          scheme S { uint8_be n; array<P, $n> ps; array<bit3, $n> bs; float32 f; string_utf16_le<4> u;
                     if (n < 3) { S next; } else { int16_le z; } }",
+        "enum E : int8_zigzag { A = 1 }
+         scheme S { uint8_leb128 n; array<int64_leb128, $n & 3> a; E e; array<E, $n >> 2> es;
+                    if (n > 1) { S next; } string_utf8<1 << $n> s; }",
     ];
     let mut random = random_numbers();
     for source in sources {

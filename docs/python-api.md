@@ -62,7 +62,7 @@ image = images.codec('Image', {'w': 640, 'h': 480})
 
 | Type | Decoded value |
 | --- | --- |
-| integer, bit field | `int` |
+| integer, also of variable length, bit field | `int` |
 | float | `float` |
 | string | `str` |
 | enum | `EnumValue` for a member, otherwise `int` |
@@ -237,4 +237,4 @@ The classes are in `binscheme_parser.data_structures`. Their names and attribute
 
 Values in the schema, such as defaults and instances, are `int`, `float`, `str`, `EnumMemberReference`, `list` for an array and `dict` for a nested scheme. `true` and `false` are stored as `1` and `0`.
 
-`endian` is `"be"`, `"le"` or `"dyn"`. `encoding` is `"string_utf8"`, `"string_utf16_le"` or `"string_utf16_be"`.
+`endian` is `"be"`, `"le"` or `"dyn"`. The `encoding` of a string is `"string_utf8"`, `"string_utf16_le"` or `"string_utf16_be"`, and that of a `VarintType` is `"leb128"` or `"zigzag"`.

@@ -133,6 +133,45 @@ scheme Tiff {
 
 An `endian` statement may stand wherever a field may, including conditional blocks. It applies to the fields after it until the end of the scheme, also after the end of the conditional block, and to the schemes that these fields contain. It does not apply to the scheme that contains this one. Reading or writing a `_dyn` number when no byte order is set is an error.
 
+#### 4.1.5. Variable-Length Integers
+Integers that take fewer bytes when they are closer to 0, as in Protocol Buffers, DWARF and WebAssembly. Named as `u?int(8|16|24|32|64)_leb128` and `int(8|16|24|32|64)_zigzag`. The number in the name says how many bits the value may have, as for the other integer types, not how many bytes it takes.
+
+Each byte holds 7 bits of the number, starting with the lowest ones. Its highest bit is `1` if another byte follows.
+
+*   **`uint32_leb128`** etc.: Unsigned LEB128. The missing upper bits are `0`.
+*   **`int32_leb128`** etc.: Signed LEB128. The number is in two's complement, and the missing upper bits are like the highest bit of the last group of 7.
+*   **`int32_zigzag`** etc.: The numbers 0, -1, 1, -2, 2 and so on are written as 0, 1, 2, 3, 4 and so on in unsigned LEB128.
+
+| Value | `uint16_leb128` | `int16_leb128` | `int16_zigzag` |
+| --- | --- | --- | --- |
+| 1 | `01` | `01` | `02` |
+| -1 | | `7F` | `01` |
+| 64 | `40` | `C0 00` | `80 01` |
+| 300 | `AC 02` | `AC 02` | `D8 04` |
+
+When writing, a number takes as few bytes as possible. When reading, it may take more, because some programs reserve space that way, but not more than the longest number of its type: 2 bytes for 8 bits, 3 for 16, 4 for 24, 5 for 32 and 10 for 64. A longer number is an error, and so is a value that does not fit the type. Writing a value that was read from a longer form gives the shorter one.
+
+These types can be used wherever the other integer types can: for sizes, conditions, enums, constants, array elements and default values.
+
+```
+enum WireType : uint8_leb128 {
+    VARINT = 0,
+    BYTES = 2,
+};
+
+scheme Message {
+    uint32_leb128 tag;         // the field number and 3 bits for the wire type
+    if ((tag & 7) == WireType.BYTES) {
+        uint32_leb128 length;
+        string_utf8<$length> text;
+    } else if ((tag & 7) == WireType.VARINT) {
+        uint64_leb128 number;
+    }
+};
+```
+
+In Protocol Buffers, `uint32` and `uint64` correspond to the `_leb128` types and `sint32` and `sint64` to the `_zigzag` types. `int32` and `int64` are `uint64_leb128`, where a negative number appears as itself plus 2^64.
+
 ### 4.2. Enum Definition
 
 An `enum` defines a set of named constants, making schemas more readable. It must be based on an integer type.
@@ -568,7 +607,7 @@ Represents a single field within a `Scheme` or `ConditionalBlock`.
 ### 6.7. `Enum`
 Represents an `enum` definition.
 - `name` (text): The name of the enum.
-- `base_type` (IntegerType): The underlying integer type for the enum.
+- `base_type` (IntegerType or VarintType): The underlying integer type for the enum.
 - `values` (map of name to integer): Maps member names to their integer values.
 
 ### 6.8. `Instance`
@@ -579,6 +618,7 @@ Represents a data `instance` definition.
 
 ### 6.9. Type and Reference Objects
 - **`IntegerType(Type)`**: `bits`, `signed`, `endian` (`be`, `le` or `dyn`)
+- **`VarintType(Type)`**: `bits`, `signed`, `encoding` (`leb128` or `zigzag`)
 - **`FloatType(Type)`**: `bits`, `endian`
 - **`BitType(Type)`**: `bits`
 - **`SchemeType(Type)`**: Represents a field whose type is another scheme. `name`, and `arguments` (ordered list of Expression, FieldReference or integer).

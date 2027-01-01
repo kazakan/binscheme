@@ -332,6 +332,72 @@ impl IntegerType {
     }
 }
 
+/// How a [`VarintType`] is put into bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+pub enum VarintEncoding {
+    Leb128,
+    /// LEB128 of a number whose lowest bit is the sign. Only for signed types.
+    ZigZag,
+}
+
+/// An integer that takes more bytes the further it is from 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VarintType {
+    /// How many bits the value may have.
+    pub bits: u8,
+    pub signed: bool,
+    pub encoding: VarintEncoding,
+}
+
+impl VarintType {
+    fn range(self) -> IntegerType {
+        IntegerType {
+            bits: self.bits,
+            signed: self.signed,
+            endian: Endian::Little,
+        }
+    }
+
+    pub fn min(self) -> i128 {
+        self.range().min()
+    }
+
+    pub fn max(self) -> i128 {
+        self.range().max()
+    }
+
+    /// How many bytes the longest number takes. Each has 7 bits of it.
+    #[cfg_attr(kani, kani::requires(self.is_valid()))]
+    #[cfg_attr(kani, kani::ensures(|bytes| bytes * 7 >= usize::from(self.bits) && (bytes - 1) * 7 < usize::from(self.bits)))]
+    pub fn max_bytes(self) -> usize {
+        usize::from(self.bits.div_ceil(7))
+    }
+}
+
+/// The type of the values of an enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaseType {
+    Integer(IntegerType),
+    Varint(VarintType),
+}
+
+impl BaseType {
+    pub fn min(self) -> i128 {
+        match self {
+            Self::Integer(ty) => ty.min(),
+            Self::Varint(ty) => ty.min(),
+        }
+    }
+
+    pub fn max(self) -> i128 {
+        match self {
+            Self::Integer(ty) => ty.max(),
+            Self::Varint(ty) => ty.max(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum Encoding {
@@ -369,6 +435,7 @@ pub enum Size {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Type {
     Integer(IntegerType),
+    Varint(VarintType),
     Float {
         bits: u8,
         endian: Endian,
@@ -400,7 +467,7 @@ pub enum Type {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Enum {
     pub name: String,
-    pub base_type: IntegerType,
+    pub base_type: BaseType,
     pub values: NamedMap<EnumMember>,
 }
 

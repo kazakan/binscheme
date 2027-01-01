@@ -21,6 +21,25 @@ impl IntegerType {
     }
 }
 
+impl kani::Arbitrary for VarintType {
+    /// The types that the language has.
+    fn any() -> Self {
+        let ty = Self {
+            bits: kani::any(),
+            signed: kani::any(),
+            encoding: kani::any(),
+        };
+        kani::assume(ty.is_valid());
+        ty
+    }
+}
+
+impl VarintType {
+    pub fn is_valid(self) -> bool {
+        self.range().is_valid() && (self.signed || self.encoding == VarintEncoding::Leb128)
+    }
+}
+
 impl Operator {
     pub fn is_condition(self) -> bool {
         matches!(
@@ -38,6 +57,11 @@ fn integer_min() {
 #[kani::proof_for_contract(IntegerType::max)]
 fn integer_max() {
     kani::any::<IntegerType>().max();
+}
+
+#[kani::proof_for_contract(VarintType::max_bytes)]
+fn varint_max_bytes() {
+    kani::any::<VarintType>().max_bytes();
 }
 
 #[kani::proof_for_contract(shift_left)]
