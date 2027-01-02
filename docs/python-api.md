@@ -123,7 +123,8 @@ Fields can be left out:
 
 - A size field is computed from the data that refers to it, also in a calculation such as `$length - 8`. If it is given, it must match the data.
 - A constant has its value. If it is given, it must be that value.
-- The offset of a field at an offset is not computed, so it must be given.
+- The offset of a field at an offset is not computed, so it must be given. So are the elements of an array that other fields refer to, as in `$sizes[0]`.
+- If a condition uses `remaining()` or `end()`, the names that are given [decide which branch applies](spec.md#49-functions).
 - Other fields take their default value. Integers and bit fields without one are `0`; for other types a missing value is an error.
 
 Names that the scheme does not have, and fields of branches that do not apply, are errors.

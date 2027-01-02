@@ -1668,3 +1668,345 @@ fn arrays_of_numbers() {
     assert!(error.message().contains("byte order"), "{error}");
     assert!(b.encode(&field(&[])).unwrap().is_empty());
 }
+
+#[test]
+fn sizes_from_the_remaining_bytes() {
+    let source =
+        "scheme S { uint8_be kind; array<uint8_be, remaining() - 4> data; uint32_be crc; }";
+    let codec = codec(source, "S");
+    let value = fields([
+        ("kind", int(1)),
+        ("data", Value::Bytes(vec![2, 3])),
+        ("crc", int(4)),
+    ]);
+    both_ways(&codec, value, &[1, 2, 3, 0, 0, 0, 4]);
+    error(codec.decode(&[1, 2]), "data", "is negative (-3)");
+    // The bytes at the end do not fit the size.
+    let value = fields([
+        ("kind", int(1)),
+        ("data", Value::Bytes(vec![2, 3])),
+        ("crc", int(4)),
+    ]);
+    let wrong = "scheme S { uint8_be kind; array<uint8_be, remaining() - 3> data; uint32_be crc; }";
+    let wrong = self::codec(wrong, "S");
+    error(
+        wrong.encode(&value),
+        "data",
+        "has 2 elements, but `remaining() - 3` is 3",
+    );
+}
+
+#[test]
+fn conditions_with_the_remaining_bytes() {
+    let source = "scheme S { uint8_be a; if (remaining() >= 2) { uint16_be b; } else if (remaining()) { uint8_be c; } }";
+    let codec = codec(source, "S");
+    both_ways(&codec, fields([("a", int(1))]), &[1]);
+    both_ways(&codec, fields([("a", int(1)), ("c", int(2))]), &[1, 2]);
+    both_ways(&codec, fields([("a", int(1)), ("b", int(2))]), &[1, 0, 2]);
+    let both = fields([("a", int(1)), ("b", int(2)), ("c", int(2))]);
+    error(codec.encode(&both), "c", "condition does not apply");
+    // The names tell the branch apart, also when one has more of them.
+    let source =
+        "scheme S { if (remaining() >= 2) { uint8_be a; uint8_be b; } else { uint8_be a; } }";
+    let codec = self::codec(source, "S");
+    both_ways(&codec, fields([("a", int(1))]), &[1]);
+    both_ways(&codec, fields([("a", int(1)), ("b", int(2))]), &[1, 2]);
+    // Constants do not have to be given.
+    let source =
+        "scheme S { if (remaining()) { const uint8_be mark = 255; array<uint8_be, ...> rest; } }";
+    let codec = self::codec(source, "S");
+    let value = fields([("rest", Value::Bytes(vec![7]))]);
+    assert_eq!(codec.encode(&value).unwrap(), [255, 7]);
+    assert_eq!(codec.encode(&[]).unwrap(), []);
+    // A branch that cannot be right for the size of the data.
+    let source = "scheme S { if (remaining() == 3) { uint16_be a; } }";
+    let codec = self::codec(source, "S");
+    error(
+        codec.encode(&fields([("a", int(1))])),
+        "",
+        "`remaining() == 3`, which does not apply",
+    );
+    // What is known decides before the names do.
+    let source = "scheme S { uint8_be n; if (n && remaining()) { uint8_be a; } else { uint8_be a; uint8_be b = 9; } }";
+    let codec = self::codec(source, "S");
+    let value = |n| fields([("n", int(n)), ("a", int(1))]);
+    assert_eq!(codec.encode(&value(0)).unwrap(), [0, 1, 9]);
+    assert_eq!(codec.encode(&value(1)).unwrap(), [1, 1]);
+}
+
+#[test]
+fn arrays_end_with_the_region() {
+    // The options of CoAP: up to a mark, or the end of the data.
+    let source = "scheme Option { bit4 delta; bit4 length; if (delta != 15) { array<uint8_be, $length> value; } }
+        scheme S { if (remaining()) { array<Option, until (delta == 15 || remaining() == 0)> options; }
+                   if (remaining()) { array<uint8_be, ...> payload; } }";
+    let codec = codec(source, "S");
+    let option = || {
+        scheme([
+            ("delta", int(1)),
+            ("length", int(1)),
+            ("value", Value::Bytes(vec![9])),
+        ])
+    };
+    let mark = || scheme([("delta", int(15)), ("length", int(15))]);
+    both_ways(&codec, fields([]), &[]);
+    both_ways(
+        &codec,
+        fields([("options", Value::Array(vec![option()]))]),
+        &[0x11, 9],
+    );
+    let payload = Value::Bytes(vec![1, 2]);
+    let options = Value::Array(vec![option(), mark()]);
+    both_ways(
+        &codec,
+        fields([("options", options), ("payload", payload.clone())]),
+        &[0x11, 9, 0xff, 1, 2],
+    );
+    let options = Value::Array(vec![option()]);
+    error(
+        codec.encode(&fields([("options", options), ("payload", payload)])),
+        "options[0]",
+        "is the last element, but not",
+    );
+}
+
+#[test]
+fn offsets_from_the_end() {
+    // RTP: the last byte is the size of the padding.
+    let source = "scheme S { bit1 padded; bit7 kind;
+        if (padded) { at (end() - 1) uint8_be padding; array<uint8_be, remaining() - $padding> body; array<uint8_be, $padding - 1> zeros; }
+        else { array<uint8_be, ...> rest; } }";
+    let codec = codec(source, "S");
+    let value = fields([
+        ("padded", int(1)),
+        ("kind", int(2)),
+        ("padding", int(3)),
+        ("body", Value::Bytes(vec![7, 8])),
+        ("zeros", Value::Bytes(vec![0, 0])),
+    ]);
+    both_ways(&codec, value, &[0x82, 7, 8, 0, 0, 3]);
+    // Two fields at the end, and one with a place of its own.
+    let source = "scheme S { uint8_be a; at (end() - 3) uint16_be b; at (end() - 1) uint8_be c; at (2) uint8_be d; }";
+    let codec = self::codec(source, "S");
+    let value = fields([("a", int(1)), ("b", int(2)), ("c", int(3)), ("d", int(4))]);
+    both_ways(&codec, value, &[1, 0, 4, 0, 2, 3]);
+    // A field that lies in what is there.
+    let source = "scheme S { array<uint8_be, ...> all; at (end() - 1) uint8_be last; }";
+    let codec = self::codec(source, "S");
+    let value = |last| fields([("all", Value::Bytes(vec![1, 2])), ("last", int(last))]);
+    both_ways(&codec, value(2), &[1, 2]);
+    error(codec.encode(&value(3)), "last", "overlaps other data");
+    let source = "scheme S { array<uint8_be, remaining()> all; at (end() - 1) uint8_be last; }";
+    both_ways(&self::codec(source, "S"), value(2), &[1, 2]);
+    // Nothing can follow `b`, so it cannot be 2 bytes before the end.
+    let codec = self::codec("scheme S { at (end() - 2) uint8_be b; }", "S");
+    error(
+        codec.encode(&fields([("b", int(1))])),
+        "",
+        "the offsets need it to end at 2",
+    );
+    error(codec.decode(&[1]), "b", "the offset -1 is outside");
+}
+
+#[test]
+fn the_end_is_that_of_the_region() {
+    let source = "scheme Body { at (1) Inner inner; uint8_be x; }
+        scheme Inner { uint8_be left; array<uint8_be, remaining()> data; }
+        scheme S { uint8_be a; sized<Body, 4> body; uint8_be b; }";
+    let codec = codec(source, "S");
+    let inner = scheme([("left", int(6)), ("data", Value::Bytes(vec![7, 8]))]);
+    let body = scheme([("inner", inner), ("x", int(5))]);
+    let value = fields([("a", int(1)), ("body", body), ("b", int(2))]);
+    both_ways(&codec, value, &[1, 5, 6, 7, 8, 2]);
+    // A box whose size is 0 reaches to the end, and others compute it.
+    let source = "scheme Body { uint8_be t; array<uint8_be, remaining()> data; }
+        scheme Box { uint8_be size; if (size == 0) { sized<Body, remaining()> last; } else { sized<Body, $size - 1> body; } }
+        scheme S { array<Box, ...> boxes; }";
+    let codec = self::codec(source, "S");
+    let body = || scheme([("t", int(1)), ("data", Value::Bytes(vec![2, 3]))]);
+    let boxes = Value::Array(vec![
+        scheme([("size", int(4)), ("body", body())]),
+        scheme([("size", int(0)), ("last", body())]),
+    ]);
+    both_ways(
+        &codec,
+        fields([("boxes", boxes)]),
+        &[4, 1, 2, 3, 0, 1, 2, 3],
+    );
+    let omitted = Value::Array(vec![scheme([("size", int(4)), ("body", body())])]);
+    let bytes = codec.encode(&fields([("boxes", omitted)])).unwrap();
+    assert_eq!(bytes, [4, 1, 2, 3]);
+    let first = Value::Array(vec![
+        scheme([("size", int(0)), ("last", body())]),
+        scheme([("size", int(0)), ("last", body())]),
+    ]);
+    error(
+        codec.encode(&fields([("boxes", first)])),
+        "boxes[0].last",
+        "has 3 bytes, but `remaining()` is 7",
+    );
+}
+
+#[test]
+fn elements_of_arrays() {
+    // Every element has the size that another array gives.
+    let source = "scheme Part(n) { array<uint8_be, $n> data; }
+        scheme S { uint8_be n; array<uint8_be, $n> sizes; array<Part($sizes[index()]), $n> parts;
+                   array<string_utf8<$sizes[index()]>, $n> names; array<array<uint8_be, $sizes[index()] * 2>, $n> rows;
+                   if (sizes[n - 1] == 2) { uint8_be two; } }";
+    let codec = codec(source, "S");
+    let part = |bytes: &[u8]| scheme([("data", Value::Bytes(bytes.to_vec()))]);
+    let value = || {
+        fields([
+            ("n", int(2)),
+            ("sizes", Value::Bytes(vec![1, 2])),
+            ("parts", Value::Array(vec![part(&[7]), part(&[8, 9])])),
+            ("names", Value::Array(vec![text("a"), text("bc")])),
+            (
+                "rows",
+                Value::Array(vec![Value::Bytes(vec![1; 2]), Value::Bytes(vec![2; 4])]),
+            ),
+            ("two", int(5)),
+        ])
+    };
+    let bytes = b"\x02\x01\x02\x07\x08\x09abc\x01\x01\x02\x02\x02\x02\x05";
+    both_ways(&codec, value(), bytes);
+    // The count is still computed.
+    assert_eq!(codec.encode(&value()[1..]).unwrap(), bytes);
+    let mut wrong = value();
+    wrong[2].1 = Value::Array(vec![part(&[7]), part(&[8])]);
+    error(codec.encode(&wrong), "parts[1].data", "has 1 elements, but");
+    let view = codec.view(bytes).unwrap();
+    assert_eq!(view.get("two").unwrap(), Some(int(5)));
+    assert_eq!(view.get("names").unwrap(), Some(value()[3].1.clone()));
+    let columns = codec.decode_columns(&[&bytes[..], bytes].concat(), &["two", "parts"]);
+    let columns = columns.unwrap();
+    assert_eq!(columns[0], [Some(int(5)), Some(int(5))]);
+    assert_eq!(columns[1][1], Some(value()[2].1.clone()));
+}
+
+#[test]
+fn elements_of_every_type() {
+    let source = "enum E : uint8_leb128 { A = 1, B = 200 }
+        scheme Entry { uint8_be x; uint8_be size; array<uint8_be, $size> skipped; }
+        scheme S { array<bit3, 3> bits; bit3 more; array<int16_le, 2> shorts; array<uint16_leb128, 2> varints; array<E, 2> enums;
+                   sized<array<Entry, ...>, 5> region; array<Entry, until (x == 0)> entries; array<Entry, 2> fixed;
+                   if (bits[1] == 6 && more == 5 && shorts[1] == -2 && varints[1] == 300 && enums[1] == E.B) { uint8_be all; }
+                   array<uint8_be, $region[1].size> a; array<uint8_be, $entries[0].size + $fixed[1].size> b; }";
+    let codec = codec(source, "S");
+    let member = |name: &str| {
+        Value::EnumMember(EnumMemberReference {
+            enum_name: "E".to_string(),
+            member: name.to_string(),
+        })
+    };
+    let entry = |x, skipped: &[u8]| {
+        scheme([
+            ("x", int(x)),
+            ("size", int(skipped.len() as i128)),
+            ("skipped", Value::Bytes(skipped.to_vec())),
+        ])
+    };
+    let value = fields([
+        ("bits", ints(&[1, 6, 2])),
+        ("more", int(5)),
+        ("shorts", ints(&[1, -2])),
+        ("varints", ints(&[1, 300])),
+        ("enums", Value::Array(vec![member("A"), member("B")])),
+        ("region", Value::Array(vec![entry(1, &[]), entry(2, &[9])])),
+        ("entries", Value::Array(vec![entry(1, &[9]), entry(0, &[])])),
+        (
+            "fixed",
+            Value::Array(vec![entry(0, &[]), entry(0, &[8, 8])]),
+        ),
+        ("all", int(1)),
+        ("a", Value::Bytes(vec![4])),
+        ("b", Value::Bytes(vec![1, 2, 3])),
+    ]);
+    let bytes = [
+        &[0b0011_1001, 0b0101_0000][..],
+        &[1, 0, 0xfe, 0xff],
+        &[1, 0xac, 2],
+        &[1, 0xc8, 1],
+        &[1, 0, 2, 1, 9],
+        &[1, 1, 9, 0, 0],
+        &[0, 0, 0, 2, 8, 8],
+        &[1, 4, 1, 2, 3],
+    ]
+    .concat();
+    both_ways(&codec, value.clone(), &bytes);
+    let view = codec.view(&bytes).unwrap();
+    for (name, value) in value {
+        assert_eq!(view.get(&name).unwrap(), Some(value), "{name}");
+    }
+}
+
+#[test]
+fn elements_through_other_schemes() {
+    // The offsets of TrueType: an element lies between two values of a table.
+    let source = "scheme Table { uint8_be n; array<uint8_be, $n + 1> offsets; }
+        scheme Glyph(from, to) { at ($from) array<uint8_be, $to - $from> data; }
+        scheme S { Table table; array<Glyph($table.offsets[index()], $table.offsets[index() + 1]), $table.n> glyphs; }";
+    let codec = codec(source, "S");
+    let glyph = |bytes: &[u8]| scheme([("data", Value::Bytes(bytes.to_vec()))]);
+    let table = scheme([("n", int(2)), ("offsets", Value::Bytes(vec![4, 5, 7]))]);
+    let glyphs = Value::Array(vec![glyph(&[1]), glyph(&[2, 3])]);
+    let value = fields([("table", table), ("glyphs", glyphs)]);
+    both_ways(&codec, value, &[2, 4, 5, 7, 1, 2, 3]);
+    error(codec.decode(&[0, 4, 9]), "", "left after the value");
+    // Lists of elements do not get mixed up with those of other elements.
+    let source = "scheme Row { uint8_be n; array<uint8_be, $n> sizes; array<array<uint8_be, $sizes[index()]>, $n> parts; }
+        scheme S { array<uint8_be, 2> first; array<Row, 2> rows; array<uint8_be, $first[1]> last; }";
+    let codec = self::codec(source, "S");
+    let row = |sizes: &[u8]| {
+        let parts = sizes
+            .iter()
+            .map(|n| Value::Bytes(vec![*n; usize::from(*n)]));
+        scheme([
+            ("n", int(sizes.len() as i128)),
+            ("sizes", Value::Bytes(sizes.to_vec())),
+            ("parts", Value::Array(parts.collect())),
+        ])
+    };
+    let value = fields([
+        ("first", Value::Bytes(vec![0, 1])),
+        ("rows", Value::Array(vec![row(&[1, 2]), row(&[3])])),
+        ("last", Value::Bytes(vec![6])),
+    ]);
+    let bytes = [0, 1, 2, 1, 2, 1, 2, 2, 1, 3, 3, 3, 3, 6];
+    both_ways(&codec, value, &bytes);
+}
+
+#[test]
+fn elements_that_are_not_there() {
+    let source =
+        "scheme S { uint8_be n; array<uint8_be, 2> sizes; array<uint8_be, $sizes[$n]> data; }";
+    let codec = codec(source, "S");
+    error(codec.decode(&[2, 1, 1, 5]), "data", "outside of the array");
+    let value = |n| {
+        fields([
+            ("n", int(n)),
+            ("sizes", ints(&[1, 1])),
+            ("data", ints(&[5])),
+        ])
+    };
+    assert_eq!(codec.encode(&value(1)).unwrap(), [1, 1, 1, 5]);
+    error(codec.encode(&value(2)), "data", "outside of the array");
+    // The elements themselves are not computed.
+    error(codec.encode(&value(1)[2..]), "sizes", "a value is missing");
+    // A size that an element has computed can be used after the array.
+    let source = "scheme E { uint8_be n; array<uint8_be, $n> data; } scheme S { array<E, 1> a; array<uint8_be, $a[0].n> b; }";
+    let codec = self::codec(source, "S");
+    let a = Value::Array(vec![scheme([("data", ints(&[3, 4]))])]);
+    let value = fields([("a", a), ("b", ints(&[5, 6]))]);
+    assert_eq!(codec.encode(&value).unwrap(), [2, 3, 4, 5, 6]);
+}
+
+#[test]
+fn only_what_is_written_reaches_to_the_end() {
+    let source = "scheme S { uint8_be a; at (2) uint8_be b; if (a) { array<uint8_be, ...> c; } }";
+    let codec = codec(source, "S");
+    both_ways(&codec, fields([("a", int(0)), ("b", int(7))]), &[0, 0, 7]);
+    let value = fields([("a", int(1)), ("b", int(7)), ("c", ints(&[]))]);
+    error(codec.encode(&value), "", "2 bytes at offsets follow");
+}

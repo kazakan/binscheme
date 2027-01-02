@@ -146,9 +146,17 @@ impl<'py> Builder<'py> {
         match operand {
             Operand::Expression(e) => self.expression(e),
             Operand::Field(field) => self.build("FieldReference", (field.path(),)),
+            Operand::Element(element) => self.element(element),
+            Operand::Function(function) => self.build("FunctionCall", (function.as_str(),)),
             Operand::EnumMember(member) => self.build("EnumMemberReference", (member.path(),)),
             Operand::Integer(value) => self.integer(*value),
         }
+    }
+
+    fn element(&self, element: &ElementReference) -> PyResult<Object<'py>> {
+        let member = element.member.as_ref().map(FieldReference::path);
+        let index = self.operand(&element.index)?;
+        self.build("ElementReference", (element.array.path(), index, member))
     }
 
     fn field_type(&self, ty: &Type) -> PyResult<Object<'py>> {
@@ -198,6 +206,8 @@ impl<'py> Builder<'py> {
         match size {
             Size::Fixed(size) => self.integer(i128::from(*size)),
             Size::Field(field) => self.build("FieldReference", (field.path(),)),
+            Size::Element(element) => self.element(element),
+            Size::Function(function) => self.build("FunctionCall", (function.as_str(),)),
             Size::Expression(e) => self.expression(e),
             Size::Rest => self.build("Rest", ()),
             Size::Until(condition) => self.build("Until", (self.expression(condition)?,)),

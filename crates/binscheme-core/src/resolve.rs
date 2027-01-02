@@ -44,9 +44,13 @@ static PARAMETER: ast::Type = ast::Type {
 #[derive(Clone, Copy, PartialEq)]
 enum Place {
     Condition,
-    Size,
-    Argument,
+    /// Whether it belongs to the type of an array element.
+    Size(Element),
+    Argument(Element),
 }
+
+/// Whether something belongs to the type of an array element, which has an index.
+type Element = bool;
 
 struct Symbols<'a> {
     schemes: HashMap<&'a str, SchemeSymbol<'a>>,
@@ -187,7 +191,7 @@ impl<'a> Symbols<'a> {
                 ast::Item::Field(field) => {
                     let name = &field.name.text;
                     let offset = match &field.offset {
-                        Some(e) => Some(self.operand(e, scope, Place::Size)?),
+                        Some(e) => Some(self.operand(e, scope, Place::Size(false))?),
                         None if *at_end => {
                             let message = format!(
                                 "`{name}` can never be read, because something before it reaches \
@@ -200,7 +204,7 @@ impl<'a> Symbols<'a> {
                             None
                         }
                     };
-                    let ty = self.field_type(&field.ty, scope)?;
+                    let ty = self.field_type(&field.ty, scope, false)?;
                     if field.constant && matches!(ty, Type::Float { .. }) {
                         let message = "a float cannot be a constant";
                         return Err(Error::schema(field.ty.pos, message));
@@ -249,7 +253,7 @@ impl<'a> Symbols<'a> {
         Ok(body)
     }
 
-    fn field_type(&self, ty: &ast::Type, scope: &Scope<'a>) -> Result<Type> {
+    fn field_type(&self, ty: &ast::Type, scope: &Scope<'a>, in_array: Element) -> Result<Type> {
         Ok(match &ty.kind {
             TypeKind::Integer(integer) => Type::Integer(*integer),
             TypeKind::Varint(varint) => Type::Varint(*varint),
@@ -269,7 +273,8 @@ impl<'a> Symbols<'a> {
                 }
                 if scheme.is_some() {
                     let arguments = arguments.iter();
-                    let arguments = arguments.map(|e| self.operand(e, scope, Place::Argument));
+                    let arguments =
+                        arguments.map(|e| self.operand(e, scope, Place::Argument(in_array)));
                     Type::Scheme {
                         name: name.clone(),
                         arguments: arguments.collect::<Result<_>>()?,
@@ -299,20 +304,20 @@ impl<'a> Symbols<'a> {
                         // Unknown types are reported below.
                         let fields = self.schemes.get(name.as_str()).map(|s| &s.fields);
                         let Some(fields) = fields else {
-                            self.field_type(element, scope)?;
+                            self.field_type(element, scope, true)?;
                             return fail("the elements of an array with `until` must be schemes");
                         };
                         Size::Until(Box::new(self.condition(condition, fields)?))
                     }
-                    size => self.size(size, scope)?,
+                    size => self.size(size, scope, in_array)?,
                 };
                 Type::Array {
-                    element: Box::new(self.field_type(element, scope)?),
+                    element: Box::new(self.field_type(element, scope, true)?),
                     size,
                 }
             }
             TypeKind::String { encoding, size } => {
-                let fixed = self.size(size, scope)?;
+                let fixed = self.size(size, scope, in_array)?;
                 if let (Size::Fixed(bytes), ast::Size::Expression(_, pos)) = (&fixed, size) {
                     if *encoding != Encoding::Utf8 && bytes % 2 != 0 {
                         return Err(Error::schema(
@@ -332,14 +337,14 @@ impl<'a> Symbols<'a> {
                     return Err(Error::schema(inner.pos, message));
                 }
                 Type::Sized {
-                    inner: Box::new(self.field_type(inner, scope)?),
-                    size: self.size(size, scope)?,
+                    inner: Box::new(self.field_type(inner, scope, in_array)?),
+                    size: self.size(size, scope, in_array)?,
                 }
             }
         })
     }
 
-    fn size(&self, size: &ast::Size, scope: &Scope<'a>) -> Result<Size> {
+    fn size(&self, size: &ast::Size, scope: &Scope<'a>, in_array: Element) -> Result<Size> {
         if let Some(size) = fixed_size(size)? {
             return Ok(Size::Fixed(size));
         }
@@ -349,8 +354,10 @@ impl<'a> Symbols<'a> {
             ast::Size::UntilZero => return Ok(Size::UntilZero),
             ast::Size::Until(_) => unreachable!("only arrays have `until (condition)`"),
         };
-        Ok(match self.operand(e, scope, Place::Size)? {
+        Ok(match self.operand(e, scope, Place::Size(in_array))? {
             Operand::Field(field) => Size::Field(field),
+            Operand::Element(element) => Size::Element(element),
+            Operand::Function(function) => Size::Function(function),
             Operand::Expression(e) => Size::Expression(e),
             Operand::Integer(_) | Operand::EnumMember(_) => {
                 unreachable!("sizes without references are fixed")
@@ -399,27 +406,31 @@ impl<'a> Symbols<'a> {
                 })));
             }
             ast::Expr::Integer(value) => return Ok(Operand::Integer(*value)),
+            ast::Expr::Function(function, pos) => {
+                let fail = |message: &str| Err(Error::schema(*pos, message));
+                return match (function, place) {
+                    (Function::Index, Place::Size(true) | Place::Argument(true)) => {
+                        Ok(Operand::Function(*function))
+                    }
+                    (Function::Index, _) => {
+                        fail("`index()` needs to be in the type of the elements of an array")
+                    }
+                    // When writing, the end is not known before everything is written.
+                    (_, Place::Argument(_)) => {
+                        fail("`remaining()` and `end()` cannot be in an argument")
+                    }
+                    _ => Ok(Operand::Function(*function)),
+                };
+            }
+            ast::Expr::Element(element) => {
+                return self
+                    .element(element, scope, place)
+                    .map(|e| Operand::Element(Box::new(e)));
+            }
             ast::Expr::Path(path) => path,
         };
         if let Some(ty) = self.lookup(path, scope)? {
-            let usable = match &ty.kind {
-                TypeKind::Integer(_) | TypeKind::Varint(_) | TypeKind::Bit { .. } => true,
-                TypeKind::Named(name, _) => {
-                    place != Place::Size && self.enums.contains_key(name.as_str())
-                }
-                _ => false,
-            };
-            if !usable {
-                let path_text = path.segments.join(".");
-                let message = match place {
-                    Place::Condition => format!(
-                        "`{path_text}` is not an integer or an enum, so a condition cannot use it"
-                    ),
-                    Place::Size => format!("`{path_text}` is not an integer field"),
-                    Place::Argument => format!("`{path_text}` is not an integer or an enum"),
-                };
-                return Err(Error::schema(path.pos, message));
-            }
+            self.check_usable(ty, path, &path.segments.join("."), place)?;
             return Ok(Operand::Field(FieldReference {
                 segments: path.segments.clone(),
             }));
@@ -428,6 +439,82 @@ impl<'a> Symbols<'a> {
             return Err(unknown_field(path));
         }
         self.enum_member(path).map(Operand::EnumMember)
+    }
+
+    fn element(
+        &self,
+        e: &ast::Element,
+        scope: &Scope<'a>,
+        place: Place,
+    ) -> Result<ElementReference> {
+        let fail = |message: String| Err(Error::schema(e.array.pos, message));
+        let Some(ty) = self.lookup(&e.array, scope)? else {
+            return Err(unknown_field(&e.array));
+        };
+        let name = e.array.segments.join(".");
+        let TypeKind::Array { element, .. } = &unwrap_sized(ty).kind else {
+            return fail(format!("`{name}` is not an array"));
+        };
+        let mut ty = &**element;
+        let mut text = format!("{name}[...]");
+        if let Some(member) = &e.member {
+            let scheme = match &ty.kind {
+                TypeKind::Named(name, _) => self.schemes.get(name.as_str()),
+                _ => None,
+            };
+            let Some(scheme) = scheme else {
+                return fail(format!("the elements of `{name}` are not schemes"));
+            };
+            let Some(field) = self.lookup(member, &scheme.fields)? else {
+                let member = &member.segments[0];
+                return fail(format!(
+                    "the elements of `{name}` have no unconditional field `{member}`"
+                ));
+            };
+            ty = field;
+            text = format!("{text}.{}", member.segments.join("."));
+        }
+        self.check_usable(ty, &e.array, &text, place)?;
+        if let Some(pos) = measured(&e.index) {
+            let message = "`remaining()` and `end()` cannot be in the index of an element";
+            return Err(Error::schema(pos, message));
+        }
+        let reference = |path: &ast::Path| FieldReference {
+            segments: path.segments.clone(),
+        };
+        Ok(ElementReference {
+            array: reference(&e.array),
+            index: self.operand(&e.index, scope, place)?,
+            member: e.member.as_ref().map(reference),
+        })
+    }
+
+    /// Checks that an expression can calculate with a field. `name` is how messages call it.
+    fn check_usable(
+        &self,
+        ty: &ast::Type,
+        path: &ast::Path,
+        name: &str,
+        place: Place,
+    ) -> Result<()> {
+        let usable = match &ty.kind {
+            TypeKind::Integer(_) | TypeKind::Varint(_) | TypeKind::Bit { .. } => true,
+            TypeKind::Named(name, _) => {
+                !matches!(place, Place::Size(_)) && self.enums.contains_key(name.as_str())
+            }
+            _ => false,
+        };
+        if usable {
+            return Ok(());
+        }
+        let message = match place {
+            Place::Condition => {
+                format!("`{name}` is not an integer or an enum, so a condition cannot use it")
+            }
+            Place::Size(_) => format!("`{name}` is not an integer field"),
+            Place::Argument(_) => format!("`{name}` is not an integer or an enum"),
+        };
+        Err(Error::schema(path.pos, message))
     }
 
     fn enum_member(&self, path: &ast::Path) -> Result<EnumMemberReference> {
@@ -808,11 +895,21 @@ fn is_bits(ty: &ast::Type) -> bool {
     }
 }
 
+/// Where an expression uses the end of the data.
+fn measured(e: &ast::Expr) -> Option<Pos> {
+    match e {
+        ast::Expr::Function(Function::Remaining | Function::End, pos) => Some(*pos),
+        ast::Expr::Binary(left, _, right) => measured(left).or_else(|| measured(right)),
+        ast::Expr::Element(element) => measured(&element.index),
+        _ => None,
+    }
+}
+
 /// The result of an expression without references.
 fn constant(e: &ast::Expr) -> Option<std::result::Result<i128, &'static str>> {
     match e {
         ast::Expr::Integer(value) => Some(Ok(*value)),
-        ast::Expr::Path(_) => None,
+        ast::Expr::Path(_) | ast::Expr::Element(_) | ast::Expr::Function(..) => None,
         ast::Expr::Binary(left, op, right) => {
             let (left, right) = (constant(left)?, constant(right)?);
             Some(left.and_then(|left| right.and_then(|right| op.apply(left, right))))

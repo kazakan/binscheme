@@ -29,11 +29,14 @@ fn solve_agrees_with_trying_every_value() {
     for first in &steps {
         for second in &steps {
             let e = apply(apply(Expr::Slot(0), first), second);
-            let results: Vec<_> = values.iter().map(|v| e.evaluate(&[*v])).collect();
+            let results: Vec<_> = values
+                .iter()
+                .map(|v| e.evaluate(&Scope::of(&[*v])))
+                .collect();
             for target in -5..=5 {
                 let expected = results.iter().position(|r| *r == Ok(target));
-                let found = e.solve(0, target, &[0]);
-                let leads = found.is_some_and(|v| e.evaluate(&[v]) == Ok(target));
+                let found = e.solve(0, target, &Scope::of(&[0]));
+                let leads = found.is_some_and(|v| e.evaluate(&Scope::of(&[v])) == Ok(target));
                 match expected {
                     // Every value, or none, gives the same.
                     _ if found.is_none() => {
@@ -52,6 +55,69 @@ fn solve_agrees_with_trying_every_value() {
                         "{e:?} = {target}: {found:?}"
                     ),
                 }
+            }
+        }
+    }
+}
+
+/// What `fold` leaves gives the same as evaluating everything when the end is known.
+#[test]
+fn fold_agrees_with_evaluating_later() {
+    use Operator::*;
+    let leaves = [
+        Expr::Function(Function::Remaining),
+        Expr::Function(Function::End),
+        Expr::Function(Function::Index),
+        Expr::Slot(0),
+        Expr::Constant(0),
+        Expr::Element(0, Box::new(Expr::Function(Function::Index))),
+    ];
+    let binary = |left: &Expr, op, right: &Expr| {
+        Expr::Binary(Box::new(left.clone()), op, Box::new(right.clone()))
+    };
+    let operators = [Or, And, Eq, Gt, BitAnd, Shr, Sub, Mul, Div, Rem];
+    let mut expressions = Vec::new();
+    for left in &leaves {
+        for op in operators {
+            expressions.extend(leaves.iter().map(|right| binary(left, op, right)));
+        }
+    }
+    let inner = expressions.clone();
+    for op in operators {
+        for leaf in &leaves {
+            expressions.extend(inner.iter().map(|e| binary(e, op, leaf)));
+            expressions.extend(inner.iter().map(|e| binary(leaf, op, e)));
+        }
+    }
+    struct At(i128);
+    impl Extent for At {
+        fn remaining(&self) -> i128 {
+            self.0 - 2
+        }
+        fn end(&self) -> i128 {
+            self.0
+        }
+    }
+    let position = Expr::Constant(2);
+    for e in expressions {
+        for (slot, index) in [(0, 0), (1, 0), (1, 1), (1, 2)] {
+            let arrays = Arrays {
+                lists: vec![List::new(vec![3, 0])],
+                index,
+            };
+            let slots = [slot];
+            let scope = Scope {
+                arrays: &arrays,
+                ..Scope::of(&slots)
+            };
+            let folded = e.fold(&scope, &position);
+            for end in 2..6 {
+                let scope = Scope {
+                    extent: &At(end),
+                    ..scope
+                };
+                let later = folded.evaluate(&Scope::of(&[end]));
+                assert_eq!(later, e.evaluate(&scope), "{e:?}, {folded:?}");
             }
         }
     }

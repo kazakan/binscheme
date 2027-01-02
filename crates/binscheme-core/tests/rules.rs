@@ -38,13 +38,27 @@ fn only_condition(source: &str) -> Expression {
 
 /// Writes an expression with every operation in parentheses.
 fn show(e: &Expression) -> String {
-    let operand = |o: &Operand| match o {
+    format!(
+        "({} {} {})",
+        show_operand(&e.left),
+        e.op,
+        show_operand(&e.right)
+    )
+}
+
+fn show_operand(operand: &Operand) -> String {
+    match operand {
         Operand::Expression(e) => show(e),
         Operand::Field(f) => f.path(),
+        Operand::Element(e) => {
+            let member = e.member.as_ref().map(|m| format!(".{}", m.path()));
+            let index = show_operand(&e.index);
+            format!("{}[{index}]{}", e.array.path(), member.unwrap_or_default())
+        }
+        Operand::Function(f) => format!("{}()", f.as_str()),
         Operand::EnumMember(m) => m.path(),
         Operand::Integer(i) => i.to_string(),
-    };
-    format!("({} {} {})", operand(&e.left), e.op, operand(&e.right))
+    }
 }
 
 #[test]
@@ -291,6 +305,90 @@ fn condition_precedence() {
     assert_eq!(condition("a"), "(a != 0)");
     assert_eq!(condition("((a))"), "(a != 0)");
     assert_eq!(condition("a && b == 1"), "(a && (b == 1))");
+}
+
+#[test]
+fn elements_and_functions() {
+    let entry = "scheme E { uint8_be size; float32 f; if (size) { uint8_be x; } }";
+    let with = |field: &str| {
+        format!(
+            "{entry}\nscheme P(n) {{ array<uint8_be, $n> x; }}\nscheme A {{ uint8_be n; \
+             array<uint8_be, 2> a; array<E, 2> e; array<array<uint8_be, 2>, 2> nested;\n{field} }}"
+        )
+    };
+    let condition = |text: &str| {
+        show(&only_condition(&format!(
+            "scheme A {{ uint8_be n; array<uint8_be, 2> a; if ({text}) {{ uint8_be x; }} }}"
+        )))
+    };
+    assert_eq!(
+        condition("a[n + 1] & 3 == a[0]"),
+        "((a[(n + 1)] & 3) == a[0])"
+    );
+    assert_eq!(condition("a[a[1]]"), "(a[a[1]] != 0)");
+    assert_eq!(
+        condition("remaining() > end() - 4"),
+        "(remaining() > (end() - 4))"
+    );
+    let schema = ok(&with(
+        "array<uint8_be, $e[$n].size> x; array<uint8_be, remaining()> y;",
+    ));
+    let size = |name: &str| match &schema.schemes["A"].field(name).unwrap().ty {
+        Type::Array { size, .. } => size.clone(),
+        _ => panic!("not an array"),
+    };
+    let Size::Element(element) = size("x") else {
+        panic!("not an element");
+    };
+    assert_eq!(show_operand(&Operand::Element(element)), "e[n].size");
+    assert_eq!(size("y"), Size::Function(Function::Remaining));
+    ok(&with(
+        "array<array<uint8_be, $a[index()]>, 2> x; array<P($a[index()]), 2> y;",
+    ));
+    ok(&with("array<E, until (size == 0 || remaining() == 0)> x;"));
+
+    // The names of the functions are not reserved.
+    ok(
+        "scheme index(end) { uint8_be remaining; if (remaining == end) { uint8_be x; } }
+        scheme A { uint8_be index; index($index) end; array<index($index), $index> x; }",
+    );
+
+    let fails = |field: &str, message: &str| {
+        let error = parse_str(&with(field)).unwrap_err();
+        assert!(error.to_string().contains(message), "{field}: {error}");
+        assert_eq!(error.line(), Some(4), "{field}");
+    };
+    fails("array<uint8_be, $n[0]> x;", "`n` is not an array");
+    fails("array<uint8_be, $b[0]> x;", "no field `b`");
+    fails("array<uint8_be, $a> x;", "`a` is not an integer");
+    fails(
+        "array<uint8_be, $nested[0]> x;",
+        "`nested[...]` is not an integer",
+    );
+    fails("array<uint8_be, $e[0]> x;", "`e[...]` is not an integer");
+    fails(
+        "array<uint8_be, $e[0].f> x;",
+        "`e[...].f` is not an integer",
+    );
+    fails("array<uint8_be, $e[0].x> x;", "no unconditional field `x`");
+    fails(
+        "array<uint8_be, $a[0].x> x;",
+        "elements of `a` are not schemes",
+    );
+    fails(
+        "array<uint8_be, $a[remaining()]> x;",
+        "cannot be in the index",
+    );
+    fails("array<uint8_be, $a[index()]> x;", "needs to be in the type");
+    fails("if (index()) { uint8_be x; }", "needs to be in the type");
+    fails(
+        "array<E, until (index() == 2)> x;",
+        "needs to be in the type",
+    );
+    fails("P(index()) x;", "needs to be in the type");
+    fails("P(remaining()) x;", "cannot be in an argument");
+    fails("array<uint8_be, size()> x;", "expected `remaining()`");
+    fails("array<uint8_be, end(1)> x;", "expected `)`");
 }
 
 #[test]

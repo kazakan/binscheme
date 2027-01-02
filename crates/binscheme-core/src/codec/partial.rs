@@ -3,7 +3,7 @@
 use std::marker::PhantomData;
 
 use super::decode::{Decoder, Start};
-use super::plan::{active, FieldPlan, NameId, Node, Program, TypePlan};
+use super::plan::{FieldPlan, List, NameId, Node, Program, TypePlan};
 use super::value::Values;
 use super::{check_end, in_field, Builder, Codec, CodecError, EnumId, Failure};
 use crate::model::Value;
@@ -236,17 +236,18 @@ impl Codec {
         let mut starts = Vec::with_capacity(self.program.schemes[self.root].body.len());
         decoder.outermost(self, |decoder| {
             decoder.fields(self.root, 1, &mut |decoder, field, base| {
-                starts.push(decoder.start());
+                starts.push(decoder.start(field));
                 decoder.field(field, base, 1)
             })
         })?;
-        let (end, slots) = (decoder.position, decoder.slots);
+        let (end, slots, lists) = (decoder.position, decoder.slots, decoder.arrays.lists);
         check_end(bytes, end)?;
         Ok(View {
             codec: self.clone(),
             data,
             starts,
             slots,
+            lists,
         })
     }
 }
@@ -258,9 +259,10 @@ impl Codec {
 pub struct View<D> {
     codec: Codec,
     data: D,
-    /// Where each field that is there starts.
+    /// Where each field that is there starts, in declaration order.
     starts: Vec<Start>,
     slots: Vec<i128>,
+    lists: Vec<List>,
 }
 
 impl<D: AsRef<[u8]>> View<D> {
@@ -281,18 +283,15 @@ impl<D: AsRef<[u8]>> View<D> {
             Some((first, rest)) => (first, Some(rest)),
             None => (path, None),
         };
-        let mut index = 0;
-        let found = self.visit(&mut |field| {
-            index += 1;
-            program.names()[field.name] == first
-        });
-        let Some(field) = found else {
+        let found = self.visit(&mut |field| program.names()[field.name] == first);
+        let Some((field, start)) = found else {
             return Ok(None);
         };
         let skip = Skip::<B::Error>(PhantomData);
         let mut decoder = Decoder::new(program, self.codec.limits, self.data.as_ref(), &skip);
-        decoder.go_to_start(self.starts[index - 1]);
+        decoder.go_to_start(start);
         decoder.slots.clone_from(&self.slots);
+        decoder.arrays.lists.clone_from(&self.lists);
         let mut read = || -> Result<Option<B::Value>, B::Error> {
             let Some(rest) = rest else {
                 return decoder.field_with(builder, field, 0, 1).map(Some);
@@ -329,23 +328,33 @@ impl<D: AsRef<[u8]>> View<D> {
     }
 
     /// Calls `stop` with the fields that are there, in the order of `starts`, until it
-    /// returns true. Returns the field where it did.
-    fn visit<'a>(&'a self, stop: &mut impl FnMut(&'a FieldPlan) -> bool) -> Option<&'a FieldPlan> {
+    /// returns true. Returns the field where it did, and its start.
+    fn visit<'a>(
+        &'a self,
+        stop: &mut impl FnMut(&'a FieldPlan) -> bool,
+    ) -> Option<(&'a FieldPlan, Start)> {
         fn visit<'a>(
             body: &'a [Node],
-            slots: &[i128],
+            starts: &mut &[Start],
             stop: &mut impl FnMut(&'a FieldPlan) -> bool,
-        ) -> Option<&'a FieldPlan> {
+        ) -> Option<(&'a FieldPlan, Start)> {
             body.iter().find_map(|node| match node {
-                Node::Field(field) => stop(field).then_some(field),
+                Node::Field(field) => {
+                    let (start, rest) = starts.split_first()?;
+                    if start.field != field.number {
+                        return None;
+                    }
+                    *starts = rest;
+                    stop(field).then_some((field, *start))
+                }
                 Node::Endian(_) => None,
                 Node::Conditional(branches) => {
-                    // The conditions were evaluated before, so this does not fail.
-                    visit(active(branches, slots).unwrap_or(&[]), slots, stop)
+                    let mut bodies = branches.iter().map(|branch| &branch.body);
+                    bodies.find_map(|body| visit(body, starts, stop))
                 }
             })
         }
         let root = &self.codec.program.schemes[self.codec.root];
-        visit(&root.body, &self.slots, stop)
+        visit(&root.body, &mut &self.starts[..], stop)
     }
 }

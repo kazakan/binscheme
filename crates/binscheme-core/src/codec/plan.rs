@@ -7,9 +7,12 @@ use std::collections::{BTreeMap as HashMap, BTreeSet as HashSet};
 #[cfg(not(kani))]
 use std::collections::{HashMap, HashSet};
 
+use std::sync::Arc;
+
 use crate::model::{
-    BaseType, Body, Conditional, Encoding, Endian, Expression, FieldReference, IntegerType, Item,
-    Operand, Operator, SchemaCollection, Size, Type, Value, VarintType,
+    BaseType, Body, Conditional, ElementReference, Encoding, Endian, Expression, FieldReference,
+    Function, IntegerType, Item, Operand, Operator, SchemaCollection, Size, Type, Value,
+    VarintType,
 };
 
 /// An index into [`Program::names`].
@@ -44,8 +47,6 @@ pub(super) struct SchemePlan {
     /// The fields with dynamic sizes, if every such size is just a field and the sizes can
     /// be found without looking at the conditions. This is faster than the general way.
     pub plain_sizes: Option<Vec<(NameId, TypePlan)>>,
-    /// Whether the scheme reaches to the end of the region, so that nothing can follow.
-    pub open: bool,
     /// A lower bound of the bytes the scheme takes.
     pub min_size: u64,
     /// When the scheme always takes `min_size` bytes: how many levels of schemes it
@@ -84,7 +85,81 @@ pub(super) enum Node {
 #[derive(Debug)]
 pub(super) struct Branch {
     pub condition: Option<Expr>,
+    /// How the schema writes the condition, if it depends on the end of the region. Then
+    /// it cannot be evaluated while writing.
+    pub measured: Option<String>,
     pub body: Vec<Node>,
+}
+
+/// The values of an array that an expression refers to. Its slot holds the number of the
+/// list, counted from 1. Without a list, it holds 0.
+pub(super) type List = Arc<Vec<i128>>;
+
+/// What an expression can refer to.
+#[derive(Clone, Copy)]
+pub(super) struct Scope<'a> {
+    /// The slots of the scheme with the expression.
+    pub slots: &'a [i128],
+    pub arrays: &'a Arrays,
+    pub extent: &'a dyn Extent,
+}
+
+/// What expressions can refer to in arrays.
+#[derive(Default)]
+pub(super) struct Arrays {
+    pub lists: Vec<List>,
+    /// The position of the current element in the innermost array.
+    pub index: usize,
+}
+
+/// The place of an expression in its region.
+pub(super) trait Extent {
+    /// How many bytes are left in the region.
+    fn remaining(&self) -> i128;
+    /// The size of the region.
+    fn end(&self) -> i128;
+}
+
+/// For expressions that do not depend on the end of the region.
+pub(super) struct NoExtent;
+
+impl Extent for NoExtent {
+    fn remaining(&self) -> i128 {
+        unreachable!("sizes and conditions with `remaining()` are checked at the end")
+    }
+
+    fn end(&self) -> i128 {
+        unreachable!("sizes and conditions with `end()` are checked at the end")
+    }
+}
+
+impl<'a> Scope<'a> {
+    /// A scope for expressions that only refer to slots with numbers.
+    pub fn of(slots: &'a [i128]) -> Self {
+        Self {
+            slots,
+            arrays: const {
+                &Arrays {
+                    lists: Vec::new(),
+                    index: 0,
+                }
+            },
+            extent: &NoExtent,
+        }
+    }
+
+    /// An element of the list in a slot.
+    fn element(&self, slot: usize, index: i128) -> Result<i128, &'static str> {
+        let list = usize::try_from(self.slots[slot]).ok();
+        let list = list.and_then(|number| self.arrays.lists.get(number.checked_sub(1)?));
+        let Some(list) = list else {
+            return Err("the array has no values yet");
+        };
+        match usize::try_from(index).ok().and_then(|i| list.get(i)) {
+            Some(value) => Ok(*value),
+            None => Err("the index is outside of the array"),
+        }
+    }
 }
 
 /// A condition, a size, an offset or an argument.
@@ -92,17 +167,38 @@ pub(super) struct Branch {
 pub(super) enum Expr {
     Constant(i128),
     Slot(usize),
+    /// An element of the list in a slot.
+    Element(usize, Box<Expr>),
+    Function(Function),
     Binary(Box<Expr>, Operator, Box<Expr>),
+    /// A calculation that has failed.
+    Problem(&'static str),
 }
 
 impl Expr {
-    /// Fails for a division by zero and when a result has more than 128 bits.
+    /// Fails for a division by zero, an index outside of an array, and when a result has
+    /// more than 128 bits.
     #[inline]
-    pub fn evaluate(&self, slots: &[i128]) -> Result<i128, &'static str> {
+    pub fn evaluate(&self, scope: &Scope) -> Result<i128, &'static str> {
         match self {
             Self::Constant(value) => Ok(*value),
-            Self::Slot(slot) => Ok(slots[*slot]),
-            Self::Binary(left, op, right) => Self::calculate(left, *op, right, slots),
+            Self::Slot(slot) => Ok(scope.slots[*slot]),
+            Self::Binary(left, op, right) => Self::calculate(left, *op, right, scope),
+            _ => self.evaluate_other(scope),
+        }
+    }
+
+    /// The expressions that are rare, so that [`evaluate`](Self::evaluate) stays small.
+    #[cold]
+    #[inline(never)]
+    fn evaluate_other(&self, scope: &Scope) -> Result<i128, &'static str> {
+        match self {
+            Self::Element(slot, index) => scope.element(*slot, index.evaluate(scope)?),
+            Self::Function(Function::Remaining) => Ok(scope.extent.remaining()),
+            Self::Function(Function::End) => Ok(scope.extent.end()),
+            Self::Function(Function::Index) => Ok(scope.arrays.index as i128),
+            Self::Problem(problem) => Err(problem),
+            Self::Constant(_) | Self::Slot(_) | Self::Binary(..) => self.evaluate(scope),
         }
     }
 
@@ -110,21 +206,61 @@ impl Expr {
         left: &Self,
         op: Operator,
         right: &Self,
-        slots: &[i128],
+        scope: &Scope,
     ) -> Result<i128, &'static str> {
-        let left = left.evaluate(slots)?;
+        let left = left.evaluate(scope)?;
         match op {
             Operator::Or if left != 0 => Ok(1),
             Operator::And if left == 0 => Ok(0),
-            _ => op.apply(left, right.evaluate(slots)?),
+            _ => op.apply(left, right.evaluate(scope)?),
+        }
+    }
+
+    /// Whether the value depends on the end of the region.
+    pub fn is_measured(&self) -> bool {
+        match self {
+            Self::Function(function) => *function != Function::Index,
+            // The loader checks that an index does not depend on it.
+            Self::Constant(_) | Self::Slot(_) | Self::Element(..) | Self::Problem(_) => false,
+            Self::Binary(left, _, right) => left.is_measured() || right.is_measured(),
+        }
+    }
+
+    /// Calculates what is possible before the end of the region is known. The result has
+    /// the end in slot 0 and does not refer to anything else. `position` is the current
+    /// position, in the same form.
+    pub fn fold(&self, scope: &Scope, position: &Expr) -> Expr {
+        match self {
+            Self::Function(Function::End) => Self::Slot(0),
+            Self::Function(Function::Remaining) => {
+                let position = Box::new(position.clone());
+                Self::Binary(Box::new(Self::Slot(0)), Operator::Sub, position)
+            }
+            Self::Binary(left, op, right) if self.is_measured() => {
+                let (left, right) = (left.fold(scope, position), right.fold(scope, position));
+                match (&left, op, &right) {
+                    (Self::Problem(_), ..) => left,
+                    (Self::Constant(0), Operator::And, _) => left,
+                    (Self::Constant(value), Operator::Or, _) if *value != 0 => Self::Constant(1),
+                    _ => Self::Binary(Box::new(left), *op, Box::new(right)),
+                }
+            }
+            _ => match self.evaluate(scope) {
+                Ok(value) => Self::Constant(value),
+                Err(problem) => Self::Problem(problem),
+            },
         }
     }
 
     /// Calls `visit` with every slot that occurs, as often as it occurs.
     pub fn each_slot(&self, visit: &mut impl FnMut(usize)) {
         match self {
-            Self::Constant(_) => {}
+            Self::Constant(_) | Self::Function(_) | Self::Problem(_) => {}
             Self::Slot(slot) => visit(*slot),
+            Self::Element(slot, index) => {
+                visit(*slot);
+                index.each_slot(visit);
+            }
             Self::Binary(left, _, right) => {
                 left.each_slot(visit);
                 right.each_slot(visit);
@@ -135,16 +271,18 @@ impl Expr {
     /// The value of a slot that makes the result `target`: the one closest to 0, and the
     /// positive one of two. The slot must occur once. `None` when it cannot be computed.
     /// When no value leads to `target`, the returned one does not either.
-    pub fn solve(&self, slot: usize, target: i128, slots: &[i128]) -> Option<i128> {
+    pub fn solve(&self, slot: usize, target: i128, scope: &Scope) -> Option<i128> {
         let range = Range::new(target, target);
-        self.solve_range(slot, range, slots).map(|s| s.value)
+        self.solve_range(slot, range, scope).map(|s| s.value)
     }
 
     /// Like [`solve`](Self::solve), for a result in a range. Inside a division, several
     /// results lead to the same target, and only some of them may be possible.
-    fn solve_range(&self, slot: usize, target: Range, slots: &[i128]) -> Option<Solution> {
+    fn solve_range(&self, slot: usize, target: Range, scope: &Scope) -> Option<Solution> {
         let (left, op, right) = match self {
-            Self::Constant(_) => return None,
+            Self::Constant(_) | Self::Element(..) | Self::Function(_) | Self::Problem(_) => {
+                return None;
+            }
             Self::Slot(_) => {
                 return Some(Solution {
                     exact: true,
@@ -160,10 +298,10 @@ impl Expr {
         } else {
             (right, left)
         };
-        let other = other.evaluate(slots).ok()?;
+        let other = other.evaluate(scope).ok()?;
         let ranges = target.before(op, in_left, other)?;
         let possible = ranges.iter().filter(|range| !range.is_empty());
-        let solutions = possible.filter_map(|range| inner.solve_range(slot, *range, slots));
+        let solutions = possible.filter_map(|range| inner.solve_range(slot, *range, scope));
         let best = solutions.min_by_key(|s| (!s.exact, s.value.unsigned_abs(), s.value < 0));
         if best.is_some() {
             return best;
@@ -174,7 +312,7 @@ impl Expr {
             Operator::Mul | Operator::Shl => min.min(max),
             _ => min.max(max),
         };
-        let solution = inner.solve_range(slot, Range::new(close, close), slots)?;
+        let solution = inner.solve_range(slot, Range::new(close, close), scope)?;
         Some(Solution {
             exact: false,
             ..solution
@@ -364,11 +502,11 @@ fn first_distance(test: impl Fn(i128) -> bool) -> Option<i128> {
 /// The body of the branch that applies, if any.
 pub(super) fn active<'a>(
     branches: &'a [Branch],
-    slots: &[i128],
+    scope: &Scope,
 ) -> Result<&'a [Node], &'static str> {
     for branch in branches {
         let applies = match &branch.condition {
-            Some(condition) => condition.evaluate(slots)? != 0,
+            Some(condition) => condition.evaluate(scope)? != 0,
             None => true,
         };
         if applies {
@@ -381,6 +519,8 @@ pub(super) fn active<'a>(
 #[derive(Debug)]
 pub(super) struct FieldPlan {
     pub name: NameId,
+    /// The position among all fields of the scheme, in declaration order.
+    pub number: usize,
     pub ty: TypePlan,
     pub default: Option<Value>,
     /// The default of an integer, bit or enum field.
@@ -395,8 +535,17 @@ pub(super) struct FieldPlan {
     pub new_run: bool,
     /// The slot for the value of an integer, bit or enum field.
     pub slot: Option<usize>,
+    /// What expressions need from a scheme or an array, if they need something.
+    pub kept: Option<Box<Kept>>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Kept {
     /// For a scheme field, also in a region: pairs of a slot in that scheme and a slot in this one.
     pub exports: Vec<(usize, usize)>,
+    /// For an array, also in a region: the slots for lists of its values. If the elements
+    /// are schemes, also the slot there that has the value.
+    pub collects: Vec<(Option<usize>, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -434,11 +583,14 @@ pub(super) enum SizePlan {
     Slot(usize, String),
     /// A calculation and how the schema writes it.
     Expression(Expr, String),
+    /// Like `Expression`, but it depends on the end of the region. Then it cannot be
+    /// evaluated while writing.
+    Measured(Expr, String),
     /// Everything up to the end of the region.
     Rest,
     /// A condition on the slots of the last element, which is a scheme, and how the
-    /// schema writes it.
-    Until(Expr, String),
+    /// schema writes it. The last value tells whether it depends on the end of the region.
+    Until(Expr, String, bool),
     /// A string up to a zero.
     UntilZero,
 }
@@ -448,6 +600,9 @@ pub(super) enum SizePlan {
 pub(super) struct SlotPlan {
     /// The field, as the names on the path to it. Empty for a parameter.
     pub path: Vec<NameId>,
+    /// If the field is an array: the path in each element to the values, which is empty
+    /// unless the elements are schemes.
+    pub element: Option<Vec<NameId>>,
     /// The position of each of them in its scheme, for the declaration order.
     pub numbers: Vec<usize>,
     /// For a field whose type is an enum.
@@ -487,7 +642,6 @@ impl Program {
                 parameters: compiler.parameters(id).len(),
                 dynamic,
                 plain_sizes: None,
-                open: false,
                 min_size: 0,
                 fixed_levels: None,
             });
@@ -581,7 +735,7 @@ struct Compiler<'a> {
     name_ids: HashMap<&'a str, NameId>,
 }
 
-type Scope<'a> = HashMap<&'a str, (usize, &'a Type)>;
+type Names<'a> = HashMap<&'a str, (usize, &'a Type)>;
 
 impl<'a> Compiler<'a> {
     fn new(schema: &'a SchemaCollection) -> Self {
@@ -646,7 +800,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         scheme: usize,
         body: &'a Body,
-        scope: &mut Scope<'a>,
+        scope: &mut Names<'a>,
         number: &mut usize,
     ) -> Vec<Node> {
         let mut nodes = Vec::new();
@@ -667,6 +821,7 @@ impl<'a> Compiler<'a> {
                     *number += 1;
                     nodes.push(Node::Field(FieldPlan {
                         name: self.name(&field.name),
+                        number: 0,
                         dynamic: ty.has_dynamic_size(),
                         ty,
                         constant: field.constant,
@@ -681,7 +836,7 @@ impl<'a> Compiler<'a> {
                         default: field.default.clone(),
                         new_run,
                         slot: None,
-                        exports: Vec::new(),
+                        kept: None,
                     }));
                 }
                 Item::Endian(endian) => {
@@ -695,7 +850,13 @@ impl<'a> Compiler<'a> {
                         let condition = block.condition.as_ref();
                         let condition = condition.map(|c| self.condition(scheme, c, scope));
                         let body = self.body(scheme, &block.body, scope, number);
-                        branches.push(Branch { condition, body });
+                        let measured = condition.as_ref().is_some_and(Expr::is_measured);
+                        let text = |c: &Expression| show_condition(c);
+                        branches.push(Branch {
+                            condition,
+                            measured: block.condition.as_ref().filter(|_| measured).map(text),
+                            body,
+                        });
                     }
                     nodes.push(Node::Conditional(branches));
                 }
@@ -707,7 +868,7 @@ impl<'a> Compiler<'a> {
         nodes
     }
 
-    fn field_type(&mut self, scheme: usize, ty: &Type, scope: &Scope<'a>) -> TypePlan {
+    fn field_type(&mut self, scheme: usize, ty: &Type, scope: &Names<'a>) -> TypePlan {
         match ty {
             Type::Integer(integer) => TypePlan::Integer(*integer),
             Type::Varint(varint) => TypePlan::Varint(*varint),
@@ -730,11 +891,10 @@ impl<'a> Compiler<'a> {
                     (Size::Until(condition), &TypePlan::Scheme(id, _)) => {
                         // The condition refers to the fields of the element.
                         let fields = self.fields[id].clone();
-                        let text = show(&Operand::Expression(condition.clone()));
-                        SizePlan::Until(
-                            self.condition(id, condition, &fields),
-                            text.replace('$', ""),
-                        )
+                        let text = show_condition(condition);
+                        let condition = self.condition(id, condition, &fields);
+                        let measured = condition.is_measured();
+                        SizePlan::Until(condition, text, measured)
                     }
                     _ => self.size(scheme, size, scope),
                 };
@@ -751,30 +911,47 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn size(&mut self, scheme: usize, size: &Size, scope: &Scope<'a>) -> SizePlan {
-        match size {
-            Size::Fixed(size) => SizePlan::Fixed(*size),
-            Size::Field(field) => SizePlan::Slot(self.slot(scheme, field, scope), field.path()),
-            Size::Expression(e) => SizePlan::Expression(
-                self.condition(scheme, e, scope),
-                show(&Operand::Expression(e.clone())),
-            ),
-            Size::Rest => SizePlan::Rest,
-            Size::UntilZero => SizePlan::UntilZero,
+    fn size(&mut self, scheme: usize, size: &Size, scope: &Names<'a>) -> SizePlan {
+        let operand = match size {
+            Size::Fixed(size) => return SizePlan::Fixed(*size),
+            Size::Field(field) => {
+                return SizePlan::Slot(self.slot(scheme, field, None, scope), field.path());
+            }
+            Size::Expression(e) => Operand::Expression(e.clone()),
+            Size::Element(element) => Operand::Element(element.clone()),
+            Size::Function(function) => Operand::Function(*function),
+            Size::Rest => return SizePlan::Rest,
+            Size::UntilZero => return SizePlan::UntilZero,
             Size::Until(_) => unreachable!("only arrays of schemes have a condition"),
+        };
+        let e = self.operand(scheme, &operand, scope);
+        if e.is_measured() {
+            SizePlan::Measured(e, show(&operand))
+        } else {
+            SizePlan::Expression(e, show(&operand))
         }
     }
 
-    fn condition(&mut self, scheme: usize, e: &Expression, scope: &Scope<'a>) -> Expr {
+    fn condition(&mut self, scheme: usize, e: &Expression, scope: &Names<'a>) -> Expr {
         let left = self.operand(scheme, &e.left, scope);
         let right = self.operand(scheme, &e.right, scope);
         Expr::Binary(Box::new(left), e.op, Box::new(right))
     }
 
-    fn operand(&mut self, scheme: usize, operand: &Operand, scope: &Scope<'a>) -> Expr {
+    fn operand(&mut self, scheme: usize, operand: &Operand, scope: &Names<'a>) -> Expr {
         match operand {
             Operand::Expression(e) => self.condition(scheme, e, scope),
-            Operand::Field(field) => Expr::Slot(self.slot(scheme, field, scope)),
+            Operand::Field(field) => Expr::Slot(self.slot(scheme, field, None, scope)),
+            Operand::Element(element) => {
+                let ElementReference {
+                    array,
+                    index,
+                    member,
+                } = &**element;
+                let index = Box::new(self.operand(scheme, index, scope));
+                Expr::Element(self.slot(scheme, array, member.as_ref(), scope), index)
+            }
+            Operand::Function(function) => Expr::Function(*function),
             Operand::EnumMember(m) => {
                 Expr::Constant(self.schema.enums[&m.enum_name].values[&m.member].value)
             }
@@ -782,13 +959,21 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// The slot in `scheme` for the field that a path refers to.
-    fn slot(&mut self, scheme: usize, field: &FieldReference, scope: &Scope<'a>) -> usize {
+    /// The slot in `scheme` for the field that a path refers to. `member` is a field of the
+    /// elements of an array.
+    fn slot(
+        &mut self,
+        scheme: usize,
+        field: &FieldReference,
+        member: Option<&FieldReference>,
+        scope: &Names<'a>,
+    ) -> usize {
         // The scheme and the field number of every step on the path.
         let (number, mut ty) = scope[field.segments[0].as_str()];
         let mut steps = vec![(scheme, number)];
-        for segment in &field.segments[1..] {
-            if let Type::Sized { inner, .. } = ty {
+        let member = member.iter().flat_map(|m| &m.segments);
+        for segment in field.segments[1..].iter().chain(member) {
+            while let Type::Sized { inner, .. } | Type::Array { element: inner, .. } = ty {
                 ty = inner;
             }
             let Type::Scheme { name, .. } = ty else {
@@ -827,6 +1012,9 @@ enum Origin {
     Field(SlotPlan),
     /// The name and number of a field, its scheme and the slot there.
     Inner(NameId, usize, usize, usize),
+    /// The name and number of an array. If its elements are schemes, the scheme and the
+    /// slot there. If they are enums, the enum.
+    List(NameId, usize, Option<(usize, usize)>, Option<EnumId>),
 }
 
 /// Numbers the fields in the same order as the compiler and gives them their slots.
@@ -841,11 +1029,29 @@ fn set_slots(
         by_field.entry(field).or_default().push((inner, slot));
     }
     let mut visit = |field: &mut FieldPlan| {
+        field.number = *number;
         for &(inner, slot) in by_field.get(number).into_iter().flatten() {
             let origin = match (inner, field.ty.unwrap_sized()) {
                 (Some(inner), &TypePlan::Scheme(id, _)) => {
-                    field.exports.push((inner, slot));
+                    field
+                        .kept
+                        .get_or_insert_default()
+                        .exports
+                        .push((inner, slot));
                     Origin::Inner(field.name, *number, id, inner)
+                }
+                (inner, TypePlan::Array { element, .. }) => {
+                    field
+                        .kept
+                        .get_or_insert_default()
+                        .collects
+                        .push((inner, slot));
+                    let (scheme, enumeration) = match **element {
+                        TypePlan::Scheme(id, _) => (Some(id), None),
+                        TypePlan::Enum(id, _) => (None, Some(id)),
+                        _ => (None, None),
+                    };
+                    Origin::List(field.name, *number, scheme.zip(inner), enumeration)
                 }
                 (_, ty) => {
                     field.slot = Some(slot);
@@ -855,6 +1061,7 @@ fn set_slots(
                     };
                     Origin::Field(SlotPlan {
                         path: vec![field.name],
+                        element: None,
                         numbers: vec![*number],
                         enumeration,
                         default: field.default_integer,
@@ -883,7 +1090,7 @@ fn each_field_mut(body: &mut [Node], visit: &mut impl FnMut(&mut FieldPlan)) {
     }
 }
 
-fn each_field<'a>(body: &'a [Node], visit: &mut impl FnMut(&'a FieldPlan)) {
+pub(super) fn each_field<'a>(body: &'a [Node], visit: &mut impl FnMut(&'a FieldPlan)) {
     for node in body {
         match node {
             Node::Field(field) => visit(field),
@@ -927,7 +1134,7 @@ fn set_plain_sizes(schemes: &mut [SchemePlan]) {
         let needs_more = |scheme: &SchemePlan| {
             let mut found = false;
             each_field(&scheme.body, &mut |field| {
-                if let (TypePlan::Scheme(id, _), false) = (&field.ty, field.exports.is_empty()) {
+                if let (TypePlan::Scheme(id, _), false) = (&field.ty, field.kept.is_none()) {
                     found |= schemes[*id].dynamic && schemes[*id].plain_sizes.is_none();
                 }
             });
@@ -946,9 +1153,12 @@ fn slot_plans(schemes: &[SchemePlan], origins: &[HashMap<usize, Origin>]) -> Vec
         let mut found = HashSet::new();
         each_field(&scheme.body, &mut |field| {
             field.ty.each_size(&mut |size| {
-                size.each_slot(&mut |slot| {
-                    found.insert(slot);
-                });
+                // Nothing is computed from a size that is only known at the end.
+                if !matches!(size, SizePlan::Measured(..)) {
+                    size.each_slot(&mut |slot| {
+                        found.insert(slot);
+                    });
+                }
             });
         });
         found
@@ -958,6 +1168,8 @@ fn slot_plans(schemes: &[SchemePlan], origins: &[HashMap<usize, Origin>]) -> Vec
         let mut path = Vec::new();
         let mut numbers = Vec::new();
         let mut in_size = false;
+        // The length of the path to the array.
+        let mut array = None;
         loop {
             in_size |= in_sizes[scheme].contains(&slot);
             match origins[scheme].get(&slot) {
@@ -966,10 +1178,28 @@ fn slot_plans(schemes: &[SchemePlan], origins: &[HashMap<usize, Origin>]) -> Vec
                     numbers.push(*number);
                     (scheme, slot) = (*inner, *inner_slot);
                 }
+                Some(Origin::List(name, number, inner, enumeration)) => {
+                    path.push(*name);
+                    numbers.push(*number);
+                    array = Some(path.len());
+                    let Some(inner) = inner else {
+                        return SlotPlan {
+                            path,
+                            element: Some(Vec::new()),
+                            numbers,
+                            enumeration: *enumeration,
+                            default: None,
+                            in_size,
+                        };
+                    };
+                    (scheme, slot) = *inner;
+                }
                 Some(Origin::Field(plan)) => {
                     path.extend(&plan.path);
                     numbers.extend(&plan.numbers);
                     return SlotPlan {
+                        element: array.map(|length| path.split_off(length)),
+                        default: plan.default.filter(|_| array.is_none()),
                         path,
                         numbers,
                         in_size,
@@ -980,6 +1210,7 @@ fn slot_plans(schemes: &[SchemePlan], origins: &[HashMap<usize, Origin>]) -> Vec
                 None => {
                     return SlotPlan {
                         path,
+                        element: None,
                         numbers,
                         enumeration: None,
                         default: None,
@@ -1026,7 +1257,7 @@ impl TypePlan {
             Self::String { size, .. } => size,
             _ => return,
         };
-        if matches!(size, SizePlan::Slot(..) | SizePlan::Expression(..)) {
+        if let SizePlan::Slot(..) | SizePlan::Expression(..) | SizePlan::Measured(..) = size {
             visit(size);
         }
     }
@@ -1050,42 +1281,32 @@ impl TypePlan {
         self.each_size(&mut |_| found = true);
         found
     }
-
-    /// Whether a value reaches to the end of the region.
-    pub fn is_open(&self, schemes: &[SchemePlan]) -> bool {
-        match self {
-            Self::Array { size, .. } | Self::String { size, .. } => matches!(size, SizePlan::Rest),
-            Self::Scheme(id, _) => schemes[*id].open,
-            _ => false,
-        }
-    }
 }
 
 impl SizePlan {
     pub fn each_slot(&self, visit: &mut impl FnMut(usize)) {
         match self {
             Self::Slot(slot, _) => visit(*slot),
-            Self::Expression(e, _) => e.each_slot(visit),
+            Self::Expression(e, _) | Self::Measured(e, _) => e.each_slot(visit),
             Self::Fixed(_) | Self::Rest | Self::Until(..) | Self::UntilZero => {}
         }
     }
 
-    /// The size and a description of how the schema gives it. `None` if the data itself
-    /// shows the end.
-    pub fn evaluate(&self, slots: &[i128]) -> Option<Result<i128, &'static str>> {
+    /// `None` if the data itself shows the end.
+    pub fn evaluate(&self, scope: &Scope) -> Option<Result<i128, &'static str>> {
         Some(match self {
             Self::Fixed(size) => Ok(i128::from(*size)),
-            Self::Slot(slot, _) => Ok(slots[*slot]),
-            Self::Expression(e, _) => e.evaluate(slots),
+            Self::Slot(slot, _) => Ok(scope.slots[*slot]),
+            Self::Expression(e, _) | Self::Measured(e, _) => e.evaluate(scope),
             Self::Rest | Self::Until(..) | Self::UntilZero => return None,
         })
     }
 
     /// See [`Expr::solve`].
-    pub fn solve(&self, slot: usize, target: i128, slots: &[i128]) -> Option<i128> {
+    pub fn solve(&self, slot: usize, target: i128, scope: &Scope) -> Option<i128> {
         match self {
             Self::Slot(..) => Some(target),
-            Self::Expression(e, _) => e.solve(slot, target, slots),
+            Self::Expression(e, _) => e.solve(slot, target, scope),
             _ => None,
         }
     }
@@ -1096,6 +1317,16 @@ fn show(operand: &Operand) -> String {
     match operand {
         Operand::Integer(value) => value.to_string(),
         Operand::Field(field) => format!("${}", field.path()),
+        Operand::Element(element) => {
+            let member = element.member.iter();
+            let member: String = member.map(|m| format!(".{}", m.path())).collect();
+            format!(
+                "${}[{}]{member}",
+                element.array.path(),
+                show(&element.index)
+            )
+        }
+        Operand::Function(function) => format!("{}()", function.as_str()),
         Operand::EnumMember(member) => member.path(),
         Operand::Expression(e) => {
             let side = |side: &Operand| match side {
@@ -1105,6 +1336,10 @@ fn show(operand: &Operand) -> String {
             format!("{} {} {}", side(&e.left), e.op, side(&e.right))
         }
     }
+}
+
+fn show_condition(condition: &Expression) -> String {
+    show(&Operand::Expression(Box::new(condition.clone()))).replace('$', "")
 }
 
 /// Computes `min_size` from 0 upwards, so that every intermediate result is a valid
@@ -1120,20 +1355,6 @@ fn set_sizes(schemes: &mut [SchemePlan]) {
             let size = body_min_size(&schemes[id].body, schemes);
             changed |= size != schemes[id].min_size;
             schemes[id].min_size = size;
-        }
-        if !changed {
-            break;
-        }
-    }
-    loop {
-        let mut changed = false;
-        for &id in &order {
-            let mut open = false;
-            each_field(&schemes[id].body, &mut |field| {
-                open |= field.offset.is_none() && field.ty.is_open(schemes);
-            });
-            changed |= open != schemes[id].open;
-            schemes[id].open = open;
         }
         if !changed {
             break;

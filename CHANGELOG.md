@@ -41,9 +41,15 @@ data, from Python and from Rust.
 - Spec: parameters, such as `scheme Body(type) { ... }`, used as `Body($type)`. When such
   a scheme is read on its own, `SchemaCollection.codec()`, in Rust
   `Codec::with_parameters()`, takes their values.
+- Spec: `remaining()` is the number of bytes up to the end of the data or region, and
+  `end()` the offset of this end, as in `array<uint8_be, remaining() - 8>`,
+  `if (remaining() > 0)` and `at (end() - 1)`.
+- Spec: `$sizes[0]` and `$entries[$i].size` refer to an element of an array. With
+  `index()`, each element of an array can use an element of another one:
+  `array<Part($sizes[index()]), $count>`.
 - The Python model describes the new syntax with `VarintType`, `SizedType`, `Rest`,
-  `Until`, `UntilZero`, `EndianStatement`, `Field.constant`, `Field.offset`,
-  `Scheme.parameters` and `SchemeType.arguments`.
+  `Until`, `UntilZero`, `ElementReference`, `FunctionCall`, `EndianStatement`,
+  `Field.constant`, `Field.offset`, `Scheme.parameters` and `SchemeType.arguments`.
 
 ### Changed
 

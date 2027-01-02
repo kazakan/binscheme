@@ -202,3 +202,24 @@ def test_model_of_calculated_layouts():
     ]
     assert [f.name for f in schema.schemes["S"].iter_fields()][:2] == ["n", "x"]
     assert list(schema.schemes["S"].fields) == ["n", "x", "es", "b", "rest"]
+
+
+def test_elements_and_functions():
+    schema = loads(
+        """
+        scheme E { uint8_be size; }
+        scheme S {
+            array<E, 2> es;
+            array<array<uint8_be, $es[index()].size>, 2> parts;
+            at (end() - 1) uint8_be last;
+            if (es[0].size == 1) { array<uint8_be, remaining()> rest; }
+        }
+        """
+    )
+    _, parts, last, conditional = schema.schemes["S"].body
+    index = ds.FunctionCall("index")
+    assert parts.type.element_type.size == ds.ElementReference("es", index, "size")
+    assert last.offset == ds.Expression(ds.FunctionCall("end"), "-", 1)
+    branch = conditional.branches[0]
+    assert branch.condition.left == ds.ElementReference("es", 0, "size")
+    assert branch.fields["rest"].type.size == ds.FunctionCall("remaining")
