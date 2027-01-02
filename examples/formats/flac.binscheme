@@ -1,0 +1,186 @@
+// FLAC files, RFC 9639.
+//
+// The sound is read as it is stored: the samples of a subframe are what is left after a
+// prediction, and the program has to undo the prediction to get the sound.
+
+scheme Flac {
+    const uint32_be signature = 0x664C6143;
+    bit1 is_last;
+    const bit7 type = 0;
+    const uint24_be length = 34;
+    StreamInfo info;
+    if (is_last == 0) {
+        array<Metadata, until (is_last)> metadata;
+    }
+    array<Frame($info.bits_less_1 + 1), ...> frames;
+}
+
+scheme StreamInfo {
+    uint16_be min_block_size;
+    uint16_be max_block_size;
+    uint24_be min_frame_size;
+    uint24_be max_frame_size;
+    bit20 sample_rate;
+    bit3 channels_less_1;
+    bit5 bits_less_1;
+    bit36 sample_count;
+    array<uint8_be, 16> md5;
+}
+
+enum MetadataType : uint8_be {
+    PADDING = 1,
+    APPLICATION = 2,
+    SEEK_TABLE = 3,
+    COMMENT = 4,
+    CUE_SHEET = 5,
+    PICTURE = 6,
+}
+
+scheme Metadata {
+    bit1 is_last;
+    bit7 type;
+    uint24_be length;
+    sized<MetadataBody($type), $length> body;
+}
+
+scheme MetadataBody(type) {
+    if (type == MetadataType.SEEK_TABLE) {
+        array<SeekPoint, ...> points;
+    } else if (type == MetadataType.COMMENT) {
+        uint32_le vendor_length;
+        string_utf8<$vendor_length> vendor;
+        uint32_le comment_count;
+        array<Comment, $comment_count> comments;
+    } else if (type == MetadataType.PICTURE) {
+        uint32_be picture_type;
+        uint32_be media_type_length;
+        string_utf8<$media_type_length> media_type;
+        uint32_be description_length;
+        string_utf8<$description_length> description;
+        uint32_be width;
+        uint32_be height;
+        uint32_be color_depth;
+        uint32_be color_count;
+        uint32_be data_length;
+        array<uint8_be, $data_length> data;
+    } else {
+        array<uint8_be, ...> data;
+    }
+}
+
+scheme SeekPoint {
+    uint64_be first_sample;
+    uint64_be offset;
+    uint16_be sample_count;
+}
+
+scheme Comment {
+    uint32_le length;
+    string_utf8<$length> text;
+}
+
+// Nothing tells how long a frame is. It ends after the last bit of its last subframe.
+scheme Frame(stream_bits) {
+    const bit15 sync = 0x7FFC;
+    bit1 has_sample_number;           // otherwise `number` counts frames
+    bit4 block_size_code;
+    bit4 sample_rate_code;
+    bit4 channel_code;
+    bit3 bits_code;
+    bit1 reserved;
+    CodedNumber number;
+    if (block_size_code == 6) {
+        uint8_be block_size_less_1;
+    } else if (block_size_code == 7) {
+        uint16_be block_size_less_1;
+    }
+    if (sample_rate_code == 12) {
+        uint8_be sample_rate;         // in kHz
+    } else if (sample_rate_code == 13) {
+        uint16_be sample_rate;        // in Hz
+    } else if (sample_rate_code == 14) {
+        uint16_be sample_rate;        // in 10 Hz
+    }
+    uint8_be header_crc;
+
+    let block_size = block_size_code == 1 ? 192
+        : block_size_code <= 5 ? 144 << block_size_code
+        : block_size_code <= 7 ? block_size_less_1 + 1
+        : 1 << block_size_code;
+    let bits = bits_code == 0 ? stream_bits
+        : bits_code == 1 ? 8
+        : bits_code == 2 ? 12
+        : bits_code == 7 ? 32
+        : bits_code * 4;
+    let channels = channel_code < 8 ? channel_code + 1 : 2;
+
+    array<Subframe(index(), $channel_code, $bits, $block_size), $channels> subframes;
+    uint16_be crc;
+}
+
+// Like a character in UTF-8, but with up to 7 bytes.
+scheme CodedNumber {
+    uint8_be first;
+    let _more = first < 0x80 ? 0 : first < 0xE0 ? 1 : first < 0xF0 ? 2 : first < 0xF8 ? 3
+        : first < 0xFC ? 4 : first < 0xFE ? 5 : 6;
+    array<NumberPart(index() + 1 - $_more, $first & (0x3F >> $_more)), $_more> parts;
+    let value = _more ? parts[_more - 1].value : first;
+}
+
+scheme NumberPart(unused, first) {
+    const bit2 marker = 2;
+    bit6 part;
+    let value = (previous(value, first) << 6) + part;
+}
+
+packed scheme Subframe(channel, channel_code, frame_bits, block_size) {
+    const bit1 zero = 0;
+    bit6 type;
+    bit1 has_wasted_bits;
+    if (has_wasted_bits) {
+        unary wasted_bits_less_1;
+    }
+    // The difference between two channels needs one more bit than the channels.
+    let _is_difference = channel_code == 9 ? channel == 0
+        : (channel_code == 8 || channel_code == 10) && channel == 1;
+    let bits = frame_bits + _is_difference - (has_wasted_bits ? wasted_bits_less_1 + 1 : 0);
+
+    if (type == 0) {
+        sbit<$bits> constant;
+    } else if (type == 1) {
+        array<sbit<$bits>, $block_size> samples;
+    } else if (type >= 8 && type <= 12) {
+        array<sbit<$bits>, $type - 8> first_samples;
+        Residual($block_size, $type - 8) residual;
+    } else if (type >= 32) {
+        array<sbit<$bits>, $type - 31> first_samples;
+        bit4 precision_less_1;
+        sbit<5> shift;
+        array<sbit<$precision_less_1 + 1>, $type - 31> coefficients;
+        Residual($block_size, $type - 31) residual;
+    }
+}
+
+// What is left of the samples after the prediction.
+packed scheme Residual(block_size, order) {
+    bit2 method;
+    bit4 partition_order;
+    array<Partition(index(), $method, $block_size >> $partition_order, $order), 1 << $partition_order> partitions;
+}
+
+packed scheme Partition(index, method, size, order) {
+    if (method == 0) {
+        bit4 parameter;
+    } else {
+        bit5 parameter;
+    }
+    // The first samples of the block are not in the first partition.
+    let _count = index == 0 ? size - order : size;
+    let _parameter = parameter;
+    if (_parameter == (method == 0 ? 15 : 31)) {
+        bit5 bits;
+        array<sbit<$bits>, $_count> samples;
+    } else {
+        array<rice<$_parameter>, $_count> samples;
+    }
+}

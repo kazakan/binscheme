@@ -1,0 +1,121 @@
+# Made with Python's sqlite3.
+scheme Sqlite
+
+[integers, text and a long row]
+53 51 4c 69 74 65 20 66 6f 72 6d 61 74 20 33 00 02 00 01 01 00 40 20 20 00 00 00 02 00 00 00 04
+00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 01
+00*35
+02 00 2e 9d 98 0d 00 00 00 01 01 d9 00 01 d9
+00*363
+25 01 06 17 0f 0f 01 3b 74 61 62 6c 65 74 74 02 43 52 45 41 54 45 20 54 41 42 4c 45 20 74 28 61
+2c 20 62 2c 20 63 29 0d 00 00 00 03 01 ab 00 01 d9 01 f1 01 ab
+00*413
+87 6f 02 05 08 8f 5d 10
+79*34
+00 00 00 03 0e ff ff ff ff ff ff ff ff ff 04 09 05 15 01 00 00 00 00 00 74 65 78 74 0d 01 04 01
+07 00 fb 3f f8 00 00 00 00 00 00 00 00 00 04
+79*508
+00 00 00 00
+79*458
+01 02
+00*48
+
+page_size = 512
+text_encoding = TextEncoding.UTF_8
+pages.pages = 4 elements
+pages.pages[0].content.type = PageType.TABLE_LEAF
+pages.pages[0].content.cells[0].cell.record.columns[0].text = hex 74 61 62 6c 65
+pages.pages[0].content.cells[0].cell.record.columns[1].text = hex 74
+pages.pages[0].content.cells[0].cell.record.columns[3].integer = 2
+pages.pages[0].content.cells[0].cell.record.columns[4].text = hex 43 52 45 41 54 45 20 54 41 42 4c 45 20 74 28 61 2c 20 62 2c 20 63 29
+pages.pages[1].content.cell_count = 3
+pages.pages[1].content.cells[0].cell.row_id = -1
+pages.pages[1].content.cells[0].cell.record.columns[0].integer = 1
+pages.pages[1].content.cells[0].cell.record.columns[1].integer = 1099511627776
+pages.pages[1].content.cells[0].cell.record.columns[2].text = hex 74 65 78 74
+pages.pages[1].content.cells[1].cell.row_id = 1
+pages.pages[1].content.cells[1].cell.record.columns[0].integer = -5
+pages.pages[1].content.cells[1].cell.record.columns[1].float = 1.5
+pages.pages[1].content.cells[1].cell.record.columns[2].is_null = 1
+pages.pages[1].content.cells[2].cell.record_size = 1007
+pages.pages[1].content.cells[2].cell.overflow_page = 3
+
+[inner pages, an index and a map of pointers]
+53 51 4c 69 74 65 20 66 6f 72 6d 61 74 20 33 00 02 00 01 01 00 40 20 20 00 00 00 03 00 00 00 08
+00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 04 00 00 00 00 00 00 00 04 00 00 00 01
+00*35
+03 00 2e 9d 98 0d 00 00 00 02 01 ae 00 01 df 01 ae
+00*318
+2f 02 06 17 0f 0f 01 4f 69 6e 64 65 78 69 74 04 43 52 45 41 54 45 20 49 4e 44 45 58 20 69 20 6f
+6e 20 74 28 6c 65 6e 67 74 68 28 61 29 2c 20 61 29 1f 01 06 17 0f 0f 01 2f 74 61 62 6c 65 74 74
+03 43 52 45 41 54 45 20 54 41 42 4c 45 20 74 28 61 29 01 00 00 00 00 01 00 00 00 00 05 00 00 00
+03 05 00 00 00 03 05 00 00 00 04 05 00 00 00 04
+00*482
+05 00 00 00 01 01 fb 00 00 00 00 05 01 fb 00 84 00 25
+00*19
+5d 05 03 81 40
+00*90
+5d 04 03 81 40
+00*90
+5d 03 03 81 40
+00*90
+5d 02 03 81 40
+00*90
+5d 01 03 81 40
+00*88
+06 05 02 00 00 00 01 01 9a 00 00 00 00 08 01 9a 00 79 00 17 00 00 00 00 00 61 05 01 81 40 01 5a
+00*90
+05 61 05 01 81 40 01 5a
+00*90
+04 61 05 01 81 40 01 5a
+00*90
+03 61 05 01 81 40 01 5a
+00*89
+07 61 05 01 81 40 01 5a
+00*90
+05 0d 00 00 00 03 00 e3 00 01 a1 01 42 00 e3
+00*213
+5d 08 03 81 40
+00*90
+5d 07 03 81 40
+00*90
+5d 06 03 81 40
+00*90
+0d 00 00 00 05 00 25 00 01 a1 01 42 00 e3 00 84 00 25
+00*19
+5d 05 03 81 40
+00*90
+5d 04 03 81 40
+00*90
+5d 03 03 81 40
+00*90
+5d 02 03 81 40
+00*90
+5d 01 03 81 40
+00*90
+0a 00 00 00 04 00 79 00 01 9f 01 3d 00 db 00 79 00 17 00 00 00 00 00 61 05 01 81 40 01 5a
+00*90
+05 61 05 01 81 40 01 5a
+00*90
+04 61 05 01 81 40 01 5a
+00*90
+03 61 05 01 81 40 01 5a
+00*90
+02 60 05 01 81 40 09 5a
+00*90
+0a 00 00 00 03 00 da 00 01 9e 01 3c 00 da
+00*204
+61 05 01 81 40 01 5a
+00*90
+08 61 05 01 81 40 01 5a
+00*90
+07 61 05 01 81 40 01 5a
+00*90
+06
+
+pages.pages = 8 elements
+largest_root = 4
+pages.pages[1].content.pointers = 102 elements
+pages.pages[1].content.pointers[0].type = 1
+pages.pages[2].content.type = PageType.TABLE_INTERIOR
+pages.pages[3].content.type = PageType.INDEX_INTERIOR

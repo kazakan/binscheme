@@ -1,0 +1,149 @@
+// SQLite database files, https://www.sqlite.org/fileformat2.html
+//
+// Every page is read by its number. What tables and indexes there are is in the rows of the
+// first page. Rows that are too long for their page go on in overflow pages; `local` has the
+// part in the page itself.
+
+scheme Sqlite {
+    const string_utf8<15> signature = "SQLite format 3";
+    const uint8_be signature_end = 0;
+    uint16_be page_size_code;
+    uint8_be write_version;
+    uint8_be read_version;
+    uint8_be reserved;                // bytes at the end of each page that are not used
+    uint8_be max_fraction;
+    uint8_be min_fraction;
+    uint8_be leaf_fraction;
+    uint32_be change_counter;
+    uint32_be page_count;
+    uint32_be first_free_page;
+    uint32_be free_page_count;
+    uint32_be schema_cookie;
+    uint32_be schema_format;
+    uint32_be cache_size;
+    uint32_be largest_root;           // not 0 if there are pages that map pointers
+    TextEncoding text_encoding;
+    uint32_be user_version;
+    uint32_be incremental_vacuum;
+    uint32_be application_id;
+    array<uint8_be, 20> unused;
+    uint32_be version_valid_for;
+    uint32_be version;
+
+    let page_size = page_size_code == 1 ? 65536 : page_size_code;
+    at (0) Pages($page_size, $page_size - $reserved, $page_count, $largest_root) pages;
+}
+
+enum TextEncoding : uint32_be {
+    NONE = 0,                         // in a database without tables
+    UTF_8 = 1,
+    UTF_16_LE = 2,
+    UTF_16_BE = 3,
+}
+
+scheme Pages(size, usable, count, has_maps) {
+    array<Page(index() + 1, $size, $usable, $has_maps), $count> pages;
+}
+
+scheme Page(number, size, usable, has_maps) {
+    // The pages 2, 2 + n, 2 + 2 * n and so on tell where the n - 1 pages after them are used.
+    let _is_map = has_maps && number >= 2 && (number - 2) % (usable / 5 + 1) == 0;
+    sized<PageContent($number, $usable, $_is_map), $size> content;
+}
+
+enum PageType : uint8_be {
+    INDEX_INTERIOR = 2,
+    TABLE_INTERIOR = 5,
+    INDEX_LEAF = 10,
+    TABLE_LEAF = 13,
+}
+
+scheme PageContent(number, usable, is_map) {
+    if (number == 1) {
+        array<uint8_be, 100> file_header;
+    }
+    if (is_map) {
+        array<PointerMapEntry, $usable / 5> pointers;
+    } else {
+        // Overflow pages and free pages start with the number of another page instead.
+        // Its highest byte is 0 in all but huge files.
+        PageType type;
+        if (type == PageType.INDEX_INTERIOR || type == PageType.TABLE_INTERIOR
+            || type == PageType.INDEX_LEAF || type == PageType.TABLE_LEAF) {
+            uint16_be first_free_block;
+            uint16_be cell_count;
+            uint16_be cells_start;
+            uint8_be free_fragments;
+            if (type == PageType.INDEX_INTERIOR || type == PageType.TABLE_INTERIOR) {
+                uint32_be last_child;
+            }
+            array<uint16_be, $cell_count> cell_offsets;
+            array<CellAt($cell_offsets[index()], $type, $usable), $cell_count> cells;
+        }
+    }
+    // What is not used, and the cells once more.
+    array<uint8_be, ...> rest;
+}
+
+scheme PointerMapEntry {
+    uint8_be type;
+    uint32_be parent;
+}
+
+scheme CellAt(offset, type, usable) {
+    at ($offset) Cell($type, $usable) cell;
+}
+
+scheme Cell(type, usable) {
+    if (type == PageType.INDEX_INTERIOR || type == PageType.TABLE_INTERIOR) {
+        uint32_be left_child;
+    }
+    if (type == PageType.TABLE_INTERIOR) {
+        int64_sqlite key;
+    } else {
+        uint64_sqlite record_size;
+        if (type == PageType.TABLE_LEAF) {
+            int64_sqlite row_id;
+        }
+        // How much of the record is in this page.
+        let _max = type == PageType.TABLE_LEAF ? usable - 35 : (usable - 12) * 64 / 255 - 23;
+        let _min = (usable - 12) * 32 / 255 - 23;
+        let _fitting = _min + (record_size - _min) % (usable - 4);
+        let local_size = record_size <= _max ? record_size : _fitting <= _max ? _fitting : _min;
+        if (local_size == record_size) {
+            sized<Record, $record_size> record;
+        } else {
+            array<uint8_be, $local_size> local;
+            uint32_be overflow_page;
+        }
+    }
+}
+
+// A row of a table, or an entry of an index.
+scheme Record {
+    uint64_sqlite header_size;        // includes this number
+    sized<ColumnTypes, $header_size - (end() - remaining())> header;
+    array<Column($header.types[index()]), count($header.types)> columns;
+}
+
+scheme ColumnTypes {
+    array<uint64_sqlite, ...> types;
+}
+
+scheme Column(type) {
+    if (type == 0) {
+        let is_null = 1;
+    } else if (type <= 6) {
+        let _bits = type < 5 ? type * 8 : type * 16 - 32;
+        sbit<$_bits> integer;
+    } else if (type == 7) {
+        float64_be float;
+    } else if (type == 8 || type == 9) {
+        let integer = type - 8;
+    } else if (type % 2 == 0) {
+        array<uint8_be, ($type - 12) / 2> blob;
+    } else {
+        // Text in the encoding of the database.
+        array<uint8_be, ($type - 13) / 2> text;
+    }
+}
