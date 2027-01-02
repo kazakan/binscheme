@@ -3,14 +3,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use binscheme_core::{load, ErrorKind};
+use binscheme::{load, ErrorKind};
 
 /// A directory of schema files that is removed at the end of the test.
 struct Files(PathBuf);
 
 impl Files {
     fn new(test: &str, files: &[(&str, &str)]) -> Self {
-        let name = format!("binscheme-core-{}-{test}", std::process::id());
+        let name = format!("binscheme-{}-{test}", std::process::id());
         let root = std::env::temp_dir().join(name);
         for (path, text) in files {
             let path = root.join(path);

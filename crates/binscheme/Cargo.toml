@@ -1,0 +1,15 @@
+[package]
+name = "binscheme"
+version.workspace = true
+edition = "2021"
+rust-version = "1.88"
+description = "Reads and writes binary data described by a schema in the binScheme language."
+license = "Apache-2.0"
+repository = "https://github.com/kazakan/binscheme"
+keywords = ["binary", "schema", "parser", "serialization", "protocol"]
+categories = ["encoding", "parser-implementations"]
+# The tests read files outside of the crate.
+exclude = ["tests/"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

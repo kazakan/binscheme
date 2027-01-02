@@ -1,6 +1,6 @@
 """The Python side of the Rust core: results, values, references and errors.
 
-The schema rules themselves are tested in crates/binscheme-core.
+The schema rules themselves are tested in crates/binscheme.
 """
 
 import pickle

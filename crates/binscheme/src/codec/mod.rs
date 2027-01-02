@@ -58,6 +58,7 @@ pub struct CodecError {
 }
 
 impl CodecError {
+    /// An error for a [`Builder`] or a [`Source`] to return. The codec adds the path.
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -213,6 +214,7 @@ impl Codec {
         })
     }
 
+    /// Changes the limits. See [`Limits`] for what they protect against.
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
         self
@@ -221,7 +223,7 @@ impl Codec {
     /// Sets parameters of the scheme. Fails for a name that is not a parameter.
     ///
     /// ```
-    /// use binscheme_core::{parse_str, Codec, Program};
+    /// use binscheme::{parse_str, Codec, Program};
     ///
     /// let schema = parse_str("scheme Image(w, h) { array<uint16_le, $w * $h> pixels; }")?;
     /// let codec = Codec::new(Program::new(&schema).into(), "Image").unwrap();
@@ -267,6 +269,7 @@ impl Codec {
         Ok(())
     }
 
+    /// The schema that the codec was made with.
     pub fn program(&self) -> &Program {
         &self.program
     }

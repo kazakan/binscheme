@@ -83,6 +83,7 @@ pub struct SchemaCollection {
     pub instances: NamedMap<Instance>,
 }
 
+/// A `scheme`: the layout of a piece of data.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scheme {
     pub name: String,
@@ -127,6 +128,7 @@ impl Body {
     }
 }
 
+/// A part of a [`Body`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     Field(Field),
@@ -136,6 +138,7 @@ pub enum Item {
     Endian(Endian),
 }
 
+/// A field of a scheme.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Field {
     pub name: String,
@@ -173,6 +176,7 @@ pub struct Conditional {
     pub branches: Vec<ConditionalBlock>,
 }
 
+/// One branch of a [`Conditional`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConditionalBlock {
     /// `None` for an `else` block.
@@ -188,6 +192,7 @@ pub struct Expression {
     pub right: Operand,
 }
 
+/// A value in an [`Expression`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Operand {
     Expression(Box<Expression>),
@@ -237,6 +242,7 @@ impl Function {
     }
 }
 
+/// The operator of an [`Expression`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum Operator {
@@ -364,6 +370,7 @@ pub struct ElementReference {
     pub member: Option<FieldReference>,
 }
 
+/// A reference to a member of an enum, such as `PacketType.LOGIN`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumMemberReference {
     pub enum_name: String,
@@ -376,6 +383,7 @@ impl EnumMemberReference {
     }
 }
 
+/// The byte order of a number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum Endian {
@@ -385,6 +393,7 @@ pub enum Endian {
     Dynamic,
 }
 
+/// An integer with a fixed number of bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IntegerType {
     pub bits: u8,
@@ -476,6 +485,7 @@ impl BaseType {
     }
 }
 
+/// How text is put into bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum Encoding {
@@ -512,6 +522,7 @@ pub enum Size {
     UntilZero,
 }
 
+/// The type of a field or of the elements of an array.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Type {
     Integer(IntegerType),
@@ -544,6 +555,7 @@ pub enum Type {
     },
 }
 
+/// An `enum`: names for the values of an integer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Enum {
     pub name: String,
@@ -551,12 +563,14 @@ pub struct Enum {
     pub values: NamedMap<EnumMember>,
 }
 
+/// A name for one value of an [`Enum`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumMember {
     pub name: String,
     pub value: i128,
 }
 
+/// Named values for the fields of a scheme, written in the schema.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Instance {
     pub name: String,
@@ -572,7 +586,8 @@ impl Instance {
     }
 }
 
-/// A default or instance value. It always fits the type of its field.
+/// A value of a field: in data, or in the schema as a default or in an instance. One from
+/// a schema always fits the type of its field.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Integer(i128),

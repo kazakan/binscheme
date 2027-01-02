@@ -9,6 +9,7 @@ pub(crate) struct Pos {
     pub column: u32,
 }
 
+/// What kind of problem an [`Error`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
     /// A file could not be read.
@@ -75,6 +76,7 @@ impl Error {
         self
     }
 
+    /// What kind of problem this is.
     pub fn kind(&self) -> ErrorKind {
         self.kind
     }

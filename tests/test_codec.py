@@ -1,4 +1,4 @@
-"""Codecs on Python objects. The binary format is tested in crates/binscheme-core."""
+"""Codecs on Python objects. The binary format is tested in crates/binscheme."""
 
 import copy
 import json

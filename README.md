@@ -47,13 +47,14 @@ codec.decode_columns(data + data, ['id'])  # {'id': [1, 1]}, from packets that f
 
 - [Language specification](https://github.com/kazakan/binscheme/blob/main/docs/spec.md): the syntax and binary format of `.binscheme` files.
 - [Python API](https://github.com/kazakan/binscheme/blob/main/docs/python-api.md): loading a schema, and reading and writing binary data from Python.
+- [Rust API](https://github.com/kazakan/binscheme/blob/main/crates/binscheme/README.md): using the core, the crate `binscheme`, in a Rust program without Python.
 
 ## Development
 
-The parser and the codec are a Rust crate, `crates/binscheme-core`. `crates/binscheme-py` connects it to the Python package in `python/binscheme_parser` with [PyO3](https://pyo3.rs). Building from source needs a [Rust toolchain](https://rustup.rs).
+The parser and the codec are a Rust crate, `crates/binscheme`. `crates/binscheme-py` connects it to the Python package in `python/binscheme_parser` with [PyO3](https://pyo3.rs). Building from source needs a [Rust toolchain](https://rustup.rs).
 
 ```bash
-cargo test -p binscheme-core
+cargo test -p binscheme
 pip install . pytest
 pytest
 ```

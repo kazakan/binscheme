@@ -1,7 +1,7 @@
 //! The rules of the specification, one accepted or rejected schema at a time.
 
-use binscheme_core::model::*;
-use binscheme_core::{parse_str, ErrorKind};
+use binscheme::model::*;
+use binscheme::{parse_str, ErrorKind};
 
 fn ok(source: &str) -> SchemaCollection {
     parse_str(source).unwrap_or_else(|e| panic!("{e}\n{source}"))
