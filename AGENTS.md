@@ -11,6 +11,20 @@ cargo test -p binscheme
 pip install . pytest && pytest
 ```
 
+## Fuzzing
+
+`fuzz` reads damaged data and changed schemas with the Rust core for as long as you let it, and checks that nothing crashes, hangs or uses up the memory, and that what is written can be read again. Run it on Linux or macOS after changes to the parser or the codec:
+
+```bash
+rustup toolchain install nightly --profile minimal
+cargo install --locked cargo-fuzz
+python fuzz/seeds.py  # the samples and schemas to start from
+cargo +nightly fuzz run formats -- -max_total_time=600 -timeout=5 -max_len=5000
+cargo +nightly fuzz run schemas -- -max_total_time=600 -timeout=5 -max_len=5000
+```
+
+When it finds something, `cargo +nightly fuzz run formats fuzz/artifacts/formats/crash-...` repeats it. Add a small test for it to `crates/binscheme/tests`, because the files in `fuzz/corpus` and `fuzz/artifacts` are not in the repository.
+
 ## Contracts
 
 Some functions say above their signature what they need and what they promise:
