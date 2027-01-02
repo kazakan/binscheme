@@ -1,0 +1,67 @@
+# Made with javac.
+scheme JavaClass
+
+[constants of two places]
+ca fe ba be 00 00 00 37 00 1a 0a 00 02 00 03 07 00 04 0c 00 05 00 06 01 00 10 6a 61 76 61 2f 6c
+61 6e 67 2f 4f 62 6a 65 63 74 01 00 06 3c 69 6e 69 74 3e 01 00 03 28 29 56 07 00 08 01 00 01 41
+01 00 01 4c 01 00 01 4a 01 00 0d 43 6f 6e 73 74 61 6e 74 56 61 6c 75 65 05 ff ff ff ff ff ff ff
+fe 01 00 01 44 06 3f f8 00 00 00 00 00 00 01 00 01 49 03 00 01 11 70 01 00 01 53 01 00 12 4c 6a
+61 76 61 2f 6c 61 6e 67 2f 53 74 72 69 6e 67 3b 08 00 16 01 00 05 c0 80 ea b0 80 01 00 04 43 6f
+64 65 01 00 01 66 01 00 04 28 49 29 49 00 20 00 07 00 02 00 00 00 04 00 18 00 09 00 0a 00 01 00
+0b 00 00 00 02 00 0c 00 18 00 0e 00 0e 00 01 00 0b 00 00 00 02 00 0f 00 18 00 11 00 11 00 01 00
+0b 00 00 00 02 00 12 00 18 00 13 00 14 00 01 00 0b 00 00 00 02 00 15 00 02 00 00 00 05 00 06 00
+01 00 17 00 00 00 11 00 01 00 01 00 00 00 05 2a b7 00 01 b1 00 00 00 00 00 00 00 18 00 19 00 01
+00 17 00 00 00 10 00 02 00 02 00 00 00 04 1b 04 60 ac 00 00 00 00 00 00
+
+major_version = 55
+constants = 25 elements
+constants[0].type = ConstantType.METHOD
+constants[1].type = ConstantType.CLASS
+constants[2].type = ConstantType.NAME_AND_TYPE
+constants[3].type = ConstantType.UTF8
+constants[3].text = hex 6a 61 76 61 2f 6c 61 6e 67 2f 4f 62 6a 65 63 74
+constants[4].type = ConstantType.UTF8
+constants[4].text = hex 3c 69 6e 69 74 3e
+constants[5].type = ConstantType.UTF8
+constants[5].text = hex 28 29 56
+constants[6].type = ConstantType.CLASS
+constants[7].type = ConstantType.UTF8
+constants[7].text = hex 41
+constants[8].type = ConstantType.UTF8
+constants[8].text = hex 4c
+constants[9].type = ConstantType.UTF8
+constants[9].text = hex 4a
+constants[10].type = ConstantType.UTF8
+constants[10].text = hex 43 6f 6e 73 74 61 6e 74 56 61 6c 75 65
+constants[11].type = ConstantType.LONG
+constants[11].long = -2
+constants[12] = {}
+constants[13].type = ConstantType.UTF8
+constants[13].text = hex 44
+constants[14].type = ConstantType.DOUBLE
+constants[14].double = 1.5
+constants[15] = {}
+constants[16].type = ConstantType.UTF8
+constants[16].text = hex 49
+constants[17].type = ConstantType.INTEGER
+constants[17].integer = 70000
+constants[18].type = ConstantType.UTF8
+constants[18].text = hex 53
+constants[19].type = ConstantType.UTF8
+constants[19].text = hex 4c 6a 61 76 61 2f 6c 61 6e 67 2f 53 74 72 69 6e 67 3b
+constants[20].type = ConstantType.STRING
+constants[21].type = ConstantType.UTF8
+constants[21].text = hex c0 80 ea b0 80
+constants[22].type = ConstantType.UTF8
+constants[22].text = hex 43 6f 64 65
+constants[23].type = ConstantType.UTF8
+constants[23].text = hex 66
+constants[24].type = ConstantType.UTF8
+constants[24].text = hex 28 49 29 49
+fields = 4 elements
+fields[0].name = 9
+methods = 2 elements
+methods[1].name = 24
+methods[1].descriptor = 25
+methods[1].attributes[0].name = 23
+attributes = 0 elements

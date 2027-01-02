@@ -94,12 +94,12 @@ udp.decode_columns(data + data, ['source_port'])  # {'source_port': [5000, 5000]
 
 ## More formats
 
-[examples/formats](https://github.com/kazakan/binscheme/tree/main/examples/formats) has schemas of 26 formats that you can use or start from. The tests check them with sample data.
+[examples/formats](https://github.com/kazakan/binscheme/tree/main/examples/formats) has schemas of 29 formats that you can use or start from. The tests check them with sample data.
 
-- **Images and media:** PNG, GIF, JPEG, TIFF, WAV, MP4, Ogg, TrueType
-- **Archives and programs:** ZIP, GZIP, TAR, ELF, WebAssembly
+- **Images and media:** PNG, GIF, JPEG, TIFF, WAV, FLAC, MP4, Ogg, TrueType
+- **Archives and programs:** ZIP, GZIP, TAR, ELF, WebAssembly, Java class files
 - **Network:** Ethernet with IPv4, IPv6, TCP and UDP, DNS, TLS, HTTP/2, QUIC, WebSocket, MQTT, CoAP, RTP
-- **Data:** Protocol Buffers, MessagePack, CBOR, ASN.1 DER
+- **Data:** SQLite, Protocol Buffers, MessagePack, CBOR, ASN.1 DER
 
 ## Documentation
 

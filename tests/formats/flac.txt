@@ -1,0 +1,50 @@
+# The first is made with libFLAC. The second is made by hand to have wasted bits, both methods
+# of partitions and an escaped one, and FFmpeg reads the same sound from it.
+scheme Flac
+
+[libFLAC]
+66 4c 61 43 00 00 00 22 10 00 10 00 00 00 59 00 00 59 01 f4 02 f0 00 00 00 c8 00 50 75 e8 04 9d
+b3 72 8d 80 49 8a f1 1f c2 7c 84 00 00 28 20 00 00 00 72 65 66 65 72 65 6e 63 65 20 6c 69 62 46
+4c 41 43 20 31 2e 34 2e 33 20 32 30 32 33 30 36 32 33 00 00 00 00 ff f8 64 88 00 c7 b3 15 20 00
+00 28 61 ff ff fc 3f ff ff e1 ff ff ff 50 00 00 16 80 00 00 ba 08 20 82 08 20 82 08 20 82 08 20
+82 08 20 82 08 20 0f ff ff f8 7f ff ff d4 00 00 05 a0 00 00 2e 82 08 20 82 08 20 82 08 20 82 08
+20 82 08 20 82 08 03 ff ff fe 01 ff f9 0a df
+
+info.sample_rate = 8000
+info.channels_less_1 = 1
+info.bits_less_1 = 15
+info.sample_count = 200
+info.md5 = hex 00 50 75 e8 04 9d b3 72 8d 80 49 8a f1 1f c2 7c
+metadata[0].type = 4
+frames = 1 elements
+frames[0].block_size = 200
+frames[0].channels = 2
+frames[0].crc = 2783
+
+[by hand]
+66 4c 61 43 80 00 00 22 00 10 00 10 00 00 00 00 00 00 0a c4 42 f0 00 00 00 10 2f db ac 87 a3 fe
+57 e3 6e ac 45 8f 0b c0 ea 57 ff f8 60 10 00 0f 65 03 20 01 00 10 01 3f fa 00 00 00 80 07 ff e0
+05 00 30 02 00 13 ff 60 06 01 93 e7 02 40 00 a8 8b 44 d2 6f 8d ff ff e8 8d a4
+
+is_last = 1
+info.sample_rate = 44100
+info.sample_count = 16
+info.md5 = hex 2f db ac 87 a3 fe 57 e3 6e ac 45 8f 0b c0 ea 57
+frames = 1 elements
+frames[0].number.value = 0
+frames[0].block_size = 16
+frames[0].bits = 16
+frames[0].subframes[0].wasted_bits_less_1 = 2
+frames[0].subframes[0].bits = 13
+frames[0].subframes[0].samples[3] = -3
+frames[0].subframes[0].samples[15] = -200
+frames[0].subframes[1].first_samples[0] = 5
+frames[0].subframes[1].residual.method = 1
+frames[0].subframes[1].residual.partitions = 2 elements
+frames[0].subframes[1].residual.partitions[0].parameter = 2
+frames[0].subframes[1].residual.partitions[0].samples = 7 elements
+frames[0].subframes[1].residual.partitions[0].samples[6] = 1
+frames[0].subframes[1].residual.partitions[1].bits = 3
+frames[0].subframes[1].residual.partitions[1].samples[0] = 3
+frames[0].subframes[1].residual.partitions[1].samples[7] = 2
+frames[0].crc = 36260

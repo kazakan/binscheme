@@ -34,3 +34,11 @@ indefinite[2].indefinite = 3 elements
 
 indefinite[0].text = "strea"
 indefinite[1].text = "ming"
+
+[floats of 16 bits]
+83 f9 3e 00 f9 c4 00 f9 7b ff
+
+items = 3 elements
+items[0].float16 = 1.5
+items[1].float16 = -4.0
+items[2].float16 = 65504.0

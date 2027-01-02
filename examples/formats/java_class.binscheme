@@ -1,0 +1,124 @@
+// Class files of the Java virtual machine, chapter 4 of its specification.
+
+scheme JavaClass {
+    const uint32_be magic = 0xCAFEBABE;
+    uint16_be minor_version;
+    uint16_be major_version;
+    uint16_be constant_count;         // the highest number of a constant, plus 1
+    array<Constant, $constant_count - 1> constants;  // the constant with the number n is constants[n - 1]
+    uint16_be access;
+    uint16_be this_class;
+    uint16_be super_class;
+    uint16_be interface_count;
+    array<uint16_be, $interface_count> interfaces;
+    uint16_be field_count;
+    array<Member, $field_count> fields;
+    uint16_be method_count;
+    array<Member, $method_count> methods;
+    uint16_be attribute_count;
+    array<Attribute, $attribute_count> attributes;
+}
+
+enum ConstantType : uint8_be {
+    UTF8 = 1,
+    INTEGER = 3,
+    FLOAT = 4,
+    LONG = 5,
+    DOUBLE = 6,
+    CLASS = 7,
+    STRING = 8,
+    FIELD = 9,
+    METHOD = 10,
+    INTERFACE_METHOD = 11,
+    NAME_AND_TYPE = 12,
+    METHOD_HANDLE = 15,
+    METHOD_TYPE = 16,
+    DYNAMIC = 17,
+    INVOKE_DYNAMIC = 18,
+    MODULE = 19,
+    PACKAGE = 20,
+}
+
+scheme Constant {
+    // Long and double constants take two numbers. The second one has no data.
+    let _is_second = previous(_is_wide, 0);
+    if (_is_second == 0) {
+        ConstantType type;
+        if (type == ConstantType.UTF8) {
+            uint16_be length;
+            array<uint8_be, $length> text;  // UTF-8, but with other forms of some characters
+        } else if (type == ConstantType.INTEGER) {
+            int32_be integer;
+        } else if (type == ConstantType.FLOAT) {
+            float32_be float;
+        } else if (type == ConstantType.LONG) {
+            int64_be long;
+        } else if (type == ConstantType.DOUBLE) {
+            float64_be double;
+        } else if (type == ConstantType.CLASS || type == ConstantType.MODULE || type == ConstantType.PACKAGE) {
+            uint16_be name;
+        } else if (type == ConstantType.STRING) {
+            uint16_be string;
+        } else if (type == ConstantType.FIELD || type == ConstantType.METHOD || type == ConstantType.INTERFACE_METHOD) {
+            uint16_be class;
+            uint16_be name_and_type;
+        } else if (type == ConstantType.NAME_AND_TYPE) {
+            uint16_be name;
+            uint16_be descriptor;
+        } else if (type == ConstantType.METHOD_HANDLE) {
+            uint8_be kind;
+            uint16_be reference;
+        } else if (type == ConstantType.METHOD_TYPE) {
+            uint16_be descriptor;
+        } else if (type == ConstantType.DYNAMIC || type == ConstantType.INVOKE_DYNAMIC) {
+            uint16_be bootstrap_method;
+            uint16_be name_and_type;
+        }
+    }
+    let _is_wide = _is_second ? 0 : type == ConstantType.LONG || type == ConstantType.DOUBLE;
+}
+
+// A field or a method.
+scheme Member {
+    uint16_be access;
+    uint16_be name;
+    uint16_be descriptor;
+    uint16_be attribute_count;
+    array<Attribute, $attribute_count> attributes;
+}
+
+// What is in an attribute depends on the text of its name, which a schema cannot compare.
+// The schemes below are for the bytes of the attributes with these names.
+scheme Attribute {
+    uint16_be name;
+    uint32_be length;
+    array<uint8_be, $length> data;
+}
+
+scheme Code {
+    uint16_be max_stack;
+    uint16_be max_locals;
+    uint32_be length;
+    array<uint8_be, $length> code;
+    uint16_be handler_count;
+    array<ExceptionHandler, $handler_count> handlers;
+    uint16_be attribute_count;
+    array<Attribute, $attribute_count> attributes;
+}
+
+scheme ExceptionHandler {
+    uint16_be start;
+    uint16_be end;
+    uint16_be handler;
+    uint16_be type;
+}
+
+scheme LineNumberTable {
+    uint16_be line_count;
+    array<LineNumber, $line_count> lines;
+}
+
+scheme LineNumber {
+    uint16_be start;
+    uint16_be line;
+}

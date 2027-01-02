@@ -7,7 +7,7 @@ scheme Cbor {
         if (info == 24) {
             uint8_be simple;
         } else if (info == 25) {
-            uint16_be float16_bits;  // the language has no 16-bit floats
+            float16_be float16;
         } else if (info == 26) {
             float32_be float32;
         } else if (info == 27) {

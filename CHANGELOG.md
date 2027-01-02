@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Schemas of FLAC, SQLite and Java class files in `examples/formats`. The entries below are
+  what they needed.
+- Spec: numbers in streams of bits: `bit<$width>` and `sbit<$width>`, whose width is in the
+  data, `unary` and Rice codes (`rice<$parameter>`).
+- Spec: `packed scheme`, whose bit fields continue across its borders, its conditional
+  blocks and the elements of an array instead of starting at a full byte.
+- Spec: `previous(NAME, FIRST)` in a calculated variable is a value of the array element
+  before, such as a total up to there.
+- Spec: `count($ITEMS)` is the number of elements of an array.
+- Spec: integers of variable length with the highest bits first: `uint32_vlq`, as in MIDI
+  files, and `uint64_sqlite` and `int64_sqlite`.
+- Spec: floats of 16 bits, `float16_be`, `float16_le` and `float16_dyn`.
+- `SizedBitType`, `UnaryType` and `RiceType` in `binscheme_parser.data_structures`, and
+  `Scheme.packed`.
 - `max_gap_bytes` of `SchemaCollection.codec()`, in Rust `Limits::max_gap_bytes`, sets how
   many bytes that belong to no field can be written. Rust programs that list all fields of
   `Limits` have to add it, or `..Limits::default()`.
@@ -20,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Spec: `unary`, `float16` and the other types above are built in, so a scheme or an enum
+  can no longer have one of these names.
+- The Rust enums `Type`, `VarintEncoding` and `Operand` have new variants, and `Scheme` has
+  the new field `packed`.
 - Spec: the gaps before fields at offsets (`at`) can take 16 MiB in total when writing,
   unless the caller sets another limit.
 - An error for a size that does not fit says when missing fields could not be computed.
