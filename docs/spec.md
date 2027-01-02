@@ -321,14 +321,7 @@ A string with `until 0` ends at the first zero code unit, which is not part of t
 #### 4.3.4. Sizes
 A size is an integer, a field reference, or a calculation with them. `$FIELD_REF` names an integer field that is serialized before the field using it, or a parameter of the scheme (see 4.7). To reach a field of a nested scheme, separate the names with `.`, as in `$header.length`.
 
-The operators are `+`, `-`, `*`, `/`, `%`, `<<`, `>>`, `&`, `^` and `|`, with the precedence in 4.4, and parentheses. `/` rounds towards zero. A negative size or offset, a division by zero and a result outside of -2^127 to 2^127 - 1 are errors.
-
-The last five work on the bits of a number:
-
-*   `a & b`, `a ^ b` and `a | b` combine the bits of two numbers: and, exclusive or, or.
-*   `a << b` is `a` times 2^`b`. `a >> b` is `a` divided by 2^`b`, rounded down. A negative `b` is an error.
-
-Numbers have no fixed width. A negative number acts as if its two's complement had endless `1` bits in front, so `-1 & 0xFF` is `255` and `-1 >> 4` is `-1`. There is no operator that inverts all bits, because its result would depend on a width. `$x ^ 0xFFFF` inverts the lowest 16 bits.
+Calculations are described in 4.8. A size can use the operators that calculate, but not those that compare, and no enum members. A negative size or offset is an error.
 
 ```
 scheme Frame {
@@ -388,41 +381,9 @@ The bytes are a region of their own: what is inside cannot read past its end, an
 
 You can conditionally include fields based on the value of a previously defined field using `if`/`else if`/`else` blocks. This is useful for defining variant data structures like network packets.
 
-**Operators:** `&&`, `||`, `==`, `!=`, `>`, `>=`, `<`, `<=`, `|`, `^`, `&`, `<<`, `>>`, `+`, `-`, `*`, `/`, `%`
-
-From the tightest to the loosest:
-
-1.  `( )`
-2.  `*`, `/`, `%`
-3.  `+`, `-`
-4.  `<<`, `>>`
-5.  `&`
-6.  `^`
-7.  `|`
-8.  `>`, `>=`, `<`, `<=`
-9.  `==`, `!=`
-10. `&&`
-11. `||`
-
-This is the precedence of C, except that `&`, `^` and `|` bind tighter than comparisons, as in Python and Rust. `flags & 4 == 4` means `(flags & 4) == 4`.
-
-The operators that calculate work as in 4.3.4.
-
-```
-scheme Options {
-    uint8_be flags;
-    if (flags & 0x80) { uint32_be id; }         // the highest bit is set
-    if (flags & 0x03 == 2) { uint16_be size; }  // the value of the lowest two bits
-};
-```
-
-Operators of the same precedence group from left to right. For example, `a == 1 || a == 2 && b == 3` means `a == 1 || (a == 2 && b == 3)`.
-
-A value is true when it is not `0`. A condition, and each side of `&&` and `||`, may therefore be a single field: `if (flag)` means `if (flag != 0)`. A comparison gives `1` when it holds and `0` when it does not.
+A condition is an expression, which is described in 4.8. It is true when its value is not `0`.
 
 An `else if` or `else` belongs to the `if` chain immediately before it, with no field in between. An `else` without such an `if` is an error. Each new `if` starts a new, independent chain. Conditional blocks may be nested, and fields may follow a conditional block.
-
-Integers are compared by their mathematical value, whatever their types. There is no C-style conversion between signed and unsigned: an `int64_be` field holding `-1` is less than every `uint64_be` value.
 
 A condition may refer only to fields serialized before it and to parameters of the scheme (see 4.7). Fields of nested schemes and enum members are both written with `.`; the name before the first `.` is looked up as a field first, then as an enum.
 
@@ -525,6 +486,50 @@ A field whose type is such a scheme gives a value for each parameter, in the sam
 To read or write a scheme with parameters on its own, the caller gives their values.
 
 When writing, a field is not computed from its use as an argument.
+
+### 4.8. Expressions and Operator Precedence
+
+Conditions, sizes, offsets and arguments share these operators. The table goes from the operators that bind the tightest to those that bind the loosest. Parentheses come before all of them.
+
+| Precedence | Operators | Meaning |
+| --- | --- | --- |
+| 1 | `*` `/` `%` | multiply, divide, remainder |
+| 2 | `+` `-` | add, subtract |
+| 3 | `<<` `>>` | shift |
+| 4 | `&` | bitwise and |
+| 5 | `^` | bitwise exclusive or |
+| 6 | `\|` | bitwise or |
+| 7 | `>` `>=` `<` `<=` | compare |
+| 8 | `==` `!=` | equal, not equal |
+| 9 | `&&` | logical and |
+| 10 | `\|\|` | logical or |
+
+Conditions can use all of them. Sizes, offsets and arguments can use those that calculate, which are 1 to 6.
+
+This is the precedence of C, except that `&`, `^` and `|` bind tighter than comparisons, as in Python and Rust. `flags & 4 == 4` means `(flags & 4) == 4`.
+
+Operators of the same precedence group from left to right. For example, `a == 1 || a == 2 && b == 3` means `a == 1 || (a == 2 && b == 3)`.
+
+```
+scheme Options {
+    uint8_be flags;
+    if (flags & 0x80) { uint32_be id; }         // the highest bit is set
+    if (flags & 0x03 == 2) { uint16_be size; }  // the value of the lowest two bits
+};
+```
+
+**Calculating:** `/` rounds towards zero. A division by zero and a result outside of -2^127 to 2^127 - 1 are errors.
+
+**Bits:** `<<`, `>>`, `&`, `^` and `|` work on the bits of a number:
+
+*   `a & b`, `a ^ b` and `a | b` combine the bits of two numbers: and, exclusive or, or.
+*   `a << b` is `a` times 2^`b`. `a >> b` is `a` divided by 2^`b`, rounded down. A negative `b` is an error.
+
+Numbers have no fixed width. A negative number acts as if its two's complement had endless `1` bits in front, so `-1 & 0xFF` is `255` and `-1 >> 4` is `-1`. There is no operator that inverts all bits, because its result would depend on a width. `$x ^ 0xFFFF` inverts the lowest 16 bits.
+
+**Comparing:** Integers are compared by their mathematical value, whatever their types. There is no C-style conversion between signed and unsigned: an `int64_be` field holding `-1` is less than every `uint64_be` value.
+
+**Logic:** A value is true when it is not `0`. A condition, and each side of `&&` and `||`, may therefore be a single field: `if (flag)` means `if (flag != 0)`. A comparison gives `1` when it holds and `0` when it does not.
 
 ## 5. Data Instance Definition
 
