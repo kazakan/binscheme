@@ -47,6 +47,7 @@ codec.decode_columns(data + data, ['id'])  # {'id': [1, 1]}, from packets that f
 
 - [Language specification](https://github.com/kazakan/binscheme/blob/main/docs/spec.md): the syntax and binary format of `.binscheme` files.
 - [Python API](https://github.com/kazakan/binscheme/blob/main/docs/python-api.md): loading a schema, and reading and writing binary data from Python.
+- [Examples](https://github.com/kazakan/binscheme/tree/main/examples/formats): schemas of 26 formats, such as PNG, ZIP, Ethernet, TLS and Protocol Buffers, which the tests check with sample data.
 - [Rust API](https://github.com/kazakan/binscheme/blob/main/crates/binscheme/README.md): using the core, the crate `binscheme`, in a Rust program without Python.
 
 ## Development

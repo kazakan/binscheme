@@ -1,0 +1,69 @@
+// MessagePack values.
+
+scheme MessagePack {
+    uint8_be type;
+    // Small numbers, null, false and true have nothing after the type.
+    if (type >= 0x80 && type <= 0x8F) {
+        array<Pair, $type & 0x0F> small_map;
+    } else if (type >= 0x90 && type <= 0x9F) {
+        array<MessagePack, $type & 0x0F> small_array;
+    } else if (type >= 0xA0 && type <= 0xBF) {
+        string_utf8<$type & 0x1F> small_text;
+    } else if (type == 0xC4 || type == 0xC5 || type == 0xC6) {
+        Length($type - 0xC4) binary_length;
+        array<uint8_be, $binary_length.value> binary;
+    } else if (type == 0xC7 || type == 0xC8 || type == 0xC9) {
+        Length($type - 0xC7) extension_length;
+        int8_be extension_type;
+        array<uint8_be, $extension_length.value> extension;
+    } else if (type == 0xCA) {
+        float32_be float32;
+    } else if (type == 0xCB) {
+        float64_be float64;
+    } else if (type == 0xCC) {
+        uint8_be uint8;
+    } else if (type == 0xCD) {
+        uint16_be uint16;
+    } else if (type == 0xCE) {
+        uint32_be uint32;
+    } else if (type == 0xCF) {
+        uint64_be uint64;
+    } else if (type == 0xD0) {
+        int8_be int8;
+    } else if (type == 0xD1) {
+        int16_be int16;
+    } else if (type == 0xD2) {
+        int32_be int32;
+    } else if (type == 0xD3) {
+        int64_be int64;
+    } else if (type >= 0xD4 && type <= 0xD8) {
+        int8_be fixed_extension_type;
+        array<uint8_be, 1 << $type - 0xD4> fixed_extension;
+    } else if (type == 0xD9 || type == 0xDA || type == 0xDB) {
+        Length($type - 0xD9) text_length;
+        string_utf8<$text_length.value> text;
+    } else if (type == 0xDC || type == 0xDD) {
+        Length($type - 0xDB) array_length;
+        array<MessagePack, $array_length.value> array;
+    } else if (type == 0xDE || type == 0xDF) {
+        Length($type - 0xDD) map_length;
+        array<Pair, $map_length.value> map;
+    }
+}
+
+// 1, 2 or 4 bytes for the size 0, 1 or 2
+scheme Length(size) {
+    if (size == 0) {
+        uint8_be length8;
+    } else if (size == 1) {
+        uint16_be length16;
+    } else {
+        uint32_be length32;
+    }
+    let value = size == 0 ? length8 : size == 1 ? length16 : length32;
+}
+
+scheme Pair {
+    MessagePack key;
+    MessagePack value;
+}

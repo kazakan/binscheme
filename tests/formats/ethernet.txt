@@ -1,0 +1,83 @@
+# Made with Scapy.
+scheme Ethernet
+
+[ARP request, filled up to 60 bytes]
+02 00 00 00 00 01 02 00 00 00 00 02 08 06 00 01 08 00 06 04 00 01 02 00 00 00 00 02 c0 00 02 01
+00 00 00 00 00 00 c0 00 02 02
+00*18
+
+type = EtherType.ARP
+source = hex 02 00 00 00 00 02
+arp.operation = 1
+arp.protocol = EtherType.IPV4
+arp.target_protocol = hex c0 00 02 02
+rest = hex 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+
+[TCP over IPv4 with options]
+02 00 00 00 00 01 02 00 00 00 00 02 08 00 45 00 00 3c 00 07 40 00 40 06 b6 b1 c0 00 02 01 c0 00
+02 02 c3 50 01 bb 00 00 03 e8 00 00 00 00 a0 02 20 00 db 05 00 00 02 04 05 b4 04 02 08 0a 00 00
+00 01 00 00 00 02 01 03 03 07
+
+ipv4.header_words = 5
+ipv4.dont_fragment = 1
+ipv4.identification = 7
+ipv4.source = hex c0 00 02 01
+ipv4.checksum = 46769
+ipv4.protocol = Protocol.TCP
+ipv4.body.tcp.destination_port = 443
+ipv4.body.tcp.sequence = 1000
+ipv4.body.tcp.syn = 1
+ipv4.body.tcp.ack = 0
+ipv4.body.tcp.checksum = 56069
+ipv4.body.tcp.options = 5 elements
+ipv4.body.tcp.options[0].body.maximum_segment_size = 1460
+ipv4.body.tcp.options[2].body.echo = 2
+ipv4.body.tcp.options[3].kind = 1
+ipv4.body.tcp.options[4].body.window_shift = 7
+
+[UDP over IPv4 with IP options and a VLAN]
+02 00 00 00 00 01 02 00 00 00 00 02 81 00 60 07 08 00 47 00 00 27 00 01 00 00 40 11 df f7 c0 00
+02 01 c0 00 02 02 07 07 04 c0 00 02 09 01 00 05 00 06 00 0b b7 66 61 62 63
+
+type = EtherType.VLAN
+vlan = 7
+priority = 3
+inner_type = EtherType.IPV4
+ipv4.header_words = 7
+ipv4.options[0].type = 7
+ipv4.options[1].type = 1
+ipv4.body.udp.length = 11
+ipv4.body.udp.payload = hex 61 62 63
+
+[second fragment over IPv4]
+02 00 00 00 00 01 02 00 00 00 00 02 08 00 45 00 00 1c 00 09 00 02 40 11 f6 c2 c0 00 02 01 c0 00
+02 02 78 78 78 78 78 78 78 78
+
+ipv4.more_fragments = 0
+ipv4.fragment_offset = 2
+ipv4.body.fragment = hex 78 78 78 78 78 78 78 78
+
+[ICMPv6 over IPv6 with a hop-by-hop header]
+02 00 00 00 00 01 02 00 00 00 00 02 86 dd 60 00 00 05 00 14 00 40 20 01 0d b8 00 00 00 00 00 00
+00 00 00 00 00 01 20 01 0d b8 00 00 00 00 00 00 00 00 00 00 00 02 3a 00 01 04 00 00 00 00 80 00
+45 6c 00 03 00 04 70 69 6e 67
+
+type = EtherType.IPV6
+ipv6.flow_label = 5
+ipv6.next_header = Protocol.HOP_BY_HOP
+ipv6.source = hex 20 01 0d b8 00 00 00 00 00 00 00 00 00 00 00 01
+ipv6.body.extension_length = 0
+ipv6.body.next_header = Protocol.ICMPV6
+ipv6.body.next.icmp.type = 128
+ipv6.body.next.icmp.sequence = 4
+ipv6.body.next.icmp.data = hex 70 69 6e 67
+
+[fragment over IPv6]
+02 00 00 00 00 01 02 00 00 00 00 02 86 dd 60 00 00 00 00 13 2c 40 20 01 0d b8 00 00 00 00 00 00
+00 00 00 00 00 01 20 01 0d b8 00 00 00 00 00 00 00 00 00 00 00 02 11 00 00 01 00 00 00 4d 00 05
+00 06 00 0b df f5 61 62 63
+
+ipv6.body.identification = 77
+ipv6.body.more_fragments = 1
+ipv6.body.content.udp.destination_port = 6
+ipv6.body.content.udp.payload = hex 61 62 63

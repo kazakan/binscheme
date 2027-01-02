@@ -1,0 +1,31 @@
+// TAR archives (POSIX ustar). Numbers are text with octal digits.
+
+scheme Tar {
+    array<Member, ...> members;  // at least two empty ones at the end
+}
+
+scheme Member {
+    string_utf8<100> name;
+    string_utf8<8> mode_text;
+    string_utf8<8> user_id_text;
+    string_utf8<8> group_id_text;
+    string_utf8<12> size_text;
+    string_utf8<12> time_text;
+    array<uint8_be, 8> checksum_text;
+    uint8_be type;
+    string_utf8<100> link;
+    string_utf8<6> magic;
+    array<uint8_be, 2> version;
+    string_utf8<32> user;
+    string_utf8<32> group;
+    string_utf8<8> device_major;
+    string_utf8<8> device_minor;
+    string_utf8<155> prefix;
+    array<uint8_be, 12> unused;
+
+    let mode = number(mode_text, 8);
+    let size = number(size_text, 8);
+    let time = number(time_text, 8);
+    array<uint8_be, $size> data;
+    array<uint8_be, (512 - $size % 512) % 512> padding;
+}

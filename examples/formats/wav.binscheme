@@ -1,0 +1,40 @@
+// WAV sound, a RIFF file.
+
+enum ChunkType : uint32_be {
+    FORMAT = 0x666D7420,  // "fmt "
+    DATA = 0x64617461,    // "data"
+}
+
+scheme Wav {
+    const uint32_be riff = 0x52494646;
+    uint32_le length;
+    sized<Wave, $length> wave;
+}
+
+scheme Wave {
+    const uint32_be type = 0x57415645;
+    array<Chunk, ...> chunks;
+}
+
+scheme Chunk {
+    ChunkType type;
+    uint32_le length;
+    sized<ChunkBody($type), $length> body;
+    if (length % 2 && remaining() > 0) {
+        uint8_be padding;  // some programs leave it out at the end
+    }
+}
+
+scheme ChunkBody(type) {
+    if (type == ChunkType.FORMAT) {
+        uint16_le format;  // 1 is PCM
+        uint16_le channels;
+        uint32_le sample_rate;
+        uint32_le byte_rate;
+        uint16_le block_size;
+        uint16_le bits_per_sample;
+        array<uint8_be, ...> extra;
+    } else {
+        array<uint8_be, ...> data;
+    }
+}

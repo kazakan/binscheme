@@ -1,0 +1,26 @@
+# Made with Scapy.
+scheme Mqtt
+
+[packets that follow each other]
+10 1c 00 04 4d 51 54 54 04 cc 00 3c 00 02 63 31 00 01 77 00 03 62 79 65 00 01 75 00 01 70 20 02
+00 00 32 cf 01 00 03 61 2f 62 00 03
+76*200
+30 0a 00 06 ec 98 a8 eb 8f 84 32 31 82 0c 00 04 00 01 78 01 00 03 79 2f 23 00 e0 00
+
+packets = 6 elements
+packets[0].body.connect.protocol.text = "MQTT"
+packets[0].body.connect.keep_alive = 60
+packets[0].body.connect.client.text = "c1"
+packets[0].body.connect.will_topic.text = "w"
+packets[0].body.connect.will_message = hex 62 79 65
+packets[0].body.connect.user.text = "u"
+packets[0].body.connect.password = hex 70
+packets[1].body.return_code = 0
+packets[2].length = 207
+packets[2].body.packet_id = 3
+packets[2].body.message = 200 elements
+packets[3].body.topic.text = "온도"
+packets[3].body.message = hex 32 31
+packets[4].body.subscriptions[1].topic.text = "y/#"
+packets[5].type = 14
+packets[5].length = 0

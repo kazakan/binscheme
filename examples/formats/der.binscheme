@@ -1,0 +1,43 @@
+// ASN.1 values in DER, such as X.509 certificates and keys. ITU-T X.690.
+
+scheme DerItem {
+    bit2 class;
+    bit1 constructed;
+    bit5 tag;
+    if (tag == 31) {
+        array<TagByte, until (more == 0)> long_tag;
+    }
+    DerLength length;
+    sized<DerBody($constructed), $length.value> body;
+}
+
+scheme TagByte {
+    bit1 more;
+    bit7 bits;
+}
+
+scheme DerLength {
+    uint8_be first;
+    if (first == 0x81) {
+        uint8_be length8;
+    } else if (first == 0x82) {
+        uint16_be length16;
+    } else if (first == 0x83) {
+        uint24_be length24;
+    } else if (first == 0x84) {
+        uint32_be length32;
+    }
+    let value = first < 0x80 ? first
+              : first == 0x81 ? length8
+              : first == 0x82 ? length16
+              : first == 0x83 ? length24
+              : length32;
+}
+
+scheme DerBody(constructed) {
+    if (constructed) {
+        array<DerItem, ...> items;
+    } else {
+        array<uint8_be, ...> bytes;
+    }
+}

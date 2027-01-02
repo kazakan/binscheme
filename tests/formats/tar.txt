@@ -1,0 +1,49 @@
+# Made with Python's tarfile.
+scheme Tar
+
+[two files and a directory]
+68 65 6c 6c 6f 2e 74 78 74
+00*91
+30 30 30 30 36 34 34 00 30 30 30 31 37 35 30 00 30 30 30 30 30 30 30 00 30 30 30 30 30 30 30 30
+30 30 35 00 31 35 33 31 36 30 36 34 30 36 30 00 30 31 30 35 36 30 00 20 30
+00*100
+75 73 74 61 72 00 30 30 75 73 65 72
+00*243
+68 65 6c 6c 6f
+00*507
+64 69 72 2f
+00*96
+30 30 30 30 37 35 35 00 30 30 30 30 30 30 30 00 30 30 30 30 30 30 30 00 30 30 30 30 30 30 30 30
+30 30 30 00 31 35 33 31 36 30 36 34 30 36 30 00 30 30 37 34 36 32 00 20 35
+00*100
+75 73 74 61 72 00 30 30 75 73 65 72
+00*243
+6e*60
+00*40
+30 30 30 30 36 34 34 00 30 30 30 30 30 30 30 00 30 30 30 30 30 30 30 00 30 30 30 30 30 30 30 31
+30 30 30 00 31 35 33 31 36 30 36 34 30 36 30 00 30 34 37 33 34 35 00 20 30
+00*100
+75 73 74 61 72 00 30 30 75 73 65 72
+00*76
+70*90
+00*77
+78*512
+00*1024
+
+members = 5 elements
+members[0].name = "hello.txt"
+members[0].mode = 420
+members[0].size = 5
+members[0].time = 1798858800
+members[0].user = "user"
+members[0].magic = "ustar"
+members[0].data = hex 68 65 6c 6c 6f
+members[1].name = "dir/"
+members[1].type = 53
+members[1].size = 0
+members[2].prefix = "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp"
+members[2].name = "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn"
+members[2].size = 512
+members[2].data = 512 elements
+members[3].name = ""
+members[3].size = 0

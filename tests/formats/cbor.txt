@@ -1,0 +1,36 @@
+# The first is made with cbor2. The others are examples from RFC 8949, appendix A.
+scheme Cbor
+
+[map]
+a2 61 61 01 61 62 87 20 38 c7 19 01 2c 1b 00 00 01 00 00 00 00 00 fb 3f f8 00 00 00 00 00 00 f6
+f5
+
+pairs = 2 elements
+pairs[0].key.text = "a"
+pairs[0].value.argument = 1
+pairs[1].value.items = 7 elements
+pairs[1].value.items[0].major = 1
+pairs[1].value.items[0].argument = 0
+pairs[1].value.items[1].argument = 199
+pairs[1].value.items[2].argument = 300
+pairs[1].value.items[3].argument = 1099511627776
+pairs[1].value.items[4].float64 = 1.5
+
+[time with a tag]
+c1 1a 51 4b 67 b0
+
+argument = 1
+tagged.argument = 1363896240
+
+[indefinite arrays]
+9f 01 82 02 03 9f 04 05 ff ff
+
+indefinite = 4 elements
+indefinite[1].items[1].argument = 3
+indefinite[2].indefinite = 3 elements
+
+[text in pieces]
+7f 65 73 74 72 65 61 64 6d 69 6e 67 ff
+
+indefinite[0].text = "strea"
+indefinite[1].text = "ming"

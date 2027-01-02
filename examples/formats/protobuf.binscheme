@@ -1,0 +1,32 @@
+// Protocol Buffers messages without their .proto file.
+
+enum WireType : uint8_be {
+    VARINT = 0,
+    FIXED64 = 1,
+    BYTES = 2,
+    START_GROUP = 3,
+    END_GROUP = 4,
+    FIXED32 = 5,
+}
+
+scheme Protobuf {
+    array<ProtobufField, ...> fields;
+}
+
+scheme ProtobufField {
+    uint32_leb128 tag;
+    let number = tag >> 3;
+    let wire_type = tag & 7;
+    if (wire_type == WireType.VARINT) {
+        uint64_leb128 varint;
+    } else if (wire_type == WireType.FIXED64) {
+        uint64_le fixed64;
+    } else if (wire_type == WireType.BYTES) {
+        uint32_leb128 length;
+        array<uint8_be, $length> bytes;  // a text, a message or packed numbers
+    } else if (wire_type == WireType.START_GROUP) {
+        array<ProtobufField, until (wire_type == WireType.END_GROUP)> group;
+    } else if (wire_type == WireType.FIXED32) {
+        uint32_le fixed32;
+    }
+}

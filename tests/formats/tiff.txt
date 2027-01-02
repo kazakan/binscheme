@@ -1,0 +1,58 @@
+# Made with tifffile.
+scheme Tiff
+
+[little endian]
+49 49 2a 00 08 00 00 00 0d 00 00 01 04 00 01 00 00 00 06 00 00 00 01 01 04 00 01 00 00 00 04 00
+00 00 02 01 03 00 01 00 00 00 10 00 00 00 03 01 03 00 01 00 00 00 01 00 00 00 06 01 03 00 01 00
+00 00 01 00 00 00 11 01 04 00 02 00 00 00 aa 00 00 00 15 01 03 00 01 00 00 00 01 00 00 00 16 01
+04 00 01 00 00 00 02 00 00 00 17 01 03 00 02 00 00 00 18 00 18 00 1a 01 05 00 01 00 00 00 b2 00
+00 00 1b 01 05 00 01 00 00 00 ba 00 00 00 28 01 03 00 01 00 00 00 02 00 00 00 31 01 02 00 07 00
+00 00 c2 00 00 00 00 00 00 00 d0 00 00 00 e8 00 00 00 48 00 00 00 01 00 00 00 48 00 00 00 01 00
+00 00 53 61 6d 70 6c 65 00 00 00 00 00 00 00 00 00 00 01 00 02 00 03 00 04 00 05 00 06 00 07 00
+08 00 09 00 0a 00 0b 00 0c 00 0d 00 0e 00 0f 00 10 00 11 00 12 00 13 00 14 00 15 00 16 00 17 00
+
+byte_order = 18761
+first_directory = 8
+directory.count = 13
+directory.entries = 13 elements
+directory.entries[0].tag = 256
+directory.entries[0].count = 1
+directory.entries[0].long = 6
+directory.entries[5].tag = 273
+directory.entries[5].count = 2
+directory.entries[5].longs[1] = 232
+directory.strips = 2 elements
+directory.strips[0].data = hex 00 00 01 00 02 00 03 00 04 00 05 00 06 00 07 00 08 00 09 00 0a 00 0b 00
+directory.strips[1].data = hex 0c 00 0d 00 0e 00 0f 00 10 00 11 00 12 00 13 00 14 00 15 00 16 00 17 00
+directory.entries[9].type = FieldType.RATIONAL
+directory.entries[9].rationals[0].numerator = 72
+directory.entries[9].rationals[0].denominator = 1
+directory.entries[12].text = "Sample"
+
+[big endian]
+4d 4d 00 2a 00 00 00 08 00 0d 01 00 00 04 00 00 00 01 00 00 00 06 01 01 00 04 00 00 00 01 00 00
+00 04 01 02 00 03 00 00 00 01 00 10 00 00 01 03 00 03 00 00 00 01 00 01 00 00 01 06 00 03 00 00
+00 01 00 01 00 00 01 11 00 04 00 00 00 02 00 00 00 aa 01 15 00 03 00 00 00 01 00 01 00 00 01 16
+00 04 00 00 00 01 00 00 00 02 01 17 00 03 00 00 00 02 00 18 00 18 01 1a 00 05 00 00 00 01 00 00
+00 b2 01 1b 00 05 00 00 00 01 00 00 00 ba 01 28 00 03 00 00 00 01 00 02 00 00 01 31 00 02 00 00
+00 07 00 00 00 c2 00 00 00 00 00 00 00 d0 00 00 00 e8 00 00 00 48 00 00 00 01 00 00 00 48 00 00
+00 01 53 61 6d 70 6c 65 00 00 00 00 00 00 00 00 00 00 00 01 00 02 00 03 00 04 00 05 00 06 00 07
+00 08 00 09 00 0a 00 0b 00 0c 00 0d 00 0e 00 0f 00 10 00 11 00 12 00 13 00 14 00 15 00 16 00 17
+
+byte_order = 19789
+first_directory = 8
+directory.count = 13
+directory.entries = 13 elements
+directory.entries[0].tag = 256
+directory.entries[0].count = 1
+directory.entries[0].long = 6
+directory.entries[5].tag = 273
+directory.entries[5].count = 2
+directory.entries[5].longs[1] = 232
+directory.strips = 2 elements
+directory.strips[0].data = hex 00 00 00 01 00 02 00 03 00 04 00 05 00 06 00 07 00 08 00 09 00 0a 00 0b
+directory.strips[1].data = hex 00 0c 00 0d 00 0e 00 0f 00 10 00 11 00 12 00 13 00 14 00 15 00 16 00 17
+directory.entries[9].type = FieldType.RATIONAL
+directory.entries[9].rationals[0].numerator = 72
+directory.entries[9].rationals[0].denominator = 1
+directory.entries[12].text = "Sample"

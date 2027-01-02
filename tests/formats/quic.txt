@@ -1,0 +1,29 @@
+# Put together by hand from the numbers in RFC 9000, appendix A.1, and random bytes.
+scheme QuicDatagram
+
+[Initial and Handshake in one datagram]
+c3 00 00 00 01 04 01 02 03 04 00 02 aa bb 40 0a 00 01 02 03 04 05 06 07 08 09 e0 00 00 00 01 00
+02 05 06 05 31 32 33 34 35
+
+packets = 2 elements
+packets[0].type = 0
+packets[0].destination = hex 01 02 03 04
+packets[0].token = hex aa bb
+packets[0].length.size = 1
+packets[0].length.value = 10
+packets[0].protected = hex 00 01 02 03 04 05 06 07 08 09
+packets[1].type = 2
+packets[1].source = hex 05 06
+packets[1].protected = hex 31 32 33 34 35
+
+[version negotiation]
+80 00 00 00 00 01 01 01 02 00 00 00 01 6b 33 43 cf
+
+packets[0].versions = 2 elements
+packets[0].versions[1] = 1798521807
+
+[retry]
+f0 00 00 00 01 00 01 09 74 6f 6b 65 6e 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f
+
+packets[0].retry_token = hex 74 6f 6b 65 6e
+packets[0].integrity_tag = hex 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f

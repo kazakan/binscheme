@@ -1,0 +1,88 @@
+// DNS messages, RFC 1035. Names are followed through compression pointers.
+
+enum RecordType : uint16_be {
+    A = 1,
+    NS = 2,
+    CNAME = 5,
+    SOA = 6,
+    PTR = 12,
+    MX = 15,
+    TXT = 16,
+    AAAA = 28,
+    SRV = 33,
+}
+
+scheme Dns {
+    uint16_be id;
+    bit1 is_response;
+    bit4 opcode;
+    bit1 authoritative;
+    bit1 truncated;
+    bit1 recursion_desired;
+    bit1 recursion_available;
+    bit3 reserved;
+    bit4 response_code;
+    uint16_be question_count;
+    uint16_be answer_count;
+    uint16_be authority_count;
+    uint16_be additional_count;
+    array<Question, $question_count> questions;
+    array<Record, $answer_count> answers;
+    array<Record, $authority_count> authorities;
+    array<Record, $additional_count> additionals;
+}
+
+// One label and the rest of the name. The offset in a pointer counts from the start
+// of the message, so nothing between Dns and Name may be `sized`.
+scheme Name {
+    uint8_be length;
+    if (length >= 0xC0) {
+        uint8_be low;
+        at ((($length & 0x3F) << 8) + $low) Name target;
+    } else if (length > 0) {
+        string_utf8<$length> label;
+        Name next;
+    }
+}
+
+scheme Question {
+    Name name;
+    RecordType type;
+    uint16_be class;
+}
+
+scheme Record {
+    Name name;
+    RecordType type;
+    uint16_be class;
+    uint32_be time_to_live;
+    uint16_be length;
+    if (type == RecordType.NS || type == RecordType.CNAME || type == RecordType.PTR) {
+        Name host;
+    } else if (type == RecordType.MX) {
+        uint16_be preference;
+        Name exchange;
+    } else if (type == RecordType.SOA) {
+        Name primary;
+        Name mailbox;
+        uint32_be serial;
+        uint32_be refresh;
+        uint32_be retry;
+        uint32_be expire;
+        uint32_be minimum;
+    } else if (type == RecordType.SRV) {
+        uint16_be priority;
+        uint16_be weight;
+        uint16_be port;
+        Name service;
+    } else if (type == RecordType.TXT) {
+        sized<array<Text, ...>, $length> texts;
+    } else {
+        array<uint8_be, $length> data;  // the address in A and AAAA
+    }
+}
+
+scheme Text {
+    uint8_be length;
+    string_utf8<$length> text;
+}

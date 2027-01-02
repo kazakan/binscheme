@@ -1,0 +1,65 @@
+# Made with Scapy.
+scheme Dns
+
+[response]
+12 34 81 80 00 01 00 02 00 01 00 03 03 77 77 77 07 65 78 61 6d 70 6c 65 03 63 6f 6d 00 00 01 00
+01 03 77 77 77 07 65 78 61 6d 70 6c 65 03 63 6f 6d 00 00 05 00 01 00 00 01 2c 00 12 04 68 6f 73
+74 07 65 78 61 6d 70 6c 65 03 63 6f 6d 00 04 68 6f 73 74 07 65 78 61 6d 70 6c 65 03 63 6f 6d 00
+00 01 00 01 00 00 00 3c 00 04 c0 00 02 01 07 65 78 61 6d 70 6c 65 03 63 6f 6d 00 00 06 00 01 00
+00 00 00 00 37 02 6e 73 07 65 78 61 6d 70 6c 65 03 63 6f 6d 00 05 61 64 6d 69 6e 07 65 78 61 6d
+70 6c 65 03 63 6f 6d 00 00 00 00 05
+00*16
+07 65 78 61 6d 70 6c 65 03 63 6f 6d 00 00 0f 00 01 00 00 00 00 00 14 00 0a 04 6d 61 69 6c 07 65
+78 61 6d 70 6c 65 03 63 6f 6d 00 07 65 78 61 6d 70 6c 65 03 63 6f 6d 00 00 10 00 01 00 00 00 00
+00 05 01 61 02 62 63 07 65 78 61 6d 70 6c 65 03 63 6f 6d 00 00 21 00 01 00 00 00 00 00 17 00 00
+00 00 01 bb 03 77 77 77 07 65 78 61 6d 70 6c 65 03 63 6f 6d 00
+
+id = 4660
+is_response = 1
+recursion_available = 1
+questions[0].name.label = "www"
+questions[0].name.next.label = "example"
+questions[0].name.next.next.label = "com"
+questions[0].name.next.next.next.length = 0
+answers = 2 elements
+answers[0].type = RecordType.CNAME
+answers[0].time_to_live = 300
+answers[0].host.label = "host"
+answers[1].data = hex c0 00 02 01
+authorities[0].primary.label = "ns"
+authorities[0].serial = 5
+additionals = 3 elements
+additionals[0].preference = 10
+additionals[1].texts[1].text = "bc"
+additionals[2].port = 443
+answers[0].host.next.label = "example"
+
+[response with compressed names]
+12 34 81 80 00 01 00 02 00 01 00 03 03 77 77 77 07 65 78 61 6d 70 6c 65 03 63 6f 6d 00 00 01 00
+01 c0 0c 00 05 00 01 00 00 01 2c 00 07 04 68 6f 73 74 c0 10 c0 2d 00 01 00 01 00 00 00 3c 00 04
+c0 00 02 01 c0 10 00 06 00 01 00 00 00 00 00 21 02 6e 73 c0 10 05 61 64 6d 69 6e c0 10 00 00 00
+05
+00*16
+c0 10 00 0f 00 01 00 00 00 00 00 09 00 0a 04 6d 61 69 6c c0 10 c0 10 00 10 00 01 00 00 00 00 00
+05 01 61 02 62 63 c0 10 00 21 00 01 00 00 00 00 00 08 00 00 00 00 01 bb c0 0c
+
+id = 4660
+is_response = 1
+recursion_available = 1
+questions[0].name.label = "www"
+questions[0].name.next.label = "example"
+questions[0].name.next.next.label = "com"
+questions[0].name.next.next.next.length = 0
+answers = 2 elements
+answers[0].type = RecordType.CNAME
+answers[0].time_to_live = 300
+answers[0].host.label = "host"
+answers[1].data = hex c0 00 02 01
+authorities[0].primary.label = "ns"
+authorities[0].serial = 5
+additionals = 3 elements
+additionals[0].preference = 10
+additionals[1].texts[1].text = "bc"
+additionals[2].port = 443
+answers[0].name.target.label = "www"
+answers[0].host.next.target.label = "example"

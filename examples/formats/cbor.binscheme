@@ -1,0 +1,49 @@
+// CBOR values, RFC 8949.
+
+scheme Cbor {
+    bit3 major;
+    bit5 info;
+    if (major == 7) {
+        if (info == 24) {
+            uint8_be simple;
+        } else if (info == 25) {
+            uint16_be float16_bits;  // the language has no 16-bit floats
+        } else if (info == 26) {
+            float32_be float32;
+        } else if (info == 27) {
+            float64_be float64;
+        }
+        // false, true, null and the end of an indefinite value have nothing else.
+    } else if (info == 31) {
+        array<Cbor, until (major == 7 && info == 31)> indefinite;
+    } else {
+        if (info == 24) {
+            uint8_be argument8;
+        } else if (info == 25) {
+            uint16_be argument16;
+        } else if (info == 26) {
+            uint32_be argument32;
+        } else if (info == 27) {
+            uint64_be argument64;
+        }
+        // The number itself, or the size of what follows. The major type 1 stands for -1 - argument.
+        let argument = info < 24 ? info : info == 24 ? argument8 : info == 25 ? argument16 : info == 26 ? argument32 : argument64;
+
+        if (major == 2) {
+            array<uint8_be, $argument> bytes;
+        } else if (major == 3) {
+            string_utf8<$argument> text;
+        } else if (major == 4) {
+            array<Cbor, $argument> items;
+        } else if (major == 5) {
+            array<Pair, $argument> pairs;
+        } else if (major == 6) {
+            Cbor tagged;
+        }
+    }
+}
+
+scheme Pair {
+    Cbor key;
+    Cbor value;
+}

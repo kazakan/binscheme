@@ -1,0 +1,186 @@
+// Ethernet frames with ARP, IPv4, IPv6, ICMP, TCP and UDP.
+// IEEE 802.3, RFC 826, 791, 8200, 792, 4443, 9293 and 768.
+
+enum EtherType : uint16_be {
+    IPV4 = 0x0800,
+    ARP = 0x0806,
+    VLAN = 0x8100,
+    IPV6 = 0x86DD,
+}
+
+enum Protocol : uint8_be {
+    HOP_BY_HOP = 0,
+    ICMP = 1,
+    TCP = 6,
+    UDP = 17,
+    ROUTING = 43,
+    FRAGMENT = 44,
+    ICMPV6 = 58,
+    NONE = 59,
+    DESTINATION = 60,
+}
+
+scheme Ethernet {
+    array<uint8_be, 6> destination;
+    array<uint8_be, 6> source;
+    EtherType type;
+    if (type == EtherType.VLAN) {
+        bit3 priority;
+        bit1 drop_eligible;
+        bit12 vlan;
+        EtherType inner_type;
+    }
+    let _network = type == EtherType.VLAN ? inner_type : type;
+
+    if (_network == EtherType.IPV4) {
+        Ipv4 ipv4;
+    } else if (_network == EtherType.IPV6) {
+        Ipv6 ipv6;
+    } else if (_network == EtherType.ARP) {
+        Arp arp;
+    }
+    array<uint8_be, ...> rest;  // fills short frames up to 60 bytes, or an unknown protocol
+}
+
+scheme Arp {
+    uint16_be hardware;
+    EtherType protocol;
+    uint8_be hardware_length;
+    uint8_be protocol_length;
+    uint16_be operation;  // 1 asks, 2 answers
+    array<uint8_be, $hardware_length> sender_hardware;
+    array<uint8_be, $protocol_length> sender_protocol;
+    array<uint8_be, $hardware_length> target_hardware;
+    array<uint8_be, $protocol_length> target_protocol;
+}
+
+scheme Ipv4 {
+    const bit4 version = 4;
+    bit4 header_words;
+    bit6 dscp;
+    bit2 ecn;
+    uint16_be total_length;
+    uint16_be identification;
+    bit1 reserved;
+    bit1 dont_fragment;
+    bit1 more_fragments;
+    bit13 fragment_offset;
+    uint8_be time_to_live;
+    Protocol protocol;
+    uint16_be checksum;
+    array<uint8_be, 4> source;
+    array<uint8_be, 4> destination;
+    sized<array<Ipv4Option, ...>, $header_words * 4 - 20> options;
+    sized<Transport($protocol, $fragment_offset), $total_length - $header_words * 4> body;
+}
+
+scheme Ipv4Option {
+    uint8_be type;
+    if (type > 1) {
+        uint8_be length;  // includes type and length
+        array<uint8_be, $length - 2> data;
+    }
+}
+
+scheme Ipv6 {
+    const bit4 version = 6;
+    bit8 traffic_class;
+    bit20 flow_label;
+    uint16_be payload_length;
+    Protocol next_header;
+    uint8_be hop_limit;
+    array<uint8_be, 16> source;
+    array<uint8_be, 16> destination;
+    sized<Transport($next_header, 0), $payload_length> body;
+}
+
+scheme Transport(protocol, fragment_offset) {
+    if (fragment_offset > 0) {
+        array<uint8_be, ...> fragment;  // only the first fragment has the header
+    } else if (protocol == Protocol.TCP) {
+        Tcp tcp;
+    } else if (protocol == Protocol.UDP) {
+        Udp udp;
+    } else if (protocol == Protocol.ICMP || protocol == Protocol.ICMPV6) {
+        Icmp icmp;
+    } else if (protocol == Protocol.HOP_BY_HOP || protocol == Protocol.ROUTING || protocol == Protocol.DESTINATION) {
+        Protocol next_header;
+        uint8_be extension_length;  // in units of 8 bytes, without the first one
+        array<uint8_be, $extension_length * 8 + 6> extension;
+        Transport($next_header, 0) next;
+    } else if (protocol == Protocol.FRAGMENT) {
+        Protocol fragment_header;
+        uint8_be reserved;
+        bit13 offset;
+        bit2 reserved_bits;
+        bit1 more_fragments;
+        uint32_be identification;
+        Transport($fragment_header, $offset) content;
+    } else {
+        array<uint8_be, ...> payload;
+    }
+}
+
+scheme Icmp {
+    uint8_be type;
+    uint8_be code;
+    uint16_be checksum;
+    if (type == 0 || type == 8 || type == 128 || type == 129) {
+        uint16_be identifier;  // echo request and reply
+        uint16_be sequence;
+    } else {
+        uint32_be parameter;
+    }
+    array<uint8_be, ...> data;
+}
+
+scheme Udp {
+    uint16_be source_port;
+    uint16_be destination_port;
+    uint16_be length;
+    uint16_be checksum;
+    array<uint8_be, $length - 8> payload;
+}
+
+scheme Tcp {
+    uint16_be source_port;
+    uint16_be destination_port;
+    uint32_be sequence;
+    uint32_be acknowledgment;
+    bit4 header_words;
+    bit4 reserved;
+    bit1 cwr;
+    bit1 ece;
+    bit1 urg;
+    bit1 ack;
+    bit1 psh;
+    bit1 rst;
+    bit1 syn;
+    bit1 fin;
+    uint16_be window;
+    uint16_be checksum;
+    uint16_be urgent_pointer;
+    sized<array<TcpOption, ...>, $header_words * 4 - 20> options;
+    array<uint8_be, ...> payload;
+}
+
+scheme TcpOption {
+    uint8_be kind;
+    if (kind > 1) {
+        uint8_be length;  // includes kind and length
+        sized<TcpOptionBody($kind), $length - 2> body;
+    }
+}
+
+scheme TcpOptionBody(kind) {
+    if (kind == 2) {
+        uint16_be maximum_segment_size;
+    } else if (kind == 3) {
+        uint8_be window_shift;
+    } else if (kind == 8) {
+        uint32_be timestamp;
+        uint32_be echo;
+    } else {
+        array<uint8_be, ...> data;
+    }
+}

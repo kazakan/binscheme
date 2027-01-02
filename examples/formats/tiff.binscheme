@@ -1,0 +1,102 @@
+// TIFF images. The data decides the byte order. Values of up to 4 bytes are inside the
+// entry, longer ones are at an offset.
+
+enum FieldType : uint16_dyn {
+    BYTE = 1,
+    ASCII = 2,
+    SHORT = 3,
+    LONG = 4,
+    RATIONAL = 5,
+}
+
+scheme Tiff {
+    uint16_be byte_order;  // "II" or "MM"
+    if (byte_order == 0x4949) {
+        endian = le;
+    } else {
+        endian = be;
+    }
+    const uint16_dyn magic = 42;
+    uint32_dyn first_directory;
+    at ($first_directory) Directory($first_directory) directory;
+}
+
+scheme Directory(offset) {
+    uint16_dyn count;
+    array<Entry, $count> entries;
+    uint32_dyn next_directory;
+    if (next_directory > 0) {
+        at ($next_directory) Directory($next_directory) next;
+    }
+
+    // The pixels. One entry has the offsets of the strips and another one their sizes.
+    FindEntry(273, $offset + 2, $count) offsets_entry;
+    FindEntry(279, $offset + 2, $count) sizes_entry;
+    if (offsets_entry.position && sizes_entry.position) {
+        Numbers($offsets_entry.position) offsets;
+        Numbers($sizes_entry.position) sizes;
+        array<Strip($offsets.list[index()].value, $sizes.list[index()].value), $offsets.count> strips;
+    }
+}
+
+// The position of the entry with a tag, or 0.
+scheme FindEntry(tag, start, count) {
+    at ($start) uint16_dyn start_tag;
+    if (start_tag != tag && count > 1) {
+        FindEntry($tag, $start + 12, $count - 1) next;
+    }
+    let position = start_tag == tag ? start : count > 1 ? next.position : 0;
+}
+
+// The values of an entry with SHORT or LONG, wherever they are.
+scheme Numbers(entry) {
+    at ($entry + 2) FieldType type;
+    at ($entry + 4) uint32_dyn count;
+    at ($entry + 8) uint32_dyn offset;
+    let _size = type == FieldType.SHORT ? 2 : 4;
+    let _start = count * _size <= 4 ? entry + 8 : offset;
+    array<Number($_start + index() * $_size, $_size), $count> list;
+}
+
+scheme Number(offset, size) {
+    if (size == 2) {
+        at ($offset) uint16_dyn short;
+    } else {
+        at ($offset) uint32_dyn long;
+    }
+    let value = size == 2 ? short : long;
+}
+
+scheme Strip(offset, size) {
+    at ($offset) array<uint8_be, $size> data;
+}
+
+scheme Entry {
+    uint16_dyn tag;
+    FieldType type;
+    uint32_dyn count;
+    if (type == FieldType.ASCII && count > 4) {
+        uint32_dyn text_offset;
+        at ($text_offset) string_utf8<$count - 1> text;  // without the zero byte at its end
+    } else if (type == FieldType.SHORT && count <= 2) {
+        array<uint16_dyn, 2> short_values;  // unused ones are 0
+    } else if (type == FieldType.SHORT) {
+        uint32_dyn shorts_offset;
+        at ($shorts_offset) array<uint16_dyn, $count> shorts;
+    } else if (type == FieldType.LONG && count == 1) {
+        uint32_dyn long;
+    } else if (type == FieldType.LONG) {
+        uint32_dyn longs_offset;
+        at ($longs_offset) array<uint32_dyn, $count> longs;
+    } else if (type == FieldType.RATIONAL) {
+        uint32_dyn rationals_offset;
+        at ($rationals_offset) array<Rational, $count> rationals;
+    } else {
+        uint32_dyn value_or_offset;
+    }
+}
+
+scheme Rational {
+    uint32_dyn numerator;
+    uint32_dyn denominator;
+}

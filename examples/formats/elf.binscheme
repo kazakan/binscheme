@@ -1,0 +1,123 @@
+// ELF programs, libraries and object files with their sections, for 32 and 64 bits and
+// both byte orders.
+
+enum SectionType : uint32_dyn {
+    NULL = 0,
+    PROGRAM_DATA = 1,
+    SYMBOL_TABLE = 2,
+    STRING_TABLE = 3,
+    NO_DATA = 8,
+}
+
+scheme Elf {
+    const uint32_be magic = 0x7F454C46;
+    uint8_be class;  // 1 is 32 bits, 2 is 64 bits
+    uint8_be byte_order;
+    uint8_be ident_version;
+    uint8_be abi;
+    array<uint8_be, 8> reserved;
+    if (byte_order == 1) {
+        endian = le;
+    } else {
+        endian = be;
+    }
+    uint16_dyn type;
+    uint16_dyn machine;
+    uint32_dyn version;
+    Word($class) entry;
+    Word($class) program_offset;
+    Word($class) section_offset;
+    uint32_dyn flags;
+    uint16_dyn header_size;
+    uint16_dyn program_entry_size;
+    uint16_dyn program_count;
+    uint16_dyn section_entry_size;
+    uint16_dyn section_count;
+    uint16_dyn names_index;  // the section that has the names of the sections
+    if (program_count > 0) {
+        at ($program_offset.value) array<Program($class), $program_count> programs;
+    }
+    if (section_count > 0) {
+        at ($section_offset.value) array<Section($class), $section_count> sections;
+        at ($section_offset.value) SectionNames($class, $section_count, $names_index) names;
+    }
+}
+
+// An address, offset or size has the size of the class.
+scheme Word(class) {
+    if (class == 1) {
+        uint32_dyn word32;
+    } else {
+        uint64_dyn word64;
+    }
+    let value = class == 1 ? word32 : word64;
+}
+
+// What is loaded into memory
+scheme Program(class) {
+    uint32_dyn type;  // 1 is a part of the file to load
+    if (class == 2) {
+        uint32_dyn flags64;
+    }
+    Word($class) offset;
+    Word($class) virtual_address;
+    Word($class) physical_address;
+    Word($class) file_size;
+    Word($class) memory_size;
+    if (class == 1) {
+        uint32_dyn flags32;
+    }
+    Word($class) alignment;
+    let flags = class == 1 ? flags32 : flags64;
+}
+
+scheme Section(class) {
+    uint32_dyn name_offset;
+    SectionType type;
+    Word($class) flags;
+    Word($class) address;
+    Word($class) offset;
+    Word($class) size;
+    uint32_dyn link;
+    uint32_dyn info;
+    Word($class) alignment;
+    Word($class) entry_size;
+    if (type == SectionType.SYMBOL_TABLE && class == 2) {
+        at ($offset.value) array<Symbol64, $size.value / 24> symbols;
+    } else if (type != SectionType.NULL && type != SectionType.NO_DATA) {
+        at ($offset.value) array<uint8_be, $size.value> data;
+    }
+}
+
+scheme Symbol64 {
+    uint32_dyn name_offset;
+    bit4 binding;
+    bit4 type;
+    uint8_be visibility;
+    uint16_dyn section;
+    uint64_dyn value;
+    uint64_dyn size;
+}
+
+// Reads the headers again, now that the section with the names is known.
+scheme SectionNames(class, count, names_index) {
+    array<SectionHeader($class), $count> headers;
+    array<SectionName($headers[$names_index].offset.value + $headers[index()].name_offset), $count> list;
+}
+
+scheme SectionHeader(class) {
+    uint32_dyn name_offset;
+    uint32_dyn type;
+    Word($class) flags;
+    Word($class) address;
+    Word($class) offset;
+    Word($class) size;
+    uint32_dyn link;
+    uint32_dyn info;
+    Word($class) alignment;
+    Word($class) entry_size;
+}
+
+scheme SectionName(offset) {
+    at ($offset) string_utf8<until 0> name;
+}

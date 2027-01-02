@@ -1,0 +1,114 @@
+// TLS 1.2 and 1.3 records up to the start of encryption, RFC 5246 and 8446.
+
+enum ContentType : uint8_be {
+    CHANGE_CIPHER_SPEC = 20,
+    ALERT = 21,
+    HANDSHAKE = 22,
+    APPLICATION_DATA = 23,
+}
+
+enum HandshakeType : uint8_be {
+    CLIENT_HELLO = 1,
+    SERVER_HELLO = 2,
+}
+
+enum ExtensionType : uint16_be {
+    SERVER_NAME = 0,
+    SUPPORTED_VERSIONS = 43,
+}
+
+scheme Tls {
+    array<TlsRecord, ...> records;
+}
+
+scheme TlsRecord {
+    ContentType type;
+    uint16_be version;
+    uint16_be length;
+    sized<RecordBody($type), $length> body;
+}
+
+scheme RecordBody(type) {
+    if (type == ContentType.HANDSHAKE) {
+        array<Handshake, ...> messages;
+    } else if (type == ContentType.ALERT) {
+        uint8_be level;
+        uint8_be description;
+    } else {
+        array<uint8_be, ...> data;
+    }
+}
+
+scheme Handshake {
+    HandshakeType type;
+    uint24_be length;
+    sized<HandshakeBody($type), $length> body;
+}
+
+scheme HandshakeBody(type) {
+    if (type == HandshakeType.CLIENT_HELLO) {
+        ClientHello client_hello;
+    } else if (type == HandshakeType.SERVER_HELLO) {
+        ServerHello server_hello;
+    } else {
+        array<uint8_be, ...> data;
+    }
+}
+
+scheme ClientHello {
+    uint16_be version;
+    array<uint8_be, 32> random;
+    uint8_be session_length;
+    array<uint8_be, $session_length> session;
+    uint16_be cipher_bytes;
+    array<uint16_be, $cipher_bytes / 2> ciphers;
+    uint8_be compression_count;
+    array<uint8_be, $compression_count> compressions;
+    uint16_be extension_bytes;
+    sized<array<ClientExtension, ...>, $extension_bytes> extensions;
+}
+
+scheme ServerHello {
+    uint16_be version;
+    array<uint8_be, 32> random;
+    uint8_be session_length;
+    array<uint8_be, $session_length> session;
+    uint16_be cipher;
+    uint8_be compression;
+    uint16_be extension_bytes;
+    sized<array<ServerExtension, ...>, $extension_bytes> extensions;
+}
+
+scheme ClientExtension {
+    ExtensionType type;
+    uint16_be length;
+    sized<ClientExtensionBody($type), $length> body;
+}
+
+scheme ClientExtensionBody(type) {
+    if (type == ExtensionType.SERVER_NAME) {
+        uint16_be list_bytes;
+        uint8_be name_type;
+        uint16_be host_length;
+        string_utf8<$host_length> host;
+    } else if (type == ExtensionType.SUPPORTED_VERSIONS) {
+        uint8_be version_bytes;
+        array<uint16_be, $version_bytes / 2> versions;
+    } else {
+        array<uint8_be, ...> data;
+    }
+}
+
+scheme ServerExtension {
+    ExtensionType type;
+    uint16_be length;
+    sized<ServerExtensionBody($type), $length> body;
+}
+
+scheme ServerExtensionBody(type) {
+    if (type == ExtensionType.SUPPORTED_VERSIONS) {
+        uint16_be version;
+    } else {
+        array<uint8_be, ...> data;
+    }
+}

@@ -1,0 +1,21 @@
+// Ogg pages, RFC 3533. Each page has a table with the sizes of its segments.
+
+scheme Ogg {
+    array<Page, ...> pages;
+}
+
+scheme Page {
+    const uint32_be magic = 0x4F676753;  // "OggS"
+    uint8_be version;
+    bit5 reserved;
+    bit1 last;
+    bit1 first;
+    bit1 continued;
+    uint64_le position;
+    uint32_le stream;
+    uint32_le sequence;
+    uint32_le crc;
+    uint8_be segment_count;
+    array<uint8_be, $segment_count> sizes;
+    array<array<uint8_be, $sizes[index()]>, $segment_count> segments;
+}

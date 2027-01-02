@@ -1,0 +1,26 @@
+// RTP packets, RFC 3550. The last byte of a padded packet is the size of the padding.
+
+scheme Rtp {
+    bit2 version;
+    bit1 has_padding;
+    bit1 has_extension;
+    bit4 source_count;
+    bit1 marker;
+    bit7 payload_type;
+    uint16_be sequence;
+    uint32_be timestamp;
+    uint32_be source;
+    array<uint32_be, $source_count> contributing_sources;
+    if (has_extension) {
+        uint16_be profile;
+        uint16_be extension_words;
+        array<uint32_be, $extension_words> extension;
+    }
+    if (has_padding) {
+        at (end() - 1) uint8_be padding_length;
+        array<uint8_be, remaining() - $padding_length> padded_payload;
+        array<uint8_be, $padding_length - 1> padding;
+    } else {
+        array<uint8_be, ...> payload;
+    }
+}
