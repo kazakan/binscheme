@@ -434,3 +434,37 @@ def test_variable_length_integers_and_bit_operators():
     assert schema.enums["Kind"].base_type == ds.VarintType(8, False, "leb128")
     size = schema.schemes["Numbers"].fields["items"].type.size
     assert size == ds.Expression(ds.FieldReference("n"), ">>", 1)
+
+
+def test_remaining_bytes_and_elements():
+    schema = loads(
+        """
+        scheme Entry { uint8_be tag; uint8_be size; }
+        scheme S {
+            uint8_be n;
+            array<Entry, $n> entries;
+            array<array<uint8_be, $entries[index()].size>, $n> parts;
+            if (remaining() > 2) { array<uint8_be, remaining() - 2> extra; }
+            uint16_be crc;
+        }
+        """
+    )
+    codec = schema.codec("S")
+    value = {
+        "entries": [{"tag": 1, "size": 1}, {"tag": 2, "size": 2}],
+        "parts": [b"a", b"bc"],
+        "crc": 258,
+    }
+    data = b"\x02\x01\x01\x02\x02abc\x01\x02"
+    assert codec.encode(value) == data
+    assert codec.decode(data) == {"n": 2, **value}
+    assert dict(codec.view(data)) == {"n": 2, **value}
+    longer = {**value, "extra": b"xyz"}
+    data = b"\x02\x01\x01\x02\x02abcxyz\x01\x02"
+    assert codec.encode(longer) == data
+    assert codec.decode(data) == {"n": 2, **longer}
+    assert codec.decode_columns(data, ["extra"]) == {"extra": [b"xyz"]}
+    # One size does not fit.
+    with pytest.raises(CodecError) as e:
+        codec.encode({**value, "parts": [b"a", b"b"]})
+    assert e.value.path == "parts[1]"

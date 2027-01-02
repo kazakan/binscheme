@@ -126,6 +126,22 @@ fn left() {
     });
 }
 
+#[kani::proof_for_contract(<Place as Extent>::remaining)]
+#[kani::unwind(3)]
+fn remaining() {
+    with_decoder(|decoder| {
+        decoder.place.remaining();
+    });
+}
+
+#[kani::proof_for_contract(<Place as Extent>::end)]
+#[kani::unwind(3)]
+fn region_end() {
+    with_decoder(|decoder| {
+        decoder.place.end();
+    });
+}
+
 #[kani::proof_for_contract(Decoder::unread_bits)]
 #[kani::unwind(3)]
 fn unread_bits() {

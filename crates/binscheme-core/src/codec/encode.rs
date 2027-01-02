@@ -1,11 +1,11 @@
 use std::borrow::Cow;
 
 use super::plan::{
-    active, sets_endian, Branch, EnumId, Expr, FieldPlan, NameId, Node, Program, SchemePlan,
-    SizePlan, SlotPlan, TypePlan,
+    each_field, sets_endian, Arrays, Branch, EnumId, Expr, FieldPlan, Kept, List, NameId, Node,
+    Program, SchemePlan, Scope, SizePlan, SlotPlan, TypePlan,
 };
 use super::{in_element, in_field, varint, Codec, CodecError, Failure, Limits, StackGuard};
-use crate::model::{BaseType, Encoding, Endian, IntegerType, Value, VarintType};
+use crate::model::{BaseType, Encoding, Endian, IntegerType, Operator, Value, VarintType};
 
 /// Gives a codec access to the values that it writes.
 ///
@@ -80,11 +80,14 @@ pub fn run<S: Source>(codec: &Codec, value: &S::Value, source: &S) -> Result<Vec
         endian: None,
         states: vec![State::Given; slots.len()],
         slots,
+        arrays: Arrays::default(),
         regions: Vec::new(),
         placed: Vec::new(),
+        checks: Vec::new(),
+        origin: Expr::Constant(0),
+        open: false,
     };
-    let open = program.schemes[codec.root].open;
-    encoder.region(open, |encoder| encoder.scheme(codec.root, value, &[], 0, 1))
+    encoder.region(|encoder| encoder.scheme(codec.root, value, &[], 0, 1))
 }
 
 /// What is known about the value in a slot before the field is written.
@@ -104,10 +107,99 @@ enum State {
 /// Something that is written at an offset.
 struct Placed {
     offset: usize,
+    /// The offset, if it depends on the end of the region. See [`Expr::fold`].
+    from_end: Option<Expr>,
     bytes: Vec<u8>,
     name: NameId,
     /// Whether it reaches to the end of the region.
     open: bool,
+}
+
+/// Something that can only be checked when the end of the region is known.
+struct Check<'a> {
+    /// See [`Expr::fold`].
+    e: Expr,
+    /// How the schema writes it.
+    text: &'a str,
+    expected: Expected,
+    /// The fields and elements around it, the innermost first.
+    path: Vec<Step>,
+}
+
+#[derive(Clone, Copy)]
+enum Expected {
+    /// A size in elements or bytes.
+    Size(usize, &'static str),
+    /// Whether the condition of a branch holds.
+    Branch(bool),
+    /// The condition at the end of an array, after an element that is the last one or not.
+    Until(bool),
+}
+
+#[derive(Clone, Copy)]
+enum Step {
+    Field(NameId),
+    Element(usize),
+}
+
+impl Check<'_> {
+    /// Checks the value for a region with `end` bytes.
+    fn run(&self, end: usize, names: &[String]) -> Result<(), CodecError> {
+        let text = self.text;
+        let message = match (self.e.evaluate(&Scope::of(&[end as i128])), self.expected) {
+            (Err(problem), _) => format!("`{text}`: {problem}"),
+            (Ok(value), Expected::Size(actual, unit)) => {
+                if value == actual as i128 {
+                    return Ok(());
+                }
+                wrong_size(actual, unit, text, value)
+            }
+            (Ok(value), Expected::Branch(holds)) => match (value != 0, holds) {
+                (true, false) => {
+                    format!("the values are not those of the branch with `{text}`, which applies")
+                }
+                (false, true) => {
+                    format!(
+                        "the values are those of the branch with `{text}`, which does not apply"
+                    )
+                }
+                _ => return Ok(()),
+            },
+            (Ok(value), Expected::Until(last)) => {
+                return check_until(value != 0, last, text).map_err(|e| self.located(e, names))
+            }
+        };
+        Err(self.located(CodecError::new(message), names))
+    }
+
+    fn located(&self, error: CodecError, names: &[String]) -> CodecError {
+        self.path.iter().fold(error, |error, step| match step {
+            Step::Field(name) => in_field(error, &names[*name]),
+            Step::Element(index) => in_element(error, *index),
+        })
+    }
+}
+
+fn wrong_size(actual: usize, unit: &str, text: &str, expected: i128) -> String {
+    format!("has {actual} {unit}, but `{text}` is {expected}")
+}
+
+/// Checks an element of an array that ends with the first element for which a condition
+/// is true.
+fn check_until<E: Failure>(ends: bool, last: bool, text: &str) -> Result<(), E> {
+    match (ends, last) {
+        (true, false) => fail(format!("ends the array (`{text}`), but elements follow")),
+        (false, true) => fail(format!("is the last element, but not `{text}`")),
+        _ => Ok(()),
+    }
+}
+
+/// Where something of `size` bytes is, if it lies before `end`.
+#[cfg_attr(kani, kani::ensures(|start| start.is_some() == (offset >= 0 && offset <= end as i128 && size as i128 <= end as i128 - offset)))]
+#[cfg_attr(kani, kani::ensures(|start| start.map_or(true, |start| start as i128 == offset)))]
+fn place_before(offset: i128, size: usize, end: usize) -> Option<usize> {
+    let start = usize::try_from(offset).ok()?;
+    (start.checked_add(size)? <= end).then_some(start)
 }
 
 struct Encoder<'a, S> {
@@ -125,11 +217,18 @@ struct Encoder<'a, S> {
     /// The slots of the schemes that are being written, the innermost last.
     slots: Vec<i128>,
     states: Vec<State>,
+    arrays: Arrays,
     /// Regions that were written early to know their size, with the position of the
     /// slots of their scheme and their name.
     regions: Vec<(usize, NameId, Vec<u8>)>,
     /// What belongs to offsets in the current region.
     placed: Vec<Placed>,
+    /// What to check at the end of the current region.
+    checks: Vec<Check<'a>>,
+    /// The offset in the region where `output` starts. See [`Expr::fold`].
+    origin: Expr,
+    /// Whether something in `output` reaches to the end of the region.
+    open: bool,
 }
 
 /// The state of [`Encoder::settle`].
@@ -203,7 +302,7 @@ impl<'a, S: Source> Encoder<'a, S> {
         }
         if used != given {
             let mut names = Vec::new();
-            self.active_names(&plan.body, base, &mut names);
+            self.active_names(&plan.body, value, base, &mut names);
             let known = |name: &str| names.contains(&name);
             if let Some(name) = self.source.unknown_field(value, &known)? {
                 let scheme = &plan.name;
@@ -231,7 +330,11 @@ impl<'a, S: Source> Encoder<'a, S> {
             if self.states[base + slot] != State::Unknown {
                 continue;
             }
-            if let Some(given) = self.given(description, value)? {
+            let given = match &description.element {
+                None => self.given(description, value)?,
+                Some(path) => self.given_list(description, path, value)?,
+            };
+            if let Some(given) = given {
                 self.set(base + slot, State::Given, given);
             } else if !description.in_size {
                 self.set_default(base + slot, description);
@@ -286,7 +389,15 @@ impl<'a, S: Source> Encoder<'a, S> {
     /// The value that the caller gives for a slot. Values of a wrong type are ignored
     /// here: writing the field reports them.
     fn given(&self, slot: &SlotPlan, scheme: &S::Value) -> Result<Option<i128>, S::Error> {
-        let Some((first, rest)) = slot.path.split_first() else {
+        let Some(value) = self.follow(&slot.path, scheme)? else {
+            return Ok(None);
+        };
+        Ok(self.number_in(&value, slot.enumeration).ok())
+    }
+
+    /// The value at the end of a path, if the caller gives it.
+    fn follow(&self, path: &[NameId], scheme: &S::Value) -> Result<Option<S::Value>, S::Error> {
+        let Some((first, rest)) = path.split_first() else {
             return Ok(None);
         };
         let Some(mut value) = self.source.field(scheme, *first)? else {
@@ -301,11 +412,65 @@ impl<'a, S: Source> Encoder<'a, S> {
                 None => return Ok(None),
             }
         }
-        let value = match slot.enumeration {
-            Some(id) => self.source.enumeration(&value, id),
-            None => self.source.integer(&value),
+        Ok(Some(value))
+    }
+
+    fn number_in(&self, value: &S::Value, enumeration: Option<EnumId>) -> Result<i128, S::Error> {
+        match enumeration {
+            Some(id) => self.source.enumeration(value, id),
+            None => self.source.integer(value),
+        }
+    }
+
+    /// Like [`given`](Self::given), for the values of an array. `None` if one is missing.
+    fn given_list(
+        &mut self,
+        slot: &SlotPlan,
+        path: &[NameId],
+        scheme: &S::Value,
+    ) -> Result<Option<i128>, S::Error> {
+        let Some(array) = self.follow(&slot.path, scheme)? else {
+            return Ok(None);
         };
-        Ok(value.ok())
+        if path.is_empty() {
+            let list = self.numbers_in(&array, slot.enumeration).ok();
+            return Ok(list.map(|list| self.add_list(list)));
+        }
+        let Ok(items) = self.source.list(&array) else {
+            return Ok(None);
+        };
+        let mut list = Vec::with_capacity(items.len());
+        for item in &items {
+            if self.source.field_count(item).is_err() {
+                return Ok(None);
+            }
+            let value = self.follow(path, item)?;
+            match value.map(|value| self.number_in(&value, slot.enumeration)) {
+                Some(Ok(value)) => list.push(value),
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some(self.add_list(list)))
+    }
+
+    /// The values of an array of integers or enums.
+    fn numbers_in(
+        &self,
+        array: &S::Value,
+        enumeration: Option<EnumId>,
+    ) -> Result<Vec<i128>, S::Error> {
+        if let Some(bytes) = self.source.bytes(array) {
+            return Ok(bytes.iter().map(|&byte| byte.into()).collect());
+        }
+        let items = self.source.list(array)?;
+        let items = items.iter().map(|item| self.number_in(item, enumeration));
+        items.collect()
+    }
+
+    /// Returns what a slot holds for the list.
+    fn add_list(&mut self, list: Vec<i128>) -> i128 {
+        self.arrays.lists.push(List::new(list));
+        self.arrays.lists.len() as i128
     }
 
     /// Goes through the fields with dynamic sizes, and computes what their sizes tell.
@@ -329,7 +494,7 @@ impl<'a, S: Source> Encoder<'a, S> {
                     self.endian = Some(*endian);
                     pass.uncertain_endian = pass.uncertain;
                 }
-                Node::Conditional(branches) => match self.known_branch(branches, base) {
+                Node::Conditional(branches) => match self.known_branch(branches, value, base) {
                     Some(body) => self.look_ahead(body, value, base, depth, pass)?,
                     None => {
                         pass.waiting = true;
@@ -352,7 +517,12 @@ impl<'a, S: Source> Encoder<'a, S> {
     }
 
     /// The branch that applies, if the values in the conditions are known.
-    fn known_branch(&self, branches: &'a [Branch], base: usize) -> Option<&'a [Node]> {
+    fn known_branch(
+        &self,
+        branches: &'a [Branch],
+        value: &S::Value,
+        base: usize,
+    ) -> Option<&'a [Node]> {
         for branch in branches {
             if let Some(condition) = &branch.condition {
                 let mut known = true;
@@ -361,13 +531,83 @@ impl<'a, S: Source> Encoder<'a, S> {
                     return None;
                 }
                 // Writing reports problems with the calculation.
-                if condition.evaluate(&self.slots[base..]).ok()? == 0 {
+                if branch.measured.is_some() {
+                    return Some(self.guess(branches, value, base).ok()?.0);
+                }
+                if condition.evaluate(&self.scope(base)).ok()? == 0 {
                     continue;
                 }
             }
             return Some(&branch.body);
         }
         Some(&[])
+    }
+
+    /// The branch that applies, if a condition depends on the end of the region: the one
+    /// whose fields fit the given values best. Returns what to check at the end.
+    #[cold]
+    #[allow(clippy::type_complexity)]
+    fn guess(
+        &self,
+        branches: &'a [Branch],
+        value: &S::Value,
+        base: usize,
+    ) -> Result<(&'a [Node], Vec<Check<'a>>), S::Error> {
+        let mut candidates: Vec<(Option<(Expr, &str)>, &[Node])> = Vec::new();
+        let mut complete = false;
+        for branch in branches {
+            let condition = match (&branch.condition, &branch.measured) {
+                (None, _) => Expr::Constant(1),
+                (Some(condition), Some(_)) => self.fold(condition, base),
+                (Some(condition), None) => Expr::Constant(self.evaluate(condition, base)?),
+            };
+            let text = branch.measured.as_deref().unwrap_or_default();
+            match condition {
+                Expr::Constant(0) => {}
+                Expr::Constant(_) => {
+                    candidates.push((None, &branch.body));
+                    complete = true;
+                    break;
+                }
+                Expr::Problem(problem) => return fail(problem),
+                e => candidates.push((Some((e, text)), &branch.body)),
+            }
+        }
+        if !complete {
+            candidates.push((None, &[]));
+        }
+        let mut given = Vec::new();
+        for (_, body) in &candidates {
+            for name in names_in(body) {
+                if !given.contains(&name) && self.source.field(value, name)?.is_some() {
+                    given.push(name);
+                }
+            }
+        }
+        let misfit = |body: &[Node]| {
+            let names = names_in(body);
+            let extra = given.iter().filter(|name| !names.contains(name));
+            // Fields in conditional blocks may be absent.
+            let missing = body.iter().filter(|node| match node {
+                Node::Field(field) => !given.contains(&field.name),
+                _ => false,
+            });
+            (extra.count(), missing.count())
+        };
+        let best = (0..candidates.len()).min_by_key(|&i| misfit(candidates[i].1));
+        let best = best.unwrap_or(0);
+        let body = candidates[best].1;
+        let conditions = candidates.into_iter().take(best + 1).enumerate();
+        let checks = conditions.filter_map(|(i, (condition, _))| {
+            let (e, text) = condition?;
+            Some(Check {
+                e,
+                text,
+                expected: Expected::Branch(i == best),
+                path: Vec::new(),
+            })
+        });
+        Ok((body, checks.collect()))
     }
 
     fn look_at_field(
@@ -390,7 +630,7 @@ impl<'a, S: Source> Encoder<'a, S> {
             return self.measure(&field.ty, &value, base, pass);
         };
         self.measure(inner, &value, base, pass)?;
-        if pass.uncertain || matches!(size, SizePlan::Fixed(_)) {
+        if pass.uncertain || matches!(size, SizePlan::Fixed(_) | SizePlan::Measured(..)) {
             return Ok(());
         }
         let written = self.regions.iter();
@@ -432,7 +672,8 @@ impl<'a, S: Source> Encoder<'a, S> {
                 } else if let Ok(count) = self.source.list_len(value) {
                     self.add_size(size, count, base, pass);
                     if element.has_dynamic_size() {
-                        for item in &self.source.list(value)? {
+                        for (index, item) in self.source.list(value)?.iter().enumerate() {
+                            self.arrays.index = index;
                             self.measure(element, item, base, pass)?;
                         }
                     }
@@ -466,6 +707,9 @@ impl<'a, S: Source> Encoder<'a, S> {
             }
             return;
         }
+        if let SizePlan::Measured(..) = size {
+            return;
+        }
         let mut unknown = Vec::new();
         let mut computed = Vec::new();
         size.each_slot(&mut |slot| match self.states[base + slot] {
@@ -476,7 +720,7 @@ impl<'a, S: Source> Encoder<'a, S> {
         let actual = actual as i128;
         match unknown[..] {
             [] => {
-                let result = size.evaluate(&self.slots[base..]);
+                let result = size.evaluate(&self.scope(base));
                 if result.is_some_and(|size| size != Ok(actual)) {
                     for slot in computed {
                         self.states[base + slot] = State::Conflict;
@@ -485,7 +729,7 @@ impl<'a, S: Source> Encoder<'a, S> {
                 return;
             }
             [slot] => {
-                if let Some(value) = size.solve(slot, actual, &self.slots[base..]) {
+                if let Some(value) = size.solve(slot, actual, &self.scope(base)) {
                     self.set(base + slot, State::Computed, value);
                     pass.progress = true;
                     return;
@@ -501,24 +745,64 @@ impl<'a, S: Source> Encoder<'a, S> {
     /// Writes something with its own output, which offsets refer to.
     fn region(
         &mut self,
-        open: bool,
         write: impl FnOnce(&mut Self) -> Result<(), S::Error>,
     ) -> Result<Vec<u8>, S::Error> {
         let output = std::mem::take(&mut self.output);
         let placed = std::mem::take(&mut self.placed);
         let used_bits = std::mem::take(&mut self.used_bits);
+        let checks = std::mem::take(&mut self.checks);
+        let origin = std::mem::replace(&mut self.origin, Expr::Constant(0));
+        let open = std::mem::take(&mut self.open);
         write(self)?;
-        if !self.placed.is_empty() {
-            self.fill_offsets(open)?;
+        if !self.placed.is_empty() || !self.checks.is_empty() {
+            self.find_end()?;
+            self.fill_offsets()?;
         }
+        self.open = open;
+        self.origin = origin;
+        self.checks = checks;
         self.used_bits = used_bits;
         self.placed = placed;
         Ok(std::mem::replace(&mut self.output, output))
     }
 
-    /// Adds what belongs to offsets to the output of the region. `open` tells whether
-    /// what is there so far reaches to the end of the region.
-    fn fill_offsets(&mut self, open: bool) -> Result<(), S::Error> {
+    /// Finds out how many bytes the region has, and sets and checks what depends on it.
+    fn find_end(&mut self) -> Result<(), S::Error> {
+        let mut placed = std::mem::take(&mut self.placed);
+        let checks = std::mem::take(&mut self.checks);
+        let names = self.program.names();
+        let ends = placed.iter().filter(|p| p.from_end.is_none());
+        let ends = ends.map(|p| p.offset.saturating_add(p.bytes.len()));
+        let written = ends.fold(self.output.len(), usize::max);
+        // Fields at offsets from the end follow everything else, if they can. Otherwise
+        // they have to lie within what is there.
+        let mut after = None;
+        if !self.open {
+            for p in &placed {
+                let end = p.from_end.as_ref().and_then(|offset| {
+                    let end = offset.solve(0, written as i128, &Scope::of(&[0]))?;
+                    usize::try_from(end).ok()
+                });
+                after = after.max(end);
+            }
+        }
+        let mut problem = None;
+        for end in after.into_iter().chain([written]) {
+            let found = place_from_end(&mut placed, written, end, names)
+                .and_then(|()| checks.iter().try_for_each(|check| check.run(end, names)));
+            match found {
+                Ok(()) => {
+                    self.placed = placed;
+                    return Ok(());
+                }
+                Err(error) => problem = problem.or(Some(error)),
+            }
+        }
+        Err(problem.expect("there is at least one end to try").into())
+    }
+
+    /// Adds what belongs to offsets to the output of the region.
+    fn fill_offsets(&mut self) -> Result<(), S::Error> {
         let mut placed = std::mem::take(&mut self.placed);
         placed.sort_by_key(|p| p.offset);
         let sequential = self.output.len();
@@ -556,7 +840,7 @@ impl<'a, S: Source> Encoder<'a, S> {
             ));
             return Err(in_field(error.into(), &self.program.names()[p.name]));
         }
-        if open && sequential < end {
+        if self.open && sequential < end {
             return fail(format!(
                 "a field reaches to the end of the data, but {} bytes at offsets follow",
                 end - sequential
@@ -588,26 +872,61 @@ impl<'a, S: Source> Encoder<'a, S> {
         if missing {
             return fail("the field with its offset needs a value");
         }
-        let offset = self.evaluate(offset, base)?;
-        let Ok(offset) = usize::try_from(offset) else {
-            return fail(format!("the offset {offset} is out of range"));
+        let (offset, from_end) = match self.fold(offset, base) {
+            Expr::Constant(offset) => match usize::try_from(offset) {
+                Ok(offset) => (offset, None),
+                Err(_) => return fail(format!("the offset {offset} is out of range")),
+            },
+            Expr::Problem(problem) => return fail(problem),
+            e => (0, Some(e)),
         };
+        let origin = from_end.clone().unwrap_or(Expr::Constant(offset as i128));
+        let origin = std::mem::replace(&mut self.origin, origin);
         let output = std::mem::take(&mut self.output);
+        let open = std::mem::take(&mut self.open);
         self.used_bits = 0;
         self.field(field, given, base, depth)?;
         self.used_bits = 0;
+        let open = std::mem::replace(&mut self.open, open);
+        self.origin = origin;
         let bytes = std::mem::replace(&mut self.output, output);
         self.placed.push(Placed {
             offset,
+            from_end,
             bytes,
             name: field.name,
-            open: field.ty.is_open(&self.program.schemes),
+            open,
         });
         Ok(())
     }
 
     fn evaluate(&self, e: &Expr, base: usize) -> Result<i128, S::Error> {
-        e.evaluate(&self.slots[base..]).or_else(fail)
+        e.evaluate(&self.scope(base)).or_else(fail)
+    }
+
+    /// What expressions refer to that do not depend on the end of the region.
+    fn scope(&self, base: usize) -> Scope<'_> {
+        Scope {
+            arrays: &self.arrays,
+            ..Scope::of(&self.slots[base..])
+        }
+    }
+
+    fn fold(&self, e: &Expr, base: usize) -> Expr {
+        let position = Expr::Constant(self.output.len() as i128);
+        let position = match &self.origin {
+            Expr::Constant(0) => position,
+            origin => Expr::Binary(Box::new(origin.clone()), Operator::Add, Box::new(position)),
+        };
+        e.fold(&self.scope(base), &position)
+    }
+
+    /// Adds a field or an element to the path of the checks after the first `from`.
+    #[inline]
+    fn locate(&mut self, from: usize, step: Step) {
+        for check in &mut self.checks[from..] {
+            check.path.push(step);
+        }
     }
 
     fn push_arguments(&mut self, arguments: &[Expr], base: usize) -> Result<(), S::Error> {
@@ -627,13 +946,11 @@ impl<'a, S: Source> Encoder<'a, S> {
         base: usize,
         depth: usize,
     ) -> Result<Vec<u8>, S::Error> {
-        let open = inner.is_open(&self.program.schemes);
-        self.region(open, |encoder| {
-            encoder.exporting(field, inner, value, base, depth)
-        })
+        self.region(|encoder| encoder.exporting(field, inner, value, base, depth))
     }
 
-    /// Writes a value and keeps the slots that the field exports from it.
+    /// Writes a value and keeps what expressions need from it: the slots that the field
+    /// exports, or lists of the values in an array.
     fn exporting(
         &mut self,
         field: &FieldPlan,
@@ -642,16 +959,63 @@ impl<'a, S: Source> Encoder<'a, S> {
         base: usize,
         depth: usize,
     ) -> Result<(), S::Error> {
-        let TypePlan::Scheme(id, arguments) = ty else {
+        let Some(kept) = &field.kept else {
             return self.value(ty, value, base, depth);
+        };
+        let (id, arguments) = match ty {
+            TypePlan::Scheme(id, arguments) => (id, arguments),
+            TypePlan::Array { element, size } => {
+                return self.collecting(kept, element, size, value, base, depth);
+            }
+            _ => unreachable!("only schemes and arrays have parts"),
         };
         let inner = self.slots.len();
         self.push_arguments(arguments, base)?;
-        self.scheme(*id, value, &field.exports, base, depth + 1)?;
-        for &(from, to) in &field.exports {
+        self.scheme(*id, value, &kept.exports, base, depth + 1)?;
+        for &(from, to) in &kept.exports {
             self.set(base + to, State::Given, self.slots[inner + from]);
         }
         self.remove_slots(inner);
+        Ok(())
+    }
+
+    /// Writes an array and keeps lists of its values.
+    #[inline(never)]
+    fn collecting(
+        &mut self,
+        kept: &Kept,
+        element: &'a TypePlan,
+        size: &'a SizePlan,
+        value: &S::Value,
+        base: usize,
+        depth: usize,
+    ) -> Result<(), S::Error> {
+        let collects = kept.collects.iter();
+        let mut lists: Vec<_> = collects.map(|c| (c.0.unwrap_or(0), Vec::new())).collect();
+        let index = self.arrays.index;
+        self.array(
+            element,
+            size,
+            value,
+            base,
+            depth,
+            match element {
+                TypePlan::Scheme(..) => &mut lists,
+                _ => &mut [],
+            },
+        )?;
+        self.arrays.index = index;
+        if !matches!(element, TypePlan::Scheme(..)) {
+            let enumeration = match element {
+                TypePlan::Enum(id, _) => Some(*id),
+                _ => None,
+            };
+            lists = vec![(0, self.numbers_in(value, enumeration)?)];
+        }
+        for ((_, slot), (_, list)) in kept.collects.iter().zip(lists) {
+            let list = self.add_list(list);
+            self.set(base + slot, State::Given, list);
+        }
         Ok(())
     }
 
@@ -660,18 +1024,45 @@ impl<'a, S: Source> Encoder<'a, S> {
         self.states.truncate(base);
     }
 
-    fn active_names(&self, body: &'a [Node], base: usize, names: &mut Vec<&'a str>) {
+    fn active_names(
+        &self,
+        body: &'a [Node],
+        value: &S::Value,
+        base: usize,
+        names: &mut Vec<&'a str>,
+    ) {
         for node in body {
             match node {
                 Node::Field(field) => names.push(&self.program.names()[field.name]),
                 Node::Endian(_) => {}
                 Node::Conditional(branches) => {
                     // The conditions were evaluated before, so this does not fail.
-                    let body = active(branches, &self.slots[base..]).unwrap_or(&[]);
-                    self.active_names(body, base, names);
+                    let body = match self.active(branches, base) {
+                        Ok(Some(body)) => body,
+                        _ => self.guess(branches, value, base).map_or(&[][..], |g| g.0),
+                    };
+                    self.active_names(body, value, base, names);
                 }
             }
         }
+    }
+
+    /// The body of the branch that applies, if any. `None` if this depends on the end of
+    /// the region; see [`guess`](Self::guess).
+    #[inline]
+    fn active(&self, branches: &'a [Branch], base: usize) -> Result<Option<&'a [Node]>, S::Error> {
+        for branch in branches {
+            if let Some(condition) = &branch.condition {
+                if branch.measured.is_some() {
+                    return Ok(None);
+                }
+                if self.evaluate(condition, base)? == 0 {
+                    continue;
+                }
+            }
+            return Ok(Some(&branch.body));
+        }
+        Ok(Some(&[]))
     }
 
     fn body(
@@ -687,15 +1078,24 @@ impl<'a, S: Source> Encoder<'a, S> {
                 Node::Field(field) => {
                     let given = self.source.field(value, field.name)?;
                     *used += usize::from(given.is_some());
+                    let checks = self.checks.len();
                     match &field.offset {
                         None => self.field(field, given, base, depth),
                         Some(offset) => self.at_offset(field, offset, given, base, depth),
                     }
                     .map_err(|e| in_field(e, &self.program.names()[field.name]))?;
+                    self.locate(checks, Step::Field(field.name));
                 }
                 Node::Endian(endian) => self.endian = Some(*endian),
                 Node::Conditional(branches) => {
-                    let body = active(branches, &self.slots[base..]).or_else(fail)?;
+                    let body = match self.active(branches, base)? {
+                        Some(body) => body,
+                        None => {
+                            let (body, checks) = self.guess(branches, value, base)?;
+                            self.checks.extend(checks);
+                            body
+                        }
+                    };
                     self.body(body, value, base, depth, used)?;
                 }
             }
@@ -737,7 +1137,9 @@ impl<'a, S: Source> Encoder<'a, S> {
                 self.output.extend_from_slice(&bytes);
                 return Ok(());
             }
-            (ty @ TypePlan::Scheme(..), Some(value)) if !field.exports.is_empty() => {
+            (ty @ (TypePlan::Scheme(..) | TypePlan::Array { .. }), Some(value))
+                if field.kept.is_some() =>
+            {
                 return self.exporting(field, ty, value, base, depth);
             }
             (ty @ TypePlan::String { .. }, Some(value)) if field.constant => {
@@ -808,55 +1210,15 @@ impl<'a, S: Source> Encoder<'a, S> {
                 self.float(self.source.float(value)?, *bits, *endian)
             }
             TypePlan::Scheme(id, arguments) => {
-                let inner = self.slots.len();
+                let (inner, kept) = (self.slots.len(), self.arrays.lists.len());
                 self.push_arguments(arguments, base)?;
                 self.scheme(*id, value, &[], 0, depth + 1)?;
                 self.remove_slots(inner);
+                self.arrays.lists.truncate(kept);
                 Ok(())
             }
             TypePlan::Array { element, size } => {
-                if let TypePlan::Integer(IntegerType {
-                    bits: 8,
-                    signed: false,
-                    ..
-                }) = **element
-                {
-                    if let Some(bytes) = self.source.bytes(value) {
-                        self.check_size(size, bytes.len(), "elements", base)?;
-                        self.output.extend_from_slice(&bytes);
-                        return Ok(());
-                    }
-                }
-                if let Some((number, endian)) = self.number(element) {
-                    let count = self.source.list_len(value)?;
-                    self.check_size(size, count, "elements", base)?;
-                    return self.numbers(value, count, number, endian);
-                }
-                let items = self.source.list(value)?;
-                self.check_size(size, items.len(), "elements", base)?;
-                if let SizePlan::Until(..) = size {
-                    if items.is_empty() {
-                        return fail("needs at least one element");
-                    }
-                }
-                for (index, item) in items.iter().enumerate() {
-                    let start = self.output.len();
-                    let result = match size {
-                        SizePlan::Until(condition, text) => {
-                            let last = index + 1 == items.len();
-                            self.until(element, item, condition, text, last, base, depth)
-                        }
-                        _ => self.value(element, item, base, depth),
-                    };
-                    let result = result.and_then(|()| match size {
-                        SizePlan::Rest if self.output.len() == start => {
-                            fail("takes no bytes, so reading the array would never end")
-                        }
-                        _ => Ok(()),
-                    });
-                    result.map_err(|e| in_element(e, index))?;
-                }
-                Ok(())
+                self.array(element, size, value, base, depth, &mut [])
             }
             TypePlan::String { encoding, size } => {
                 let text = self.source.string(value)?;
@@ -864,6 +1226,73 @@ impl<'a, S: Source> Encoder<'a, S> {
             }
             TypePlan::Sized { .. } => unreachable!("only fields are regions"),
         }
+    }
+
+    /// Writes an array. If the elements are schemes, adds their values to `lists`, each of
+    /// which is there with its slot in the element.
+    #[inline]
+    fn array(
+        &mut self,
+        element: &'a TypePlan,
+        size: &'a SizePlan,
+        value: &S::Value,
+        base: usize,
+        depth: usize,
+        lists: &mut [(usize, Vec<i128>)],
+    ) -> Result<(), S::Error> {
+        if let TypePlan::Integer(IntegerType {
+            bits: 8,
+            signed: false,
+            ..
+        }) = *element
+        {
+            if let Some(bytes) = self.source.bytes(value) {
+                self.check_size(size, bytes.len(), "elements", base)?;
+                self.output.extend_from_slice(&bytes);
+                return Ok(());
+            }
+        }
+        if let Some((number, endian)) = self.number(element) {
+            let count = self.source.list_len(value)?;
+            self.check_size(size, count, "elements", base)?;
+            return self.numbers(value, count, number, endian);
+        }
+        let items = self.source.list(value)?;
+        self.check_size(size, items.len(), "elements", base)?;
+        if let SizePlan::Until(..) = size {
+            if items.is_empty() {
+                return fail("needs at least one element");
+            }
+        }
+        for (index, item) in items.iter().enumerate() {
+            let start = self.output.len();
+            let checks = self.checks.len();
+            self.arrays.index = index;
+            let until = match size {
+                SizePlan::Until(condition, text, measured) => Some((
+                    condition,
+                    text.as_str(),
+                    *measured,
+                    index + 1 == items.len(),
+                )),
+                _ => None,
+            };
+            let result = match element {
+                TypePlan::Scheme(id, arguments) if until.is_some() || !lists.is_empty() => {
+                    self.scheme_element(*id, arguments, item, until, base, depth, lists)
+                }
+                _ => self.value(element, item, base, depth),
+            };
+            let result = result.and_then(|()| match size {
+                SizePlan::Rest if self.output.len() == start => {
+                    fail("takes no bytes, so reading the array would never end")
+                }
+                _ => Ok(()),
+            });
+            result.map_err(|e| in_element(e, index))?;
+            self.locate(checks, Step::Element(index));
+        }
+        Ok(())
     }
 
     /// The type and the byte order of the elements that `numbers` can write.
@@ -948,32 +1377,46 @@ impl<'a, S: Source> Encoder<'a, S> {
         Ok(())
     }
 
-    /// Writes an element of an array that ends with the first element for which
-    /// `condition` is true.
+    /// Writes an element that is a scheme, and uses its values. `until` has the condition at
+    /// the end of the array, how the schema writes it, whether it depends on the end of the
+    /// region, and whether this is the last element. See [`array`](Self::array) for `lists`.
     #[allow(clippy::too_many_arguments)]
-    fn until(
+    fn scheme_element(
         &mut self,
-        element: &'a TypePlan,
+        id: usize,
+        arguments: &'a [Expr],
         value: &S::Value,
-        condition: &Expr,
-        text: &str,
-        last: bool,
+        until: Option<(&'a Expr, &'a str, bool, bool)>,
         base: usize,
         depth: usize,
+        lists: &mut [(usize, Vec<i128>)],
     ) -> Result<(), S::Error> {
-        let TypePlan::Scheme(id, arguments) = element else {
-            unreachable!("the loader checks that the elements are schemes");
-        };
-        let inner = self.slots.len();
+        let (inner, kept) = (self.slots.len(), self.arrays.lists.len());
         self.push_arguments(arguments, base)?;
-        self.scheme(*id, value, &[], 0, depth + 1)?;
-        let ends = self.evaluate(condition, inner)? != 0;
-        self.remove_slots(inner);
-        match (ends, last) {
-            (true, false) => fail(format!("ends the array (`{text}`), but elements follow")),
-            (false, true) => fail(format!("is the last element, but not `{text}`")),
-            _ => Ok(()),
+        self.scheme(id, value, &[], 0, depth + 1)?;
+        for (slot, list) in lists {
+            list.push(self.slots[inner + *slot]);
         }
+        if let Some((condition, text, measured, last)) = until {
+            let e = if measured {
+                self.fold(condition, inner)
+            } else {
+                Expr::Constant(self.evaluate(condition, inner)?)
+            };
+            match e {
+                Expr::Constant(value) => check_until(value != 0, last, text)?,
+                Expr::Problem(problem) => return fail(problem),
+                e => self.checks.push(Check {
+                    e,
+                    text,
+                    expected: Expected::Until(last),
+                    path: Vec::new(),
+                }),
+            }
+        }
+        self.remove_slots(inner);
+        self.arrays.lists.truncate(kept);
+        Ok(())
     }
 
     /// Continues the current run of bits, from the highest bit of each byte down.
@@ -1008,13 +1451,33 @@ impl<'a, S: Source> Encoder<'a, S> {
     }
 
     fn check_size(
-        &self,
-        size: &SizePlan,
+        &mut self,
+        size: &'a SizePlan,
         actual: usize,
-        unit: &str,
+        unit: &'static str,
         base: usize,
     ) -> Result<(), S::Error> {
-        let expected = match size.evaluate(&self.slots[base..]) {
+        if let SizePlan::Rest = size {
+            self.open = true;
+        }
+        if let SizePlan::Measured(e, text) = size {
+            match self.fold(e, base) {
+                Expr::Constant(_) => {}
+                Expr::Problem(problem) => {
+                    return fail(format!("the size cannot be computed: {problem}"));
+                }
+                e => {
+                    self.checks.push(Check {
+                        e,
+                        text,
+                        expected: Expected::Size(actual, unit),
+                        path: Vec::new(),
+                    });
+                    return Ok(());
+                }
+            }
+        }
+        let expected = match size.evaluate(&self.scope(base)) {
             None => return Ok(()),
             Some(Ok(expected)) => expected,
             Some(Err(problem)) => return fail(format!("the size cannot be computed: {problem}")),
@@ -1024,7 +1487,7 @@ impl<'a, S: Source> Encoder<'a, S> {
         }
         match size {
             SizePlan::Slot(_, text) | SizePlan::Expression(_, text) => {
-                fail(format!("has {actual} {unit}, but `{text}` is {expected}"))
+                fail(wrong_size(actual, unit, text, expected))
             }
             _ => fail(format!("has {actual} {unit}, but needs {expected}")),
         }
@@ -1075,7 +1538,7 @@ impl<'a, S: Source> Encoder<'a, S> {
         &mut self,
         text: &str,
         encoding: Encoding,
-        size: &SizePlan,
+        size: &'a SizePlan,
         base: usize,
     ) -> Result<(), S::Error> {
         let actual = encoding.encoded_len(text);
@@ -1139,6 +1602,48 @@ fn check_range<E: Failure>(value: i128, min: i128, max: i128) -> Result<(), E> {
     } else {
         fail(format!("{value} is out of range ({min} to {max})"))
     }
+}
+
+/// Sets the offsets that depend on the end of the region, for a region with `end` bytes.
+/// `written` is how many bytes there are without these fields.
+fn place_from_end(
+    placed: &mut [Placed],
+    written: usize,
+    end: usize,
+    names: &[String],
+) -> Result<(), CodecError> {
+    let mut last = written;
+    for p in placed {
+        let Some(offset) = &p.from_end else {
+            continue;
+        };
+        let offset = offset.evaluate(&Scope::of(&[end as i128]));
+        let size = p.bytes.len();
+        let start = match offset {
+            Ok(offset) => place_before(offset, size, end).ok_or_else(|| {
+                format!("takes {size} bytes at the offset {offset}, but the data ends at {end}")
+            }),
+            Err(problem) => Err(problem.to_string()),
+        };
+        match start {
+            Ok(start) => p.offset = start,
+            Err(message) => return Err(in_field(CodecError::new(message), &names[p.name])),
+        }
+        last = last.max(p.offset + size);
+    }
+    if last != end {
+        return Err(CodecError::new(format!(
+            "the data ends at {last}, but the offsets need it to end at {end}"
+        )));
+    }
+    Ok(())
+}
+
+/// The names of all fields in a body, also those in conditional blocks.
+fn names_in(body: &[Node]) -> Vec<NameId> {
+    let mut names = Vec::new();
+    each_field(body, &mut |field| names.push(field.name));
+    names
 }
 
 fn contains(body: &[Node], name: &str, names: &[String]) -> bool {

@@ -1,7 +1,7 @@
 //! What the parser reads, before names are resolved and rules are checked.
 
 use crate::error::Pos;
-use crate::model::{BaseType, Encoding, Endian, IntegerType, Operator, VarintType};
+use crate::model::{BaseType, Encoding, Endian, Function, IntegerType, Operator, VarintType};
 
 #[derive(Debug)]
 pub struct Name {
@@ -102,7 +102,17 @@ pub struct Path {
 pub enum Expr {
     Binary(Box<Expr>, Operator, Box<Expr>),
     Path(Path),
+    Element(Box<Element>),
+    Function(Function, Pos),
     Integer(i128),
+}
+
+/// `array[index]` or `array[index].member`.
+#[derive(Debug)]
+pub struct Element {
+    pub array: Path,
+    pub index: Expr,
+    pub member: Option<Path>,
 }
 
 #[derive(Debug)]

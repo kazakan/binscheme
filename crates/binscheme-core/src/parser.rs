@@ -1,7 +1,9 @@
 use crate::ast::*;
 use crate::error::{Error, Pos, Result};
 use crate::lexer::{tokenize, Token};
-use crate::model::{BaseType, Encoding, Endian, IntegerType, Operator, VarintEncoding, VarintType};
+use crate::model::{
+    BaseType, Encoding, Endian, Function, IntegerType, Operator, VarintEncoding, VarintType,
+};
 
 /// Limits how deeply conditionals, types, values and parentheses nest, so that a
 /// schema file cannot overflow the stack.
@@ -369,18 +371,61 @@ impl Parser {
             self.expect(")")?;
             return Ok(inner);
         }
+        if self.at_function() {
+            return self.function();
+        }
         match (self.peek(), names) {
             (Token::Integer(_) | Token::Symbol("-"), _) => Ok(Expr::Integer(self.integer()?)),
             (Token::Ident(_), Names::Plain) => {
-                Ok(Expr::Path(self.path("a field or an enum member")?))
+                let path = self.path("a field or an enum member")?;
+                self.element(path, names, operators)
             }
             (_, Names::Plain) => self.expected("a field, an enum member or an integer"),
             (Token::Symbol("$"), Names::Dollar) => {
                 self.bump();
-                Ok(Expr::Path(self.path("a field name after `$`")?))
+                let path = self.path("a field name after `$`")?;
+                self.element(path, names, operators)
             }
             (_, Names::Dollar) => self.expected("an integer or a `$` field reference"),
         }
+    }
+
+    /// Whether a function follows. Its name is not reserved: nothing else in an expression
+    /// is a name before `(`.
+    fn at_function(&self) -> bool {
+        matches!(self.peek(), Token::Ident(_)) && *self.peek_after(1) == Token::Symbol("(")
+    }
+
+    fn function(&mut self) -> Result<Expr> {
+        const ALL: [Function; 3] = [Function::Remaining, Function::End, Function::Index];
+        let found = ALL.into_iter().find(|f| self.at_word(f.as_str()));
+        let Some(function) = found else {
+            return self.expected("`remaining()`, `end()` or `index()`");
+        };
+        let pos = self.pos();
+        self.bump();
+        self.expect("(")?;
+        self.expect(")")?;
+        Ok(Expr::Function(function, pos))
+    }
+
+    /// Reads what follows a path: the index of an element, and a field of the element.
+    fn element(&mut self, array: Path, names: Names, operators: &mut usize) -> Result<Expr> {
+        if !self.eat("[") {
+            return Ok(Expr::Path(array));
+        }
+        let index = self.nested(|p| p.expression(CALCULATION, names, operators))?;
+        self.expect("]")?;
+        let member = if self.eat(".") {
+            Some(self.path("a name after `.`")?)
+        } else {
+            None
+        };
+        Ok(Expr::Element(Box::new(Element {
+            array,
+            index,
+            member,
+        })))
     }
 
     fn path(&mut self, what: &str) -> Result<Path> {
@@ -479,7 +524,8 @@ impl Parser {
         if !matches!(
             self.peek(),
             Token::Integer(_) | Token::Symbol("$" | "(" | "-")
-        ) {
+        ) && !self.at_function()
+        {
             return self.expected("a size or a `$` field reference");
         }
         Ok(Size::Expression(self.calculation()?, pos))

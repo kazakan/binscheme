@@ -164,8 +164,31 @@ pub struct Expression {
 pub enum Operand {
     Expression(Box<Expression>),
     Field(FieldReference),
+    Element(Box<ElementReference>),
+    Function(Function),
     EnumMember(EnumMemberReference),
     Integer(i128),
+}
+
+/// A value that depends on the place in the data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Function {
+    /// How many bytes are left in the region.
+    Remaining,
+    /// The offset of the end of the region.
+    End,
+    /// The position of the current element in its array.
+    Index,
+}
+
+impl Function {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Remaining => "remaining",
+            Self::End => "end",
+            Self::Index => "index",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,6 +307,15 @@ impl FieldReference {
     pub fn path(&self) -> String {
         self.segments.join(".")
     }
+}
+
+/// A reference to an element of an array, such as `$sizes[0]` or `$entries[0].size`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElementReference {
+    pub array: FieldReference,
+    pub index: Operand,
+    /// The field of the element, if the elements are schemes.
+    pub member: Option<FieldReference>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -421,7 +453,9 @@ impl Encoding {
 pub enum Size {
     Fixed(u64),
     Field(FieldReference),
-    /// A calculation with fields.
+    Element(Box<ElementReference>),
+    Function(Function),
+    /// A calculation that depends on the data.
     Expression(Box<Expression>),
     /// Everything up to the end of the region.
     Rest,

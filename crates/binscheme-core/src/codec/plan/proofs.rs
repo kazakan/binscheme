@@ -157,9 +157,9 @@ fn solve_division_by_the_slot() {
     let (target, slot) = (i128::from(target), i128::from(slot));
     let dividend = Box::new(Expr::Constant(dividend.into()));
     let e = Expr::Binary(dividend, Operator::Div, Box::new(Expr::Slot(0)));
-    if e.evaluate(&[slot]) == Ok(target) {
-        let value = e.solve(0, target, &[0]).unwrap();
-        assert!(e.evaluate(&[value]) == Ok(target));
+    if e.evaluate(&Scope::of(&[slot])) == Ok(target) {
+        let value = e.solve(0, target, &Scope::of(&[0])).unwrap();
+        assert!(e.evaluate(&Scope::of(&[value])) == Ok(target));
         assert!(value.abs() <= slot.abs());
     }
     std::mem::forget(e);

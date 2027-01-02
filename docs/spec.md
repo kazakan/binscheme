@@ -227,7 +227,7 @@ A fixed-size or dynamically-sized list of elements.
 `array<TYPE, (SIZE | ... | until (CONDITION))>`
 
 *   `TYPE`: Can be any primitive type, enum, scheme name, or another array or string type.
-*   `SIZE`: The number of elements: an integer, a reference to a previously defined integer field such as `$count`, or a calculation such as `$length - 8`. See 4.3.4.
+*   `SIZE`: The number of elements: an integer, a reference to a previously defined integer field such as `$count` or to an element of an array such as `$sizes[0]`, or a calculation such as `$length - 8`. See 4.3.4.
 *   `...`: As many elements as there are until the end of the data. See 4.3.5.
 *   `until (CONDITION)`: Elements up to and including the first one for which the condition is true.
 
@@ -260,7 +260,7 @@ scheme Chunks {
 };
 ```
 
-The elements of an array with `until` must be schemes. The names in the condition are fields of the element that was just read, or enum members. When writing, the condition must be true for the last element and for no other, and there must be at least one element.
+The elements of an array with `until` must be schemes. The names in the condition are fields of the element that was just read, or enum members. `remaining()` (see 4.9) counts from the end of that element. When writing, the condition must be true for the last element and for no other, and there must be at least one element.
 
 **Array of a bit type:**
 ```
@@ -319,7 +319,7 @@ scheme Entry {
 A string with `until 0` ends at the first zero code unit, which is not part of the value. When writing, the zero is added, and a text that contains a zero is an error.
 
 #### 4.3.4. Sizes
-A size is an integer, a field reference, or a calculation with them. `$FIELD_REF` names an integer field that is serialized before the field using it, or a parameter of the scheme (see 4.7). To reach a field of a nested scheme, separate the names with `.`, as in `$header.length`.
+A size is an integer, a field reference, an element of an array (see 4.10), a function (see 4.9), or a calculation with them. `$FIELD_REF` names an integer field that is serialized before the field using it, or a parameter of the scheme (see 4.7). To reach a field of a nested scheme, separate the names with `.`, as in `$header.length`.
 
 Calculations are described in 4.8. A size can use the operators that calculate, but not those that compare, and no enum members. A negative size or offset is an error.
 
@@ -349,6 +349,7 @@ When writing:
 *   If a value is given and the size calculated from it differs from the actual size, it is an error.
 *   If several fields refer to the same size field, they must lead to the same value.
 *   A size that does not fit in the referenced field's type is an error.
+*   Nothing is computed from a size that uses `remaining()` or `end()`, and elements of an array are not computed.
 *   A size is not computed from a `sized` field if the size itself decides, in a condition, whether that field is there.
 
 A size field's default value does not count as a given value: it is only used if the value cannot be computed.
@@ -447,6 +448,7 @@ When reading:
 
 When writing:
 *   Offsets are not computed: a field that `OFFSET` refers to needs a value.
+*   An offset that uses `end()` or `remaining()` is described in 4.9.
 *   Bytes that belong to no field are written as `0x00`.
 *   Fields may overlap only if they write the same bytes.
 *   A field that would extend something that reaches to the end of the data (`...`) is an error.
@@ -481,7 +483,7 @@ scheme Image(width, height) {
 };
 ```
 
-A field whose type is such a scheme gives a value for each parameter, in the same order. An argument is written like a size, and it may also refer to an enum field and be negative. Parameters are not part of the data. Parameters and fields of a scheme share their names, so a field cannot have the name of a parameter.
+A field whose type is such a scheme gives a value for each parameter, in the same order. An argument is written like a size, and it may also refer to an enum field and be negative. It cannot use `remaining()` or `end()` (see 4.9). Parameters are not part of the data. Parameters and fields of a scheme share their names, so a field cannot have the name of a parameter.
 
 To read or write a scheme with parameters on its own, the caller gives their values.
 
@@ -530,6 +532,95 @@ Numbers have no fixed width. A negative number acts as if its two's complement h
 **Comparing:** Integers are compared by their mathematical value, whatever their types. There is no C-style conversion between signed and unsigned: an `int64_be` field holding `-1` is less than every `uint64_be` value.
 
 **Logic:** A value is true when it is not `0`. A condition, and each side of `&&` and `||`, may therefore be a single field: `if (flag)` means `if (flag != 0)`. A comparison gives `1` when it holds and `0` when it does not.
+
+### 4.9. Functions
+
+A function gives a number that depends on the place in the data. It is written with parentheses, and without `$` also in sizes:
+
+*   `remaining()`: how many bytes are left until the end of the innermost `sized` region, or of the whole input.
+*   `end()`: the offset of this end, counted like the offsets in 4.6. `at (end() - 4)` is 4 bytes before the end.
+*   `index()`: the position of the current element in the innermost array around it. The first element has the position 0.
+
+```
+scheme Gzip {
+    array<uint8_be, 10> header;
+    array<uint8_be, remaining() - 8> data; // all but the last 8 bytes
+    uint32_le crc;
+    uint32_le size;
+};
+
+scheme Padded {
+    uint8_be flags;
+    if (flags & 0x20) {
+        at (end() - 1) uint8_be padding;   // the last byte
+        array<uint8_be, remaining() - $padding> data;
+        array<uint8_be, $padding - 1> zeros;
+    } else {
+        array<uint8_be, ...> all;
+    }
+    // Nothing can follow here, because `all` reaches to the end.
+};
+
+scheme Option {
+    bit4 number;
+    bit4 length;
+    array<uint8_be, $length> value;
+};
+
+scheme Options {
+    if (remaining() > 0) {
+        array<Option, until (remaining() == 0 || number == 15)> options;
+    }
+    if (remaining() > 0) {
+        array<uint8_be, ...> payload;
+    }
+};
+```
+
+The names of the functions are not reserved: `remaining` without parentheses is a field.
+
+`remaining()` and `end()` can be used in conditions, sizes and offsets, but not in arguments, and not in the index of an element. `remaining()` counts from the place of the expression: a condition stands before the fields of its branch, and a size before its field or array element. A byte of which bit fields have used a part does not count. In `sized<TYPE, SIZE>`, `SIZE` stands outside of the region and `TYPE` inside of it. In the offset of a field, `remaining()` counts from the end of the field before it, and in the type of this field from its offset.
+
+`index()` can be used in the sizes and arguments of the element type of an array: in `array<array<uint8_be, index() + 1>, 3>`, the inner arrays have 1, 2 and 3 elements.
+
+When writing, the end is only known after everything else in the region is written. Therefore:
+
+*   If a condition depends on the end, the given values decide which branch applies. It is the branch that leaves the fewest given values without a field. Of several such branches, it is the one with the fewest fields without a value, and then the first one. That no branch applies counts as an empty last branch, unless there is an `else`.
+*   Fields at an offset that depends on the end follow everything else in the region, as close as possible. If this contradicts a condition or a size, they lie within what the other fields have written.
+*   When the end is known, a condition, size or offset that does not fit it is an error.
+
+### 4.10. Elements of Arrays
+
+`$ARRAY[INDEX]` is the value of an element of an array that is serialized before. If the elements are schemes, `.` and the path of a field follow, as in `$entries[0].size`. Conditions leave out the `$`, as for fields: `if (entries[0].size > 4)`.
+
+```
+scheme Entry {
+    uint32_be tag;
+    uint32_be size;
+};
+
+scheme Container {
+    uint8_be count;
+    array<Entry, $count> entries;
+    array<array<uint8_be, $entries[index()].size>, $count> parts; // one for each entry
+};
+
+scheme Glyph(from, to) {
+    at ($from) array<uint8_be, $to - $from> outline;
+};
+
+scheme Font {
+    uint16_be count;
+    array<uint32_be, $count + 1> offsets;
+    array<Glyph($offsets[index()], $offsets[index() + 1]), $count> glyphs;
+};
+```
+
+`INDEX` is a calculation like a size. The first element has the index 0. An index outside of the array is an error.
+
+The value must be an integer, or an enum where a field with an enum could be used as well. The array may also be in a `sized` region or in a nested scheme, as in `$table.offsets[0]`. Elements of an array of arrays cannot be used.
+
+When writing, the elements are not computed from the data that uses them. They must be given.
 
 ## 5. Data Instance Definition
 
@@ -598,7 +689,7 @@ Field names must be unique within a scheme, except that different branches of th
 
 ### 6.5. `Expression`
 Represents a binary operation in a condition, a size, an offset or an argument.
-- `left`, `right`: An `Expression`, a `FieldReference`, an `EnumMemberReference`, or an integer.
+- `left`, `right`: An `Expression`, a `FieldReference`, an `ElementReference`, a `FunctionCall`, an `EnumMemberReference`, or an integer.
 - `op` (text): The operator, such as `==`, `&&`, `+` or `<<`.
 
 ### 6.6. `Field`
@@ -607,7 +698,7 @@ Represents a single field within a `Scheme` or `ConditionalBlock`.
 - `type` (Type): An object representing the field's type.
 - `default` (value, optional): The default value for the field, or the value of a constant.
 - `constant` (true or false): Whether the field is a `const`.
-- `offset` (Expression, FieldReference, integer or none): Where the field is, if it is at an offset.
+- `offset` (Expression, FieldReference, ElementReference, FunctionCall, integer or none): Where the field is, if it is at an offset.
 
 ### 6.7. `Enum`
 Represents an `enum` definition.
@@ -626,16 +717,22 @@ Represents a data `instance` definition.
 - **`VarintType(Type)`**: `bits`, `signed`, `encoding` (`leb128` or `zigzag`)
 - **`FloatType(Type)`**: `bits`, `endian`
 - **`BitType(Type)`**: `bits`
-- **`SchemeType(Type)`**: Represents a field whose type is another scheme. `name`, and `arguments` (ordered list of Expression, FieldReference or integer).
+- **`SchemeType(Type)`**: Represents a field whose type is another scheme. `name`, and `arguments` (ordered list of Expression, FieldReference, ElementReference, FunctionCall or integer).
 - **`EnumType(Type)`**: Represents a field whose type is an enum.
-- **`ArrayType(Type)`**: `element_type`, `size` (which is an integer, `FieldReference`, `Expression`, `Rest` or `Until`). A calculation without references is stored as its result.
-- **`StringType(Type)`**: `encoding`, `size` (which is an integer, `FieldReference`, `Expression`, `Rest` or `UntilZero`).
-- **`SizedType(Type)`**: `type`, `size` (which is an integer, `FieldReference` or `Expression`).
+- **`ArrayType(Type)`**: `element_type`, `size` (which is an integer, `FieldReference`, `ElementReference`, `FunctionCall`, `Expression`, `Rest` or `Until`). A calculation without references is stored as its result.
+- **`StringType(Type)`**: `encoding`, `size` (which is an integer, `FieldReference`, `ElementReference`, `FunctionCall`, `Expression`, `Rest` or `UntilZero`).
+- **`SizedType(Type)`**: `type`, `size` (which is an integer, `FieldReference`, `ElementReference`, `FunctionCall` or `Expression`).
 - **`Rest`**: The size `...`.
 - **`Until`**: The size `until (CONDITION)`, with the `condition` as an Expression.
 - **`UntilZero`**: The size `until 0`.
 - **`FieldReference`**: Represents a reference to another field (e.g., `$list_size`).
   - `path` (text): The path to the referenced field (e.g., "list_size" or "header.length").
+- **`ElementReference`**: Represents a reference to an element of an array (e.g., `$entries[0].size`).
+  - `array` (text): The path to the array (e.g., "entries").
+  - `index` (Expression, FieldReference, ElementReference, FunctionCall, EnumMemberReference or integer): The index.
+  - `member` (text or none): The path to a field of the element (e.g., "size"), if the elements are schemes.
+- **`FunctionCall`**: Represents a function (e.g., `remaining()`).
+  - `name` (text): `remaining`, `end` or `index`.
 - **`EnumMemberReference`**: Represents a reference to a member of an enum (e.g., `PacketType.CHAT_MESSAGE`).
   - `path` (text): The full path to the enum member.
 

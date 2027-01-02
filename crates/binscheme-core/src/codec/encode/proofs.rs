@@ -34,8 +34,12 @@ fn encoder<'a>(program: &'a Program, source: &'a Values<'a>) -> Encoder<'a, Valu
         endian: kani::any(),
         slots: Vec::new(),
         states: Vec::new(),
+        arrays: Arrays::default(),
         regions: Vec::new(),
         placed: Vec::new(),
+        checks: Vec::new(),
+        origin: Expr::Constant(0),
+        open: false,
     };
     kani::assume(encoder.is_valid());
     encoder
@@ -45,6 +49,11 @@ fn encoder<'a>(program: &'a Program, source: &'a Values<'a>) -> Encoder<'a, Valu
 #[kani::stub(std::fmt::format, no_text)]
 fn ranges() {
     let _ = check_range::<CodecError>(kani::any(), kani::any(), kani::any());
+}
+
+#[kani::proof_for_contract(place_before)]
+fn places_before_the_end() {
+    place_before(kani::any(), kani::any(), kani::any());
 }
 
 #[kani::proof_for_contract(narrow)]

@@ -55,6 +55,22 @@ class FieldReference:
 
 
 @dataclass
+class ElementReference:
+    """An element of an array, or a field of the element if member is not None."""
+
+    array: str
+    index: "Operand"
+    member: Optional[str] = None
+
+
+@dataclass
+class FunctionCall:
+    """A value that depends on the place in the data."""
+
+    name: str  # "remaining", "end" or "index"
+
+
+@dataclass
 class EnumMemberReference:
     path: str
 
@@ -79,13 +95,13 @@ class UntilZero:
 @dataclass
 class ArrayType(Type):
     element_type: Type
-    size: Union[int, FieldReference, "Expression", Rest, Until]
+    size: Union["Size", Rest, Until]
 
 
 @dataclass
 class StringType(Type):
     encoding: str  # "string_utf8", "string_utf16_le" or "string_utf16_be"
-    size: Union[int, FieldReference, "Expression", Rest, UntilZero]
+    size: Union["Size", Rest, UntilZero]
 
 
 @dataclass
@@ -93,7 +109,7 @@ class SizedType(Type):
     """A value that takes exactly size bytes."""
 
     type: Type
-    size: Union[int, FieldReference, "Expression"]
+    size: "Size"
 
 
 @dataclass
@@ -105,7 +121,8 @@ class Expression:
     right: "Operand"
 
 
-Operand = Union[Expression, FieldReference, EnumMemberReference, int]
+Size = Union[int, FieldReference, ElementReference, FunctionCall, Expression]
+Operand = Union[Size, EnumMemberReference]
 
 
 @dataclass
