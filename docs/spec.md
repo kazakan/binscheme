@@ -161,10 +161,10 @@ enum WireType : uint8_leb128 {
 
 scheme Message {
     uint32_leb128 tag;         // the field number and 3 bits for the wire type
-    if ((tag & 7) == WireType.BYTES) {
+    if (tag & 7 == WireType.BYTES) {
         uint32_leb128 length;
         string_utf8<$length> text;
-    } else if ((tag & 7) == WireType.VARINT) {
+    } else if (tag & 7 == WireType.VARINT) {
         uint64_leb128 number;
     }
 };
@@ -321,7 +321,7 @@ A string with `until 0` ends at the first zero code unit, which is not part of t
 #### 4.3.4. Sizes
 A size is an integer, a field reference, or a calculation with them. `$FIELD_REF` names an integer field that is serialized before the field using it, or a parameter of the scheme (see 4.7). To reach a field of a nested scheme, separate the names with `.`, as in `$header.length`.
 
-The operators are `+`, `-`, `*`, `/`, `%`, `<<`, `>>`, `&`, `^` and `|`, with the precedence of C (see 4.4), and parentheses. `/` rounds towards zero. A negative size or offset, a division by zero and a result outside of -2^127 to 2^127 - 1 are errors.
+The operators are `+`, `-`, `*`, `/`, `%`, `<<`, `>>`, `&`, `^` and `|`, with the precedence in 4.4, and parentheses. `/` rounds towards zero. A negative size or offset, a division by zero and a result outside of -2^127 to 2^127 - 1 are errors.
 
 The last five work on the bits of a number:
 
@@ -390,29 +390,29 @@ You can conditionally include fields based on the value of a previously defined 
 
 **Operators:** `&&`, `||`, `==`, `!=`, `>`, `>=`, `<`, `<=`, `|`, `^`, `&`, `<<`, `>>`, `+`, `-`, `*`, `/`, `%`
 
-Precedence follows C. From the tightest to the loosest:
+From the tightest to the loosest:
 
 1.  `( )`
 2.  `*`, `/`, `%`
 3.  `+`, `-`
 4.  `<<`, `>>`
-5.  `>`, `>=`, `<`, `<=`
-6.  `==`, `!=`
-7.  `&`
-8.  `^`
-9.  `|`
+5.  `&`
+6.  `^`
+7.  `|`
+8.  `>`, `>=`, `<`, `<=`
+9.  `==`, `!=`
 10. `&&`
 11. `||`
 
-The operators that calculate work as in 4.3.4.
+This is the precedence of C, except that `&`, `^` and `|` bind tighter than comparisons, as in Python and Rust. `flags & 4 == 4` means `(flags & 4) == 4`.
 
-In C, `flags & 4 == 4` means `flags & (4 == 4)`, while many other languages read it as `(flags & 4) == 4`. To avoid this trap, `&`, `^` or `|` next to a comparison without parentheses is an error:
+The operators that calculate work as in 4.3.4.
 
 ```
 scheme Options {
     uint8_be flags;
-    if (flags & 0x80) { uint32_be id; }           // the highest bit is set
-    if ((flags & 0x03) == 2) { uint16_be size; }  // the parentheses are required
+    if (flags & 0x80) { uint32_be id; }         // the highest bit is set
+    if (flags & 0x03 == 2) { uint16_be size; }  // the value of the lowest two bits
 };
 ```
 

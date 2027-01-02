@@ -26,8 +26,8 @@ data, from Python and from Rust.
   `endian = le;` or `endian = be;` sets while the data is read.
 - Spec: calculations in sizes and conditions, such as `array<uint8_be, $length - 8>` and
   `if (flags & 0x80)`, with `+ - * / %`, `& | ^ << >>` and parentheses. Omitted size
-  fields are still computed where the calculation can be undone. Next to a comparison,
-  `&`, `|` and `^` need parentheses, because languages disagree on what comes first.
+  fields are still computed where the calculation can be undone. `flags & 4 == 4` means
+  `(flags & 4) == 4`, as in Python and Rust but not in C.
 - Spec: hexadecimal integers, such as `0xFF`.
 - Spec: `...` as a size takes the rest of the data.
 - Spec: `sized<Body, $length>` limits a field to a number of bytes.
