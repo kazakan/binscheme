@@ -1,0 +1,77 @@
+// MQTT 3.1.1 control packets.
+
+scheme Mqtt {
+    array<Packet, ...> packets;
+}
+
+scheme Packet {
+    bit4 type;
+    bit1 duplicate;
+    bit2 quality;
+    bit1 retain;
+    uint32_leb128 length;
+    sized<PacketBody($type, $quality), $length> body;
+}
+
+scheme PacketBody(type, quality) {
+    if (type == 1) {
+        Connect connect;
+    } else if (type == 2) {
+        bit7 reserved;
+        bit1 session_present;
+        uint8_be return_code;
+    } else if (type == 3) {
+        Text topic;
+        if (quality > 0) {
+            uint16_be packet_id;
+        }
+        array<uint8_be, ...> message;
+    } else if (type == 8) {
+        uint16_be subscribe_id;
+        array<Subscription, ...> subscriptions;
+    } else if (type == 9) {
+        uint16_be acknowledged_id;
+        array<uint8_be, ...> return_codes;
+    } else if (type == 10) {
+        uint16_be unsubscribe_id;
+        array<Text, ...> topics;
+    } else {
+        array<uint8_be, ...> rest;  // the packet id of an acknowledgment, or nothing
+    }
+}
+
+scheme Text {
+    uint16_be length;
+    string_utf8<$length> text;
+}
+
+scheme Connect {
+    Text protocol;
+    uint8_be level;
+    bit1 has_user;
+    bit1 has_password;
+    bit1 will_retain;
+    bit2 will_quality;
+    bit1 has_will;
+    bit1 clean_session;
+    bit1 reserved;
+    uint16_be keep_alive;
+    Text client;
+    if (has_will) {
+        Text will_topic;
+        uint16_be will_length;
+        array<uint8_be, $will_length> will_message;
+    }
+    if (has_user) {
+        Text user;
+    }
+    if (has_password) {
+        uint16_be password_length;
+        array<uint8_be, $password_length> password;
+    }
+}
+
+scheme Subscription {
+    Text topic;
+    uint8_be quality;
+}

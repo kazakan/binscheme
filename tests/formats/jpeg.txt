@@ -1,0 +1,65 @@
+# Made with Pillow.
+scheme Jpeg
+
+[baseline with restart markers and escaped bytes]
+ff d8 ff e0 00 10 4a 46 49 46 00 01 01 00 00 01 00 01 00 00 ff fe 00 08 53 61 6d 70 6c 65 ff db
+00 43 00 05 03 04 04 04 03 05 04 04 04 05 05 05 06 07 0c 08 07 07 07 07 0f 0b 0b 09 0c 11 0f 12
+12 11 0f 11 11 13 16 1c 17 13 14 1a 15 11 11 18 21 18 1a 1d 1d 1f 1f 1f 13 17 22 24 22 1e 24 1c
+1e 1f 1e ff c0 00 0b 08 00 20 00 20 01 01 11 00 ff c4 00 18 00 00 03 01 01 00 00 00 00 00 00 00
+00 00 00 00 00 03 05 06 04 00 ff c4 00 26 10 00 03 01 01 00 02 02 02 00 07 01 00 00 00 00 00 01
+02 03 04 05 12 13 06 11 14 22 00 15 16 21 23 24 42 31 ff dd 00 04 00 02 ff da 00 08 01 01 00 00
+3f 00 3f 6f 3f 2b a3 cc 84 fa fa b5 f2 79 c8 f9 ce 9b 57 9f ea 93 dd 40 01 4c ae c2 15 d0 99 5b
+e9 99 7c c3 35 14 a2 d3 d5 e4 1c 73 71 66 cd c2 e3 7f 36 9f 83 e9 86 1c 9a 71 cb 92 cb 4a 67 89
+8f 94 61 3f 04 d5 55 3e d6 fe e8 0f 87 d2 2b 7d af db 37 ff d0 97 c9 1d fc be a8 d5 16 ce 1b 57
+fa 9f ec e4 3a 86 95 c9 a4 79 21 89 59 88 3b 00 7e a2 d1 0c 26 42 8f f2 53 f7 a6 ae ef c2 aa d2
+fb 73 cb a5 4c e7 67 4f 8f d1 47 9e 9b 64 5a 39 58 88 d4 89 ca 81 0e 86 f5 0b 12 0a bb 7d 0f d3
+f1 ff 00 ff d1 d1 b7 5e ea 72 f0 5f 91 da e5 24 16 9f 88 b6 0c 51 97 36 55 a0 48 fb de ae a7 3a
+32 28 f2 99 6f b6 14 a9 05 55 91 e7 be 3a 3a dc bc d8 be 51 f1 6e 7e 34 ac 3a cf 3d f8 31 f4 6a
+29 b1 e5 71 e1 f9 0f 56 a8 78 30 94 a6 8f e6 ca af 52 a3 c8 ba 9f e3 ff d2 ee 57 55 f1 f4 b6 72
+ba 5d 7c c1 fa 08 35 e1 e9 fb 05 51 bc a7 23 1d 3e eb d8 32 af 83 79 20 b7 db 25 22 85 49 f7 08
+9c 27 ac fc 7c f3 a5 70 2c 6c 77 d4 7f 4f 86 e5 b0 d2 8f 98 0f aa 00 54 49 1d d6 ff 00 f1 e4 89
+40 14 10 08 fe 3f ff d3 5f de e8 51 79 15 c1 2e 79 de b3 e8 a6 fc 7a 31 98 47 03 3d 11 a8 52 c8
+5f d8 92 a3 da 28 3f c8 19 7d eb 4f 3f de 68 50 f6 b8 9a 7e 37 a2 ad 93 7e 48 de 99 bf 39 f3 0c
+da 51 29 09 d8 d0 4f 46 68 cc 8f 57 98 60 4f 82 f8 10 8d ec 50 53 d9 ff d4 63 ce d1 f2 da 50 6e
+bf 53 4e 2e 60 c0 b7 c8 9e 6f 8b 1e 4d 52 35 47 84 a7 49 fb 9e 7e 9c fe 5e 1f 4b f6 47 dd 17 cb
+d9 e2 8f ab a5 39 b7 df 9f 4f 3f e3 7f 18 6e b9 ca 79 d9 f1 fb 2f 9e 59 1d 6c d4 d1 f7 9c 28 a0
+59 da a0 b4 fc 3e bf 46 f2 05 66 5b ff d5 3f 5f 77 5f e3 df 0d 9f 0a 5f 25 e6 f3 dc 49 ac 1b 12
+bd 00 ce 99 a1 a4 5b 33 f8 b8 aa 14 93 03 49 a2 06 ad 4b b0 52 49 a1 73 c7 e6 b9 a7 87 f9 76 4d
+58 ba 01 f1 0d 1d 1d 49 ed a4 7f 50 03 ac 11 0b 8a 32 20 93 d5 fe e6 cb 57 56 33 52 67 1f ff d6
+1e ac 7d 6f 93 73 f4 76 73 ed e7 0c 7f 85 1e 97 47 9b aa b3 a7 89 fb 65 13 14 9c e3 2f 1d 10 ff
+00 d6 f2 5a b8 7f fa 55 46 56 df 3b d7 3f 8c 74 78 f9 79 d4 e8 f3 7a 30 23 2c c4 3b 17 7c c9 9d
+08 25 ec 8b 21 46 1f da c4 bb c9 81 63 42 59 89 0e 9f ff d9
+
+segments = 9 elements
+segments[0].marker = Marker.JFIF
+segments[1].body.comment = "Sample"
+segments[3].marker = Marker.BASELINE
+segments[3].body.width = 32
+segments[3].body.height = 32
+segments[7].scan = 656 elements
+
+[progressive]
+ff d8 ff e0 00 10 4a 46 49 46 00 01 01 00 00 01 00 01 00 00 ff fe 00 08 53 61 6d 70 6c 65 ff db
+00 43 00 1b 12 14 17 14 11 1b 17 16 17 1e 1c 1b 20 28 42 2b 28 25 25 28 51 3a 3d 30 42 60 55 65
+64 5f 55 5d 5b 6a 78 99 81 6a 71 90 73 5b 5d 85 b5 86 90 9e a3 ab ad ab 67 80 bc c9 ba a6 c7 99
+a8 ab a4 ff c2 00 0b 08 00 08 00 10 01 01 11 00 ff c4 00 15 00 01 01 00 00 00 00 00 00 00 00 00
+00 00 00 00 00 02 04 ff da 00 08 01 01 00 00 00 01 90 ff 00 ff c4 00 17 10 00 03 01 00 00 00 00
+00 00 00 00 00 00 00 00 00 00 03 12 11 ff da 00 08 01 01 00 01 05 02 5c 63 24 ff c4 00 17 10 00
+03 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 21 31 61 ff da 00 08 01 01 00 06 3f 02 77 44 7f
+ff c4 00 18 10 00 02 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 31 51 61 81 ff da 00 08 01 01
+00 01 3f 21 80 0d 74 8f ff da 00 08 01 01 00 00 00 10 ff 00 ff c4 00 1c 10 00 01 04 03 01 00 00
+00 00 00 00 00 00 00 00 00 21 00 11 41 51 01 61 81 f0 ff da 00 08 01 01 00 01 3f 10 ee af 06 d4
+23 e0 4c d1 ea 5f ff d9
+
+segments = 16 elements
+segments[0].marker = Marker.JFIF
+segments[1].body.comment = "Sample"
+segments[3].marker = Marker.PROGRESSIVE
+segments[3].body.width = 16
+segments[3].body.height = 8
+segments[5].scan = 3 elements
+segments[7].scan = 3 elements
+segments[9].scan = 3 elements
+segments[11].scan = 4 elements
+segments[12].scan = 2 elements
+segments[14].scan = 10 elements

@@ -1,0 +1,33 @@
+# Made with Python's gzip. The header of the last one is put together by hand.
+scheme Gzip
+
+[without a name]
+1f 8b 08 00 01 00 00 00 02 ff cb 48 cd c9 c9 07 00 86 a6 10 36 05 00 00 00
+
+method = 8
+has_name = 0
+time = 1
+data = hex cb 48 cd c9 c9 07 00
+crc = 907060870
+size = 5
+
+[with a name]
+1f 8b 08 08 30 68 38 6b 02 ff 68 65 6c 6c 6f 2e 74 78 74 00 cb 48 cd c9 c9 cf 20 92 00 00 f5 dc
+93 7f 2d 00 00 00
+
+has_name = 1
+name = "hello.txt"
+time = 1798858800
+crc = 2140396789
+size = 45
+
+[all header fields]
+1f 8b 08 1e 05 00 00 00 00 ff 04 00 41 42 00 00 61 00 6e 6f 74 65 00 b2 72 cb 48 cd c9 c9 07 00
+86 a6 10 36 05 00 00 00
+
+extra = hex 41 42 00 00
+name = "a"
+comment = "note"
+header_crc = 29362
+data = hex cb 48 cd c9 c9 07 00
+size = 5

@@ -1,0 +1,72 @@
+// TrueType fonts: the tables, and the outlines of the glyphs.
+
+enum TableTag : uint32_be {
+    GLYF = 0x676C7966,  // the outlines
+    HEAD = 0x68656164,
+    LOCA = 0x6C6F6361,  // where the outlines are
+    MAXP = 0x6D617870,
+}
+
+scheme TrueType {
+    uint32_be version;
+    uint16_be table_count;
+    uint16_be search_range;
+    uint16_be entry_selector;
+    uint16_be range_shift;
+    array<Table, $table_count> tables;
+
+    FindTable(0x68656164, 12, $table_count) head;
+    FindTable(0x6D617870, 12, $table_count) maxp;
+    FindTable(0x6C6F6361, 12, $table_count) loca;
+    FindTable(0x676C7966, 12, $table_count) glyf;
+    if (head.offset && maxp.offset && loca.offset && glyf.offset) {
+        at ($head.offset + 50) uint16_be long_offsets;
+        at ($maxp.offset + 4) uint16_be glyph_count;
+        at ($loca.offset) GlyphOffsets($long_offsets, $glyph_count) glyph_offsets;
+        // The glyph i lies between the offsets i and i + 1.
+        array<Glyph($glyf.offset + $glyph_offsets.list[index()].value, $glyf.offset + $glyph_offsets.list[index() + 1].value), $glyph_count> glyphs;
+    }
+}
+
+scheme Table {
+    TableTag tag;
+    uint32_be checksum;
+    uint32_be offset;
+    uint32_be length;
+    at ($offset) array<uint8_be, $length> data;
+    at ($offset + $length) array<uint8_be, (4 - $length % 4) % 4> padding;
+}
+
+// The offset of the table with a tag, or 0.
+scheme FindTable(tag, start, count) {
+    at ($start) uint32_be start_tag;
+    at ($start + 8) uint32_be start_offset;
+    if (start_tag != tag && count > 1) {
+        FindTable($tag, $start + 16, $count - 1) next;
+    }
+    let offset = start_tag == tag ? start_offset : count > 1 ? next.offset : 0;
+}
+
+scheme GlyphOffsets(long_offsets, glyph_count) {
+    array<GlyphOffset($long_offsets), $glyph_count + 1> list;
+}
+
+scheme GlyphOffset(long_offsets) {
+    if (long_offsets) {
+        uint32_be offset;
+    } else {
+        uint16_be half_offset;
+    }
+    let value = long_offsets ? offset : half_offset * 2;
+}
+
+scheme Glyph(from, to) {
+    if (from < to) {
+        at ($from) int16_be contour_count;  // negative for a glyph made of other glyphs
+        at ($from + 2) int16_be left;
+        at ($from + 4) int16_be bottom;
+        at ($from + 6) int16_be right;
+        at ($from + 8) int16_be top;
+        at ($from + 10) array<uint8_be, $to - $from - 10> outline;
+    }
+}

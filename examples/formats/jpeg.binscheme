@@ -1,0 +1,57 @@
+// JPEG images. The pixels stay compressed.
+
+enum Marker : uint8_be {
+    BASELINE = 0xC0,
+    PROGRESSIVE = 0xC2,
+    HUFFMAN_TABLES = 0xC4,
+    END = 0xD9,
+    SCAN = 0xDA,
+    QUANTIZATION_TABLES = 0xDB,
+    JFIF = 0xE0,
+    COMMENT = 0xFE,
+}
+
+scheme Jpeg {
+    const uint16_be start = 0xFFD8;
+    array<Segment, until (marker == Marker.END)> segments;
+}
+
+scheme Segment {
+    const uint8_be prefix = 0xFF;
+    Marker marker;
+    if (marker != Marker.END) {
+        uint16_be length;  // includes itself
+        sized<SegmentBody($marker), $length - 2> body;
+    }
+    if (marker == Marker.SCAN) {
+        // The pixels have no length. They end before the next marker, which is 0xFF and
+        // a byte other than 0 (an escaped 0xFF) and 0xD0 to 0xD7 (restart markers).
+        array<ScanByte, until (next > 0xFF00 && (next < 0xFFD0 || next > 0xFFD7))> scan;
+    }
+}
+
+scheme ScanByte {
+    uint8_be byte;
+    at (end() - remaining()) uint16_be next;  // the two bytes after this one
+}
+
+scheme SegmentBody(marker) {
+    if (marker == Marker.BASELINE || marker == Marker.PROGRESSIVE) {
+        uint8_be precision;
+        uint16_be height;
+        uint16_be width;
+        uint8_be component_count;
+        array<Component, $component_count> components;
+    } else if (marker == Marker.COMMENT) {
+        string_utf8<...> comment;
+    } else {
+        array<uint8_be, ...> data;
+    }
+}
+
+scheme Component {
+    uint8_be id;
+    bit4 horizontal_sampling;
+    bit4 vertical_sampling;
+    uint8_be quantization_table;
+}

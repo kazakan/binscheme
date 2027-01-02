@@ -1,0 +1,32 @@
+# Made with Pillow.
+scheme Gif
+
+[one image]
+47 49 46 38 37 61 03 00 02 00 81 00 00 ff 00 00 00 80 ff 00 00 00 00 00 00 2c 00 00 00 00 03 00
+02 00 00 08 08 00 01 08 04 10 00 40 40 00 3b
+
+signature = "GIF87a"
+width = 3
+height = 2
+has_colors = 1
+colors = 4 elements
+colors[1].blue = 255
+blocks = 2 elements
+blocks[0].type = BlockType.IMAGE
+blocks[0].image.width = 3
+blocks[1].type = BlockType.END
+
+[animation with a comment]
+47 49 46 38 39 61 03 00 02 00 81 00 00 ff 00 00 00 80 ff 00 00 00 00 00 00 21 ff 0b 4e 45 54 53
+43 41 50 45 32 2e 30 03 01 00 00 00 21 fe 06 53 61 6d 70 6c 65 00 21 f9 04 00 0a 00 00 00 2c 00
+00 00 00 03 00 02 00 00 08 08 00 01 08 04 10 00 40 40 00 21 f9 04 01 0a 00 01 00 2c 00 00 00 00
+03 00 02 00 81 00 ff 00 00 00 00 00 00 00 00 00 00 08 06 00 01 08 1c 18 10 00 3b
+
+signature = "GIF89a"
+blocks = 7 elements
+blocks[1].type = BlockType.EXTENSION
+blocks[1].label = 254
+blocks[1].extension = 2 elements
+blocks[1].extension[0].data = hex 53 61 6d 70 6c 65
+blocks[5].image.has_colors = 1
+blocks[5].image.colors[0].green = 255

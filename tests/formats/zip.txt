@@ -1,0 +1,48 @@
+# Made with Python's zipfile.
+scheme Zip
+
+[two files and a comment]
+50 4b 03 04 14 00 00 00 00 00 83 18 22 5e 86 a6 10 36 05 00 00 00 05 00 00 00 09 00 00 00 68 65
+6c 6c 6f 2e 74 78 74 68 65 6c 6c 6f 50 4b 03 04 14 00 00 00 08 00 83 18 22 5e 7d ba d7 47 06 00
+00 00 32 00 00 00 09 00 00 00 64 69 72 2f 61 2e 74 78 74 4b 4c 24 15 00 00 50 4b 01 02 14 03 14
+00 00 00 00 00 83 18 22 5e 86 a6 10 36 05 00 00 00 05 00 00 00 09 00 00 00 00 00 00 00 00 00 00
+00 80 01 00 00 00 00 68 65 6c 6c 6f 2e 74 78 74 50 4b 01 02 14 03 14 00 00 00 08 00 83 18 22 5e
+7d ba d7 47 06 00 00 00 32 00 00 00 09 00 00 00 00 00 00 00 00 00 00 00 80 01 2c 00 00 00 64 69
+72 2f 61 2e 74 78 74 50 4b 05 06 00 00 00 00 02 00 02 00 6e 00 00 00 59 00 00 00 04 00 6e 6f 74
+65
+
+search.comment_length = 4
+end_record.file_count = 2
+end_record.comment = hex 6e 6f 74 65
+files = 2 elements
+files[0].name = "hello.txt"
+files[0].method = 0
+files[0].crc = 907060870
+files[0].file.data = hex 68 65 6c 6c 6f
+files[1].name = "dir/a.txt"
+files[1].method = 8
+files[1].size = 50
+files[1].file.name = "dir/a.txt"
+files[1].date = 24098
+
+[sizes after the data]
+50 4b 03 04 14 00 08 00 00 00 83 18 22 5e 00 00 00 00 00 00 00 00 00 00 00 00 05 00 00 00 61 2e
+74 78 74 68 65 6c 6c 6f 50 4b 07 08 86 a6 10 36 05 00 00 00 05 00 00 00 50 4b 01 02 14 03 14 00
+08 00 00 00 83 18 22 5e 86 a6 10 36 05 00 00 00 05 00 00 00 05 00 00 00 00 00 00 00 00 00 00 00
+80 01 00 00 00 00 61 2e 74 78 74 50 4b 05 06 00 00 00 00 01 00 01 00 33 00 00 00 38 00 00 00 00
+00
+
+search.comment_length = 0
+files = 1 elements
+files[0].file.flags = 8
+files[0].file.size = 0
+files[0].file.data = hex 68 65 6c 6c 6f
+files[0].file.descriptor_crc = 907060870
+files[0].file.descriptor_size = 5
+
+[empty]
+50 4b 05 06
+00*18
+
+end_record.file_count = 0
+files = 0 elements

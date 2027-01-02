@@ -1,0 +1,31 @@
+// GZIP files with one member, RFC 1952.
+
+scheme Gzip {
+    const uint16_be magic = 0x1F8B;
+    uint8_be method;
+    bit3 reserved;
+    bit1 has_comment;
+    bit1 has_name;
+    bit1 has_extra;
+    bit1 has_header_crc;
+    bit1 is_text;
+    uint32_le time;
+    uint8_be extra_flags;
+    uint8_be system;
+    if (has_extra) {
+        uint16_le extra_length;
+        array<uint8_be, $extra_length> extra;
+    }
+    if (has_name) {
+        string_utf8<until 0> name;
+    }
+    if (has_comment) {
+        string_utf8<until 0> comment;
+    }
+    if (has_header_crc) {
+        uint16_le header_crc;
+    }
+    array<uint8_be, remaining() - 8> data;
+    uint32_le crc;
+    uint32_le size;
+}

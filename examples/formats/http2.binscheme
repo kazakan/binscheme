@@ -1,0 +1,69 @@
+// What an HTTP/2 client sends, RFC 9113. Header blocks stay compressed (HPACK).
+
+enum FrameType : uint8_be {
+    DATA = 0,
+    HEADERS = 1,
+    PRIORITY = 2,
+    RST_STREAM = 3,
+    SETTINGS = 4,
+    PUSH_PROMISE = 5,
+    PING = 6,
+    GOAWAY = 7,
+    WINDOW_UPDATE = 8,
+    CONTINUATION = 9,
+}
+
+scheme Http2Client {
+    const string_utf8<24> preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    array<Frame, ...> frames;
+}
+
+scheme Frame {
+    uint24_be length;
+    FrameType type;
+    uint8_be flags;
+    bit1 reserved;
+    bit31 stream;
+    sized<FrameBody($type, $flags), $length> body;
+}
+
+scheme FrameBody(type, flags) {
+    let _padded = (type == FrameType.DATA || type == FrameType.HEADERS) && flags & 0x08;
+    if (_padded) {
+        uint8_be pad_length;
+    }
+    let _padding = _padded ? pad_length : 0;
+
+    if (type == FrameType.DATA) {
+        array<uint8_be, remaining() - $_padding> data;
+    } else if (type == FrameType.HEADERS) {
+        if (flags & 0x20) {
+            bit1 exclusive;
+            bit31 dependency;
+            uint8_be weight;
+        }
+        array<uint8_be, remaining() - $_padding> header_block;
+    } else if (type == FrameType.RST_STREAM) {
+        uint32_be error;
+    } else if (type == FrameType.SETTINGS) {
+        array<Setting, remaining() / 6> settings;
+    } else if (type == FrameType.PING) {
+        array<uint8_be, 8> ping;
+    } else if (type == FrameType.GOAWAY) {
+        bit1 reserved;
+        bit31 last_stream;
+        uint32_be goaway_error;
+        array<uint8_be, remaining()> debug;
+    } else if (type == FrameType.WINDOW_UPDATE) {
+        bit1 reserved;
+        bit31 increment;
+    } else {
+        array<uint8_be, remaining()> other;
+    }
+    array<uint8_be, $_padding> padding;
+}
+
+scheme Setting {
+    uint16_be id;
+    uint32_be value;
+}

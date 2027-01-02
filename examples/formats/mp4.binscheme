@@ -1,0 +1,54 @@
+// MP4 files (ISO base media file format, ISO/IEC 14496-12): boxes inside boxes.
+
+enum BoxType : uint32_be {
+    FILE_TYPE = 0x66747970,      // ftyp
+    MOVIE = 0x6D6F6F76,          // moov
+    TRACK = 0x7472616B,          // trak
+    MEDIA = 0x6D646961,          // mdia
+    MEDIA_INFO = 0x6D696E66,     // minf
+    SAMPLE_TABLE = 0x7374626C,   // stbl
+    SAMPLE_SIZES = 0x7374737A,   // stsz
+    CHUNK_OFFSETS = 0x7374636F,  // stco
+    MEDIA_DATA = 0x6D646174,     // mdat
+}
+
+scheme Mp4 {
+    array<Box, ...> boxes;
+}
+
+scheme Box {
+    uint32_be size;
+    BoxType type;
+    if (size == 1) {
+        uint64_be large_size;
+        sized<BoxBody($type), $large_size - 16> large_body;
+    } else if (size == 0) {
+        sized<BoxBody($type), remaining()> last_body;  // up to the end of the file
+    } else {
+        sized<BoxBody($type), $size - 8> body;
+    }
+}
+
+scheme BoxBody(type) {
+    if (type == BoxType.MOVIE || type == BoxType.TRACK || type == BoxType.MEDIA
+            || type == BoxType.MEDIA_INFO || type == BoxType.SAMPLE_TABLE) {
+        array<Box, ...> boxes;
+    } else if (type == BoxType.FILE_TYPE) {
+        string_utf8<4> brand;
+        uint32_be minor_version;
+        array<uint32_be, ...> compatible_brands;
+    } else if (type == BoxType.SAMPLE_SIZES) {
+        uint32_be version_and_flags;
+        uint32_be sample_size;
+        uint32_be sample_count;
+        if (sample_size == 0) {
+            array<uint32_be, $sample_count> sample_sizes;
+        }
+    } else if (type == BoxType.CHUNK_OFFSETS) {
+        uint32_be version_and_flags;
+        uint32_be chunk_count;
+        array<uint32_be, $chunk_count> chunk_offsets;
+    } else {
+        array<uint8_be, ...> data;
+    }
+}

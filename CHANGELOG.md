@@ -55,6 +55,8 @@ data, from Python and from Rust.
   calculated one.
 - Spec: `a ? b : c` in conditions and calculated variables.
 - Spec: `number(size_text, 8)` is the number that a text stands for, as in TAR files.
+- `examples/formats` has schemas of 26 real formats, such as PNG, MP4, ZIP, ELF, Ethernet,
+  DNS, TLS, CBOR and Protocol Buffers. The tests read samples of them and write them back.
 - The Python model has calculated variables apart from the fields of the data, as
   `Variable` in `body`, `variables` and `iter_variables()`. `Choice` stands for `? :`.
 - The Python model describes the new syntax with `VarintType`, `SizedType`, `Rest`,

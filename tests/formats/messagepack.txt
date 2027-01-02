@@ -1,0 +1,38 @@
+# Made with msgpack.
+scheme MessagePack
+
+[map]
+82 a1 61 01 a1 62 97 ff d1 ff 38 cd 01 2c cf 00 00 01 00 00 00 00 00 cb 3f f8 00 00 00 00 00 00
+c0 c3
+
+small_map = 2 elements
+small_map[0].key.small_text = "a"
+small_map[0].value.type = 1
+small_map[1].value.small_array = 7 elements
+small_map[1].value.small_array[0].type = 255
+small_map[1].value.small_array[1].int16 = -200
+small_map[1].value.small_array[2].uint16 = 300
+small_map[1].value.small_array[3].uint64 = 1099511627776
+small_map[1].value.small_array[4].float64 = 1.5
+small_map[1].value.small_array[5].type = 192
+small_map[1].value.small_array[6].type = 195
+
+[longer values]
+97 d9 28
+78*40
+c4 02 01 02 dc 00 10 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f de 00 10 00 00 01 01 02 02
+03 03 04 04 05 05 06 06 07 07 08 08 09 09 0a 0a 0b 0b 0c 0c 0d 0d 0e 0e 0f 0f d6 05 61 62 63 64
+c7 03 06 61 62 63 da 01 2c
+78*300
+
+small_array[0].text_length.value = 40
+small_array[0].text = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+small_array[1].binary = hex 01 02
+small_array[2].array = 16 elements
+small_array[2].array[15].type = 15
+small_array[3].map = 16 elements
+small_array[4].fixed_extension_type = 5
+small_array[4].fixed_extension = hex 61 62 63 64
+small_array[5].extension_type = 6
+small_array[5].extension = hex 61 62 63
+small_array[6].text_length.length16 = 300

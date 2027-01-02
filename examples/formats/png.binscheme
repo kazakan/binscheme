@@ -1,0 +1,46 @@
+// PNG images. The pixels in IDAT stay compressed.
+
+enum ChunkType : uint32_be {
+    HEADER = 0x49484452,   // IHDR
+    PALETTE = 0x504C5445,  // PLTE
+    DATA = 0x49444154,     // IDAT
+    TEXT = 0x74455874,     // tEXt
+    END = 0x49454E44,      // IEND
+}
+
+scheme Png {
+    const uint64_be signature = 0x89504E470D0A1A0A;
+    array<Chunk, until (type == ChunkType.END)> chunks;
+}
+
+scheme Chunk {
+    uint32_be length;
+    ChunkType type;
+    sized<ChunkBody($type), $length> body;
+    uint32_be crc;
+}
+
+scheme ChunkBody(type) {
+    if (type == ChunkType.HEADER) {
+        uint32_be width;
+        uint32_be height;
+        uint8_be bit_depth;
+        uint8_be color_type;
+        uint8_be compression;
+        uint8_be filter;
+        uint8_be interlace;
+    } else if (type == ChunkType.PALETTE) {
+        array<Color, ...> colors;
+    } else if (type == ChunkType.TEXT) {
+        string_utf8<until 0> keyword;
+        array<uint8_be, ...> text;  // in Latin-1
+    } else {
+        array<uint8_be, ...> data;
+    }
+}
+
+scheme Color {
+    uint8_be red;
+    uint8_be green;
+    uint8_be blue;
+}

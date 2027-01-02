@@ -1,0 +1,26 @@
+# Made with Python's wave, which writes no padding byte at the end. The chunk `note` in the second sample is added by hand.
+scheme Wav
+
+[5 samples of 8 bits]
+52 49 46 46 29 00 00 00 57 41 56 45 66 6d 74 20 10 00 00 00 01 00 01 00 40 1f 00 00 40 1f 00 00
+01 00 08 00 64 61 74 61 05 00 00 00 80 c8 80 32 80
+
+length = 41
+wave.chunks = 2 elements
+wave.chunks[0].type = ChunkType.FORMAT
+wave.chunks[0].body.format = 1
+wave.chunks[0].body.channels = 1
+wave.chunks[0].body.sample_rate = 8000
+wave.chunks[0].body.bits_per_sample = 8
+wave.chunks[1].length = 5
+wave.chunks[1].body.data = hex 80 c8 80 32 80
+
+[odd chunk with a padding byte]
+52 49 46 46 35 00 00 00 57 41 56 45 66 6d 74 20 10 00 00 00 01 00 01 00 40 1f 00 00 40 1f 00 00
+01 00 08 00 6e 6f 74 65 03 00 00 00 61 62 63 00 64 61 74 61 05 00 00 00 80 c8 80 32 80
+
+wave.chunks = 3 elements
+wave.chunks[1].length = 3
+wave.chunks[1].body.data = hex 61 62 63
+wave.chunks[1].padding = 0
+wave.chunks[2].type = ChunkType.DATA

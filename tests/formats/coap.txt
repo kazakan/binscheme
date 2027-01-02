@@ -1,0 +1,37 @@
+# The first is made with Scapy. The second is put together by hand.
+scheme Coap
+
+[request with a payload]
+42 02 00 05 74 74 b7 73 65 6e 73 6f 72 73 0d 07
+78*20
+43 61 3d 31 ff 64 61 74 61
+
+token = hex 74 74
+message_id = 5
+options = 4 elements
+options[0].delta = 11
+options[0].value = hex 73 65 6e 73 6f 72 73
+options[1].delta = 0
+options[1].length = 20
+options[1].value = hex 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78 78
+options[2].delta = 4
+options[3].delta_code = 15
+payload = hex 64 61 74 61
+
+[long options without a payload]
+40 45 00 06 d1 00 7a ee 01 00 00 01
+79*270
+
+code_class = 2
+code_detail = 5
+options = 2 elements
+options[0].delta = 13
+options[1].delta = 525
+options[1].length = 270
+options[1].value = 270 elements
+
+[only a header]
+60 00 00 07
+
+type = 2
+message_id = 7

@@ -1,0 +1,169 @@
+// WebAssembly modules. The code of functions stays as bytes.
+
+enum SectionId : uint8_be {
+    CUSTOM = 0,
+    TYPE = 1,
+    IMPORT = 2,
+    FUNCTION = 3,
+    TABLE = 4,
+    MEMORY = 5,
+    GLOBAL = 6,
+    EXPORT = 7,
+    START = 8,
+    ELEMENT = 9,
+    CODE = 10,
+    DATA = 11,
+    DATA_COUNT = 12,
+}
+
+enum ExternalKind : uint8_be {
+    FUNCTION = 0,
+    TABLE = 1,
+    MEMORY = 2,
+    GLOBAL = 3,
+}
+
+scheme Wasm {
+    const uint32_be magic = 0x0061736D;
+    uint32_le version;
+    array<Section, ...> sections;
+}
+
+scheme Section {
+    SectionId id;
+    uint32_leb128 length;
+    sized<SectionBody($id), $length> body;
+}
+
+scheme SectionBody(id) {
+    if (id == SectionId.CUSTOM) {
+        Name name;
+        array<uint8_be, ...> custom;
+    } else if (id == SectionId.TYPE) {
+        uint32_leb128 type_count;
+        array<FunctionType, $type_count> types;
+    } else if (id == SectionId.IMPORT) {
+        uint32_leb128 import_count;
+        array<Import, $import_count> imports;
+    } else if (id == SectionId.FUNCTION) {
+        uint32_leb128 function_count;
+        array<uint32_leb128, $function_count> functions;  // the type of each function
+    } else if (id == SectionId.MEMORY) {
+        uint32_leb128 memory_count;
+        array<Limits, $memory_count> memories;
+    } else if (id == SectionId.GLOBAL) {
+        uint32_leb128 global_count;
+        array<Global, $global_count> globals;
+    } else if (id == SectionId.EXPORT) {
+        uint32_leb128 export_count;
+        array<Export, $export_count> exports;
+    } else if (id == SectionId.START) {
+        uint32_leb128 start_function;
+    } else if (id == SectionId.CODE) {
+        uint32_leb128 code_count;
+        array<Code, $code_count> codes;
+    } else if (id == SectionId.DATA) {
+        uint32_leb128 segment_count;
+        array<DataSegment, $segment_count> segments;
+    } else {
+        array<uint8_be, ...> other;
+    }
+}
+
+scheme Name {
+    uint32_leb128 length;
+    string_utf8<$length> text;
+}
+
+scheme FunctionType {
+    const uint8_be form = 0x60;
+    uint32_leb128 parameter_count;
+    array<uint8_be, $parameter_count> parameters;
+    uint32_leb128 result_count;
+    array<uint8_be, $result_count> results;
+}
+
+scheme Limits {
+    uint8_be flags;
+    uint64_leb128 minimum;
+    if (flags & 1) {
+        uint64_leb128 maximum;
+    }
+}
+
+scheme Import {
+    Name module;
+    Name name;
+    ExternalKind kind;
+    if (kind == ExternalKind.FUNCTION) {
+        uint32_leb128 type;
+    } else if (kind == ExternalKind.TABLE) {
+        uint8_be element_type;
+        Limits table;
+    } else if (kind == ExternalKind.MEMORY) {
+        Limits memory;
+    } else if (kind == ExternalKind.GLOBAL) {
+        uint8_be value_type;
+        uint8_be mutable;
+    }
+}
+
+scheme Global {
+    uint8_be value_type;
+    uint8_be mutable;
+    Expression value;
+}
+
+scheme Export {
+    Name name;
+    ExternalKind kind;
+    uint32_leb128 index;
+}
+
+scheme Code {
+    uint32_leb128 length;
+    sized<Function, $length> function;
+}
+
+scheme Function {
+    uint32_leb128 local_count;
+    array<Locals, $local_count> locals;
+    array<uint8_be, ...> code;
+}
+
+scheme Locals {
+    uint32_leb128 count;
+    uint8_be type;
+}
+
+scheme DataSegment {
+    uint32_leb128 mode;  // 1 is only used by instructions
+    if (mode == 2) {
+        uint32_leb128 memory;
+    }
+    if (mode != 1) {
+        Expression offset;
+    }
+    uint32_leb128 length;
+    array<uint8_be, $length> data;
+}
+
+// A constant expression has no length. It ends with the instruction 0x0B.
+scheme Expression {
+    array<Instruction, until (opcode == 0x0B)> instructions;
+}
+
+scheme Instruction {
+    uint8_be opcode;
+    if (opcode == 0x41) {
+        int32_leb128 i32;
+    } else if (opcode == 0x42) {
+        int64_leb128 i64;
+    } else if (opcode == 0x43) {
+        float32_le f32;
+    } else if (opcode == 0x44) {
+        float64_le f64;
+    } else if (opcode == 0x23 || opcode == 0xD2) {
+        uint32_leb128 index;
+    }
+}

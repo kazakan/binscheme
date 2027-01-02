@@ -1,0 +1,27 @@
+# Made with Scapy. The padding is added by hand.
+scheme Rtp
+
+[contributing sources]
+82 e0 00 05 00 00 00 a0 00 00 12 34 00 00 00 01 00 00 00 02 61 62 63
+
+version = 2
+marker = 1
+payload_type = 96
+sequence = 5
+source = 4660
+contributing_sources[1] = 2
+payload = hex 61 62 63
+
+[header extension]
+90 00 00 00 00 00 00 00 00 00 00 00 be de 00 02 00 00 00 01 00 00 00 02 61 62 63
+
+profile = 48862
+extension[1] = 2
+payload = hex 61 62 63
+
+[padding]
+a0 00 00 00 00 00 00 00 00 00 00 00 61 62 63 00 00 00 00 05
+
+padding_length = 5
+padded_payload = hex 61 62 63
+padding = hex 00 00 00 00

@@ -1,0 +1,38 @@
+// CoAP messages, RFC 7252.
+
+scheme Coap {
+    bit2 version;
+    bit2 type;
+    bit4 token_length;
+    bit3 code_class;
+    bit5 code_detail;
+    uint16_be message_id;
+    array<uint8_be, $token_length> token;
+    if (remaining() > 0) {
+        // The marker 0xFF before the payload looks like an option with delta_code 15.
+        array<Option, until (remaining() == 0 || delta_code == 15)> options;
+    }
+    if (remaining() > 0) {
+        array<uint8_be, ...> payload;
+    }
+}
+
+scheme Option {
+    bit4 delta_code;
+    bit4 length_code;
+    if (delta_code < 15) {
+        if (delta_code == 13) {
+            uint8_be delta8;
+        } else if (delta_code == 14) {
+            uint16_be delta16;
+        }
+        if (length_code == 13) {
+            uint8_be length8;
+        } else if (length_code == 14) {
+            uint16_be length16;
+        }
+        let delta = delta_code == 13 ? delta8 + 13 : delta_code == 14 ? delta16 + 269 : delta_code;
+        let length = length_code == 13 ? length8 + 13 : length_code == 14 ? length16 + 269 : length_code;
+        array<uint8_be, $length> value;
+    }
+}

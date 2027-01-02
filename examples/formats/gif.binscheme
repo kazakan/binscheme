@@ -1,0 +1,61 @@
+// GIF images. The pixels stay compressed.
+
+enum BlockType : uint8_be {
+    EXTENSION = 0x21,
+    IMAGE = 0x2C,
+    END = 0x3B,
+}
+
+scheme Gif {
+    string_utf8<6> signature;  // GIF87a or GIF89a
+    uint16_le width;
+    uint16_le height;
+    bit1 has_colors;
+    bit3 color_resolution;
+    bit1 sorted;
+    bit3 color_bits;  // one less than the bits of a color number
+    uint8_be background;
+    uint8_be aspect_ratio;
+    if (has_colors) {
+        array<Color, 2 << $color_bits> colors;
+    }
+    array<Block, until (type == BlockType.END)> blocks;
+}
+
+scheme Color {
+    uint8_be red;
+    uint8_be green;
+    uint8_be blue;
+}
+
+scheme Block {
+    BlockType type;
+    if (type == BlockType.EXTENSION) {
+        uint8_be label;
+        array<SubBlock, until (length == 0)> extension;
+    } else if (type == BlockType.IMAGE) {
+        Image image;
+    }
+}
+
+scheme Image {
+    uint16_le left;
+    uint16_le top;
+    uint16_le width;
+    uint16_le height;
+    bit1 has_colors;
+    bit1 interlaced;
+    bit1 sorted;
+    bit2 reserved;
+    bit3 color_bits;
+    if (has_colors) {
+        array<Color, 2 << $color_bits> colors;
+    }
+    uint8_be code_size;
+    array<SubBlock, until (length == 0)> data;
+}
+
+scheme SubBlock {
+    uint8_be length;
+    array<uint8_be, $length> data;
+}

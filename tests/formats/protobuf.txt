@@ -1,0 +1,29 @@
+# The first is made with Google's library: the description of a .proto file. The second is put together by hand.
+scheme Protobuf
+
+[message]
+0a 07 61 2e 70 72 6f 74 6f 12 01 70 22 0d 0a 01 4d 12 08 0a 01 78 18 ac 02 28 05 42 1a 42 01 41
+ba 3e 14 28 ff ff ff ff ff ff ff ff ff 01 31 00 00 00 00 00 00 f8 3f
+
+fields = 4 elements
+fields[0].number = 1
+fields[0].wire_type = 2
+fields[0].bytes = hex 61 2e 70 72 6f 74 6f
+fields[1].number = 2
+fields[1].bytes = hex 70
+fields[2].number = 4
+fields[3].number = 8
+
+[all wire types]
+08 ac 02 11 00 00 00 00 00 00 f8 3f 1a 02 68 69 23 08 01 24 2d 00 00 c0 3f a0 06 ff ff ff ff ff
+ff ff ff ff 01
+
+fields = 6 elements
+fields[0].varint = 300
+fields[1].fixed64 = 4609434218613702656
+fields[2].bytes = hex 68 69
+fields[3].group = 2 elements
+fields[3].group[0].varint = 1
+fields[4].fixed32 = 1069547520
+fields[5].number = 100
+fields[5].varint = 18446744073709551615

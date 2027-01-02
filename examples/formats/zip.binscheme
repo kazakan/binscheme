@@ -1,0 +1,82 @@
+// ZIP archives without ZIP64. The list of the files is at the end, and the place of this
+// list is in a record that is found by searching backwards.
+
+scheme Zip {
+    FindEnd(0) search;
+    at (end() - 22 - $search.comment_length) EndRecord end_record;
+    at ($end_record.directory_offset) array<DirectoryEntry, $end_record.file_count> files;
+}
+
+// The record has 22 bytes and a comment of any length, so this tries one length after the
+// other. Comments of more than about 60 bytes need a higher limit `max_depth`.
+scheme FindEnd(length) {
+    at (end() - 22 - $length) uint32_be signature;
+    if (signature != 0x504B0506) {
+        FindEnd($length + 1) next;
+    }
+    let comment_length = signature == 0x504B0506 ? length : next.comment_length;
+}
+
+scheme EndRecord {
+    const uint32_be signature = 0x504B0506;
+    uint16_le disk;
+    uint16_le directory_disk;
+    uint16_le disk_file_count;
+    uint16_le file_count;
+    uint32_le directory_size;
+    uint32_le directory_offset;
+    uint16_le comment_length;
+    array<uint8_be, $comment_length> comment;
+}
+
+scheme DirectoryEntry {
+    const uint32_be signature = 0x504B0102;
+    uint16_le made_by;
+    uint16_le needed_version;
+    uint16_le flags;
+    uint16_le method;  // 0 stored, 8 deflate
+    uint16_le time;
+    uint16_le date;
+    uint32_le crc;
+    uint32_le compressed_size;
+    uint32_le size;
+    uint16_le name_length;
+    uint16_le extra_length;
+    uint16_le comment_length;
+    uint16_le disk;
+    uint16_le internal_attributes;
+    uint32_le external_attributes;
+    uint32_le offset;
+    string_utf8<$name_length> name;
+    array<uint8_be, $extra_length> extra;
+    array<uint8_be, $comment_length> comment;
+    // The sizes in the header of the file itself can be 0, so the size comes from here.
+    at ($offset) LocalFile($compressed_size) file;
+}
+
+scheme LocalFile(data_size) {
+    const uint32_be signature = 0x504B0304;
+    uint16_le needed_version;
+    uint16_le flags;
+    uint16_le method;
+    uint16_le time;
+    uint16_le date;
+    uint32_le crc;
+    uint32_le compressed_size;
+    uint32_le size;
+    uint16_le name_length;
+    uint16_le extra_length;
+    string_utf8<$name_length> name;
+    array<uint8_be, $extra_length> extra;
+    array<uint8_be, $data_size> data;
+    if (flags & 0x0008) {
+        // The program did not know these when it wrote the header. Not all of them write
+        // the signature, 0x504B0708 in this byte order. Without it, this is the CRC.
+        uint32_be descriptor_signature;
+        if (descriptor_signature == 0x504B0708) {
+            uint32_le descriptor_crc;
+        }
+        uint32_le descriptor_compressed_size;
+        uint32_le descriptor_size;
+    }
+}

@@ -1,0 +1,34 @@
+// WebSocket frames, RFC 6455. The payload of a client is masked with the key.
+
+enum Opcode : uint8_be {
+    CONTINUATION = 0,
+    TEXT = 1,
+    BINARY = 2,
+    CLOSE = 8,
+    PING = 9,
+    PONG = 10,
+}
+
+scheme WebSocket {
+    array<Frame, ...> frames;
+}
+
+scheme Frame {
+    bit1 fin;
+    bit3 reserved;
+    bit4 opcode;
+    bit1 mask;
+    bit7 short_length;
+    if (short_length == 126) {
+        uint16_be length16;
+    } else if (short_length == 127) {
+        uint64_be length64;
+    }
+    let length = short_length < 126 ? short_length : short_length == 126 ? length16 : length64;
+    let is_control = opcode >= Opcode.CLOSE;
+
+    if (mask) {
+        uint32_be key;
+    }
+    array<uint8_be, $length> payload;
+}

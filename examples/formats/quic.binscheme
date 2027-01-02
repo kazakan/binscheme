@@ -1,0 +1,48 @@
+// QUIC packets with a long header, RFC 9000. The protected part stays as bytes.
+
+// 1, 2, 4 or 8 bytes. The first 2 bits tell which.
+scheme QuicInteger {
+    bit2 size;
+    bit6 first;
+    if (size == 1) {
+        uint8_be rest1;
+    } else if (size == 2) {
+        uint24_be rest3;
+    } else if (size == 3) {
+        uint24_be rest7_high;
+        uint32_be rest7_low;
+    }
+    let value = size == 0 ? first
+              : size == 1 ? first << 8 | rest1
+              : size == 2 ? first << 24 | rest3
+              : first << 56 | rest7_high << 32 | rest7_low;
+}
+
+scheme QuicDatagram {
+    array<LongPacket, ...> packets;
+}
+
+scheme LongPacket {
+    const bit1 long_header = 1;
+    bit1 fixed;
+    bit2 type;  // 0 Initial, 1 0-RTT, 2 Handshake, 3 Retry
+    bit4 protected_bits;
+    uint32_be version;
+    uint8_be destination_length;
+    array<uint8_be, $destination_length> destination;
+    uint8_be source_length;
+    array<uint8_be, $source_length> source;
+    if (version == 0) {
+        array<uint32_be, remaining() / 4> versions;  // version negotiation
+    } else if (type == 3) {
+        array<uint8_be, remaining() - 16> retry_token;
+        array<uint8_be, 16> integrity_tag;
+    } else {
+        if (type == 0) {
+            QuicInteger token_length;
+            array<uint8_be, $token_length.value> token;
+        }
+        QuicInteger length;
+        array<uint8_be, $length.value> protected;
+    }
+}

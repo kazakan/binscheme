@@ -1,0 +1,28 @@
+# The first is made with websockets. The second is the masked example from RFC 6455, section 5.7.
+scheme WebSocket
+
+[frames of a server]
+81 05 48 65 6c 6c 6f 82 7e 00 7e
+00*126
+82 7f 00 00 00 00 00 01
+00*65538
+88 02 03 e8
+
+frames = 4 elements
+frames[0].fin = 1
+frames[0].opcode = 1
+frames[0].length = 5
+frames[0].is_control = 0
+frames[0].payload = hex 48 65 6c 6c 6f
+frames[1].length16 = 126
+frames[1].length = 126
+frames[2].length64 = 65536
+frames[2].length = 65536
+frames[3].is_control = 1
+
+[masked text]
+81 85 37 fa 21 3d 7f 9f 4d 51 58
+
+frames[0].mask = 1
+frames[0].key = 939139389
+frames[0].payload = hex 7f 9f 4d 51 58

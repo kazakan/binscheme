@@ -1,0 +1,36 @@
+# The first is made with cryptography. The second is put together by hand.
+scheme DerItem
+
+[certificate]
+30 81 fc 30 81 af a0 03 02 01 02 02 09 40 00 00 00 00 00 00 00 01 30 05 06 03 2b 65 70 30 16 31
+14 30 12 06 03 55 04 03 0c 0b 65 78 61 6d 70 6c 65 2e 63 6f 6d 30 1e 17 0d 32 37 30 31 30 31 30
+30 30 30 30 30 5a 17 0d 32 39 30 36 31 39 30 30 30 30 30 30 5a 30 16 31 14 30 12 06 03 55 04 03
+0c 0b 65 78 61 6d 70 6c 65 2e 63 6f 6d 30 2a 30 05 06 03 2b 65 70 03 21 00 03 a1 07 bf f3 ce 10
+be 1d 70 dd 18 e7 4b c0 99 67 e4 d6 30 9b a5 0d 5f 1d dc 86 64 12 55 31 b8 a3 1a 30 18 30 16 06
+03 55 1d 11 04 0f 30 0d 82 0b 65 78 61 6d 70 6c 65 2e 63 6f 6d 30 05 06 03 2b 65 70 03 41 00 48
+58 de 1f ed 80 27 e5 23 59 7b bd ec 64 54 fe f4 0b 03 5a a8 31 3a 63 ff 92 bd d0 28 01 4d 4a 01
+5a 38 e5 b5 5f f0 69 eb 8b ab 56 3d 4a 92 8e 52 fe c5 aa fa e2 4e 39 af 74 13 1b 8e c2 45 07
+
+tag = 16
+constructed = 1
+length.value = 252
+body.items = 3 elements
+body.items[0].body.items = 8 elements
+body.items[0].body.items[0].class = 2
+body.items[0].body.items[1].tag = 2
+body.items[0].body.items[1].body.bytes = hex 40 00 00 00 00 00 00 00 01
+body.items[0].body.items[2].body.items[0].body.bytes = hex 2b 65 70
+body.items[0].body.items[3].body.items[0].body.items[0].body.items[1].body.bytes = hex 65 78 61 6d 70 6c 65 2e 63 6f 6d
+body.items[0].body.items[4].body.items[0].body.bytes = hex 32 37 30 31 30 31 30 30 30 30 30 30 5a
+body.items[2].tag = 3
+body.items[2].length.value = 65
+
+[tag of two bytes]
+bf 81 48 03 02 01 2a
+
+class = 2
+tag = 31
+long_tag = 2 elements
+long_tag[0].bits = 1
+long_tag[1].bits = 72
+body.items[0].body.bytes = hex 2a

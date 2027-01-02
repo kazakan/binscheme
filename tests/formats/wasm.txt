@@ -1,0 +1,28 @@
+# Made with wat2wasm of Wasmtime.
+scheme Wasm
+
+[module with an import and an export]
+00 61 73 6d 01 00 00 00 01 0e 03 60 01 7f 00 60 02 7f 7f 01 7f 60 00 00 02 0b 01 03 65 6e 76 03
+6c 6f 67 00 00 03 03 02 01 02 05 04 01 01 01 02 06 12 02 7f 01 41 7b 0b 7c 00 44 00 00 00 00 00
+00 f8 3f 0b 07 07 01 03 61 64 64 00 01 08 01 02 0a 13 02 09 01 01 7e 20 00 20 01 6a 0b 07 00 41
+ac 02 10 00 0b 0b 0c 01 00 41 80 08 0b 05 68 65 6c 6c 6f 00 1f 04 6e 61 6d 65 01 12 03 00 03 6c
+6f 67 01 03 61 64 64 02 05 73 74 61 72 74 07 04 01 00 01 67
+
+version = 1
+sections = 10 elements
+sections[0].body.types = 3 elements
+sections[1].body.imports[0].module.text = "env"
+sections[1].body.imports[0].name.text = "log"
+sections[1].body.imports[0].kind = ExternalKind.FUNCTION
+sections[3].body.memories[0].minimum = 1
+sections[3].body.memories[0].maximum = 2
+sections[4].body.globals[0].mutable = 1
+sections[4].body.globals[0].value.instructions[0].i32 = -5
+sections[4].body.globals[1].value.instructions[0].f64 = 1.5
+sections[5].body.exports[0].name.text = "add"
+sections[5].body.exports[0].index = 1
+sections[6].body.start_function = 2
+sections[7].body.codes = 2 elements
+sections[7].body.codes[0].function.locals[0].type = 126
+sections[8].body.segments[0].offset.instructions[0].i32 = 1024
+sections[8].body.segments[0].data = hex 68 65 6c 6c 6f
