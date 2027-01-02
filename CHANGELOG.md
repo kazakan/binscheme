@@ -79,6 +79,17 @@ data, from Python and from Rust.
 - Rust: implementations of `binscheme::codec::Source` need a method `list_len()`.
 - The low-level functions of the codec have contracts, which Kani proves for every
   change. They are not part of the built package.
+- Spec: schemes and array elements that take no bytes are also limited in total, to
+  `max_empty_elements` and 8 more for each byte of the input.
+- An expression can have 500 operators instead of 1000.
+
+### Fixed
+
+- One byte of input could take up several GB of memory, if the schema had arrays of
+  elements without bytes inside each other.
+- Loading a schema with a very long expression could overflow the stack.
+- `encode()` could take forever to compute an omitted size field, if the size was a deeply
+  nested calculation such as `(($n % 3 + 1) + 1) + 1`, with dozens of levels.
 
 ## [0.1.0] - 2027-01-01
 

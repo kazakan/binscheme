@@ -1,7 +1,7 @@
 //! The rules of the specification, one accepted or rejected schema at a time.
 
 use binscheme::model::*;
-use binscheme::{parse_str, ErrorKind};
+use binscheme::{parse_str, Codec, ErrorKind, Program};
 
 fn ok(source: &str) -> SchemaCollection {
     parse_str(source).unwrap_or_else(|e| panic!("{e}\n{source}"))
@@ -901,4 +901,32 @@ fn nesting_of_choices_is_limited() {
         let error = parse_str(&format!("scheme A {{ let x = {text}1; }}")).unwrap_err();
         assert!(error.message().contains("levels deep"), "{error}");
     }
+}
+
+/// Threads can have only 512 KiB for the stack. Without optimizations, this needs more.
+#[test]
+fn long_expressions_fit_on_a_small_stack() {
+    let long = "1".to_string() + &" + n".repeat(500);
+    // Every operator binds tighter than the one before it, so each is a level of its own.
+    let one = "1 || 1 && 1 | 1 ^ 1 & 1 == 1 << 1 + 1 * (";
+    let deep = one.repeat(55) + "n" + &")".repeat(55);
+    let choices = "n ? (".repeat(64) + "n" + &") : 1".repeat(64);
+    let size = if cfg!(debug_assertions) { 2048 } else { 512 };
+    let check = move || {
+        for e in [&long, &deep, &choices] {
+            let source = format!("scheme S {{ uint8_be n; let x = {e}; }}");
+            let codec = Codec::new(Program::new(&parse_str(&source).unwrap()).into(), "S");
+            let codec = codec.unwrap();
+            let fields = codec.decode(&[1]).unwrap();
+            assert_eq!(codec.encode(&fields).unwrap(), [1]);
+        }
+        let error = parse_str(&format!("scheme S {{ uint8_be n; let x = {long} + 1; }}"));
+        let error = error.unwrap_err();
+        assert!(
+            error.message().contains("more than 500 operators"),
+            "{error}"
+        );
+    };
+    let thread = std::thread::Builder::new().stack_size(size * 1024);
+    thread.spawn(check).unwrap().join().unwrap();
 }

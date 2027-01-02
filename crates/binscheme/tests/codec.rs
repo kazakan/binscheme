@@ -722,6 +722,42 @@ fn skipped_values_have_the_same_limits() {
     }
 }
 
+/// One byte must not stand for millions of values, also when no single array is too long.
+#[test]
+fn values_without_bytes_are_limited_in_total() {
+    // An empty scheme, an empty array and an empty string as elements, and schemes alone.
+    let source = "scheme E { let x = 1; } scheme F { E a; E b; E c; E d; }
+        scheme A { uint8_be n; array<array<E, 60000>, $n> x; }
+        scheme B { uint8_be n; array<array<array<uint8_be, 0>, 60000>, $n> x; }
+        scheme C { uint8_be n; uint8_be size; array<array<string_utf8<$size>, 60000>, $n> x; }
+        scheme D { uint8_be n; array<array<F, 10000>, $n> x; }";
+    for (scheme, rest) in [("A", 0), ("B", 0), ("C", 1), ("D", 0)] {
+        let codec = codec(source, scheme);
+        let data = |n| {
+            vec![n; 1]
+                .into_iter()
+                .chain(vec![0; rest])
+                .collect::<Vec<u8>>()
+        };
+        assert!(codec.decode(&data(1)).is_ok(), "{scheme}");
+        let error = codec.decode(&data(255)).unwrap_err();
+        assert!(error.message().contains("take no bytes"), "{error}");
+        assert_eq!(codec.view(data(255)).err(), Some(error));
+    }
+    // More bytes allow more of them, so that long data with optional parts can be read.
+    let source = "scheme E { let x = 1; } scheme S { uint8_be n; array<E, $n> x; E y; }";
+    let many = codec(source, "S").with_limits(Limits {
+        max_empty_elements: 10,
+        ..Limits::default()
+    });
+    assert!(many.decode_many(&[7; 1000]).is_ok());
+    let error = many.decode_many(&[9; 1000]).unwrap_err();
+    assert!(
+        error.message().contains("more than 8010 schemes"),
+        "{error}"
+    );
+}
+
 #[test]
 fn long_bit_fields() {
     // The flags and the fragment offset of IPv4, and the first word of IPv6.

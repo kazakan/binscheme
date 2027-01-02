@@ -7,6 +7,7 @@ use std::collections::{BTreeMap as HashMap, BTreeSet as HashSet};
 #[cfg(not(kani))]
 use std::collections::{HashMap, HashSet};
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use super::variable::{self, ABSENT};
@@ -360,13 +361,55 @@ impl Expr {
     /// positive one of two. The slot must occur once. `None` when it cannot be computed.
     /// When no value leads to `target`, the returned one does not either.
     pub fn solve(&self, slot: usize, target: i128, scope: &Scope) -> Option<i128> {
+        if !self.can_solve(slot, scope) {
+            return None;
+        }
         let range = Range::new(target, target);
-        self.solve_range(slot, range, scope).map(|s| s.value)
+        let attempts = Cell::new(MAX_ATTEMPTS);
+        self.solve_range(slot, range, scope, &attempts)
+            .map(|s| s.value)
+    }
+
+    /// Whether every operation around the slot can be undone. [`solve_range`](Self::solve_range)
+    /// tries several ranges for each of them, so it would take very long to find out that an
+    /// inner one cannot.
+    fn can_solve(&self, slot: usize, scope: &Scope) -> bool {
+        let mut e = self;
+        while let Self::Binary(left, op, right) = e {
+            let in_left = left.has_slot(slot);
+            let (inner, other) = if in_left {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            let Ok(other) = other.evaluate(scope) else {
+                return false;
+            };
+            if Range::new(0, 0).before(*op, in_left, other).is_none() {
+                return false;
+            }
+            e = inner;
+        }
+        matches!(e, Self::Slot(_))
+    }
+
+    fn has_slot(&self, slot: usize) -> bool {
+        let mut found = false;
+        self.each_slot(&mut |s| found |= s == slot);
+        found
     }
 
     /// Like [`solve`](Self::solve), for a result in a range. Inside a division, several
-    /// results lead to the same target, and only some of them may be possible.
-    fn solve_range(&self, slot: usize, target: Range, scope: &Scope) -> Option<Solution> {
+    /// results lead to the same target, and only some of them may be possible. Each call
+    /// takes one of the `attempts`, and there is no solution without them.
+    fn solve_range(
+        &self,
+        slot: usize,
+        target: Range,
+        scope: &Scope,
+        attempts: &Cell<u32>,
+    ) -> Option<Solution> {
+        attempts.set(attempts.get().checked_sub(1)?);
         let (left, op, right) = match self {
             Self::Constant(_)
             | Self::Element(..)
@@ -383,8 +426,7 @@ impl Expr {
             }
             Self::Binary(left, op, right) => (left, *op, right),
         };
-        let mut in_left = false;
-        left.each_slot(&mut |s| in_left |= s == slot);
+        let in_left = left.has_slot(slot);
         let (inner, other) = if in_left {
             (left, right)
         } else {
@@ -393,7 +435,8 @@ impl Expr {
         let other = other.evaluate(scope).ok()?;
         let ranges = target.before(op, in_left, other)?;
         let possible = ranges.iter().filter(|range| !range.is_empty());
-        let solutions = possible.filter_map(|range| inner.solve_range(slot, *range, scope));
+        let solutions =
+            possible.filter_map(|range| inner.solve_range(slot, *range, scope, attempts));
         let best = solutions.min_by_key(|s| (!s.exact, s.value.unsigned_abs(), s.value < 0));
         if best.is_some() {
             return best;
@@ -404,13 +447,17 @@ impl Expr {
             Operator::Mul | Operator::Shl => min.min(max),
             _ => min.max(max),
         };
-        let solution = inner.solve_range(slot, Range::new(close, close), scope)?;
+        let solution = inner.solve_range(slot, Range::new(close, close), scope, attempts)?;
         Some(Solution {
             exact: false,
             ..solution
         })
     }
 }
+
+/// How many steps [`Expr::solve`] may take. Nested divisions have two ranges each, so the
+/// steps could double with every level.
+const MAX_ATTEMPTS: u32 = 10_000;
 
 struct Solution {
     /// Whether the value leads to the target.
@@ -1112,14 +1159,34 @@ impl<'a> Compiler<'a> {
     }
 
     fn condition(&mut self, scheme: usize, e: &Expression, scope: &Names<'a>) -> Expr {
-        let left = self.operand(scheme, &e.left, scope);
-        let right = self.operand(scheme, &e.right, scope);
-        Expr::Binary(Box::new(left), e.op, Box::new(right))
+        // Long calculations are deep on the left side, so this is not a recursion there.
+        let mut chain = vec![e];
+        let mut first = &e.left;
+        while let Operand::Expression(e) = first {
+            chain.push(e);
+            first = &e.left;
+        }
+        let mut left = self.operand(scheme, first, scope);
+        for e in chain.into_iter().rev() {
+            let right = self.operand(scheme, &e.right, scope);
+            left = Expr::Binary(Box::new(left), e.op, Box::new(right));
+        }
+        left
     }
 
     fn operand(&mut self, scheme: usize, operand: &Operand, scope: &Names<'a>) -> Expr {
         match operand {
             Operand::Expression(e) => self.condition(scheme, e, scope),
+            _ => self.single_operand(scheme, operand, scope),
+        }
+    }
+
+    /// Like [`operand`](Self::operand), for everything but an operator with two sides. It is
+    /// apart because it needs more of the stack.
+    #[inline(never)]
+    fn single_operand(&mut self, scheme: usize, operand: &Operand, scope: &Names<'a>) -> Expr {
+        match operand {
+            Operand::Expression(_) => self.operand(scheme, operand, scope),
             Operand::Field(field) => self.reference(field, scope, |compiler, first| {
                 let slot = compiler.slot(scheme, first, &field.segments[1..], None);
                 (slot, Expr::Slot(slot))
@@ -1668,6 +1735,8 @@ fn set_sizes(schemes: &mut [SchemePlan]) {
             _ => None,
         });
         let inner = levels.collect::<Option<Vec<_>>>();
+        // Values that take no bytes are limited, so they have to be counted.
+        let inner = inner.filter(|_| schemes[id].min_size > 0);
         schemes[id].fixed_levels = inner.map(|l| 1 + l.into_iter().max().unwrap_or(0));
     }
 }

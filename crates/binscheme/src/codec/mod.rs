@@ -32,11 +32,23 @@ pub struct Limits {
     /// How deeply schemes may be nested. The outermost scheme is level 1. Nesting that
     /// would take up too much of the stack is an error whatever the limit is.
     pub max_depth: usize,
-    /// How many elements an array may have when an element can take zero bytes.
+    /// How many elements an array may have when an element can take zero bytes. Also limits
+    /// the schemes and elements that take zero bytes in the whole input: there may be this
+    /// many, and 8 more for each byte.
     pub max_empty_elements: u64,
     /// How many times the size of the input the fields at offsets may take in total.
     /// They can overlap, so the input size alone does not limit them.
     pub max_overlap: u64,
+}
+
+impl Limits {
+    /// How many schemes and elements may take zero bytes in an input of this size.
+    #[cfg_attr(kani, kani::ensures(|limit| *limit >= self.max_empty_elements))]
+    #[cfg_attr(kani, kani::ensures(|limit| *limit == u64::MAX || u128::from(*limit) == u128::from(self.max_empty_elements) + 8 * size as u128))]
+    fn max_empty(&self, size: usize) -> u64 {
+        let more = (size as u64).saturating_mul(8);
+        self.max_empty_elements.saturating_add(more)
+    }
 }
 
 impl Default for Limits {

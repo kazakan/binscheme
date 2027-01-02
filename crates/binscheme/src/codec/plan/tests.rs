@@ -128,3 +128,32 @@ fn fold_agrees_with_evaluating_later() {
         }
     }
 }
+
+/// Every operation here has two ranges or cannot be undone, so that trying everything would
+/// never end.
+#[test]
+fn solve_ends_for_deep_calculations() {
+    let around = |e, op, other, in_left| {
+        let (e, other) = (Box::new(e), Box::new(Expr::Constant(other)));
+        match in_left {
+            true => Expr::Binary(e, op, other),
+            false => Expr::Binary(other, op, e),
+        }
+    };
+    let sum = |mut e, op, other, in_left| {
+        for _ in 0..200 {
+            e = around(e, op, other, in_left);
+            e = around(e, Operator::Add, 1, true);
+        }
+        e
+    };
+    let solve = |e: Expr, target| e.solve(0, target, &Scope::of(&[0]));
+    let rem = || around(Expr::Slot(0), Operator::Rem, 3, true);
+    assert_eq!(solve(sum(rem(), Operator::Add, 1, true), 403), None);
+    assert_eq!(solve(sum(rem(), Operator::Div, 90, false), 3), None);
+    for target in -3..3 {
+        let _ = solve(sum(Expr::Slot(0), Operator::Div, 90, false), target);
+    }
+    let all = sum(Expr::Slot(0), Operator::Add, 1, true);
+    assert_eq!(solve(all, 403), Some(3));
+}
