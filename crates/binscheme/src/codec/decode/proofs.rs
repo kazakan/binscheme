@@ -61,6 +61,7 @@ fn decoder() -> Decoder<'static, Values<'static>> {
             last: kani::any(),
         },
         overlap: kani::any(),
+        empty: kani::any(),
     };
     kani::assume(decoder.is_valid());
     decoder
@@ -101,6 +102,22 @@ fn with_decoder(run: impl FnOnce(&mut Decoder<'_, Values<'static>>)) {
 #[kani::unwind(3)]
 fn take() {
     with_decoder(|decoder| std::mem::forget(decoder.take(kani::any())));
+}
+
+#[kani::proof_for_contract(Decoder::count_empty)]
+#[kani::stub(std::fmt::format, no_text)]
+#[kani::unwind(3)]
+fn count_empty() {
+    with_decoder(|decoder| std::mem::forget(decoder.count_empty()));
+}
+
+#[kani::proof_for_contract(Limits::max_empty)]
+fn max_empty() {
+    let limits = Limits {
+        max_empty_elements: kani::any(),
+        ..Limits::default()
+    };
+    limits.max_empty(kani::any());
 }
 
 #[kani::proof_for_contract(Decoder::take_bits)]

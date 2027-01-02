@@ -9,7 +9,7 @@ use crate::model::{
 /// schema file cannot overflow the stack.
 const MAX_NESTING: usize = 128;
 /// Limits the operators in one expression, for the same reason.
-const MAX_OPERATORS: usize = 1000;
+const MAX_OPERATORS: usize = 500;
 
 const KEYWORDS: [&str; 7] = ["import", "enum", "scheme", "if", "else", "true", "false"];
 

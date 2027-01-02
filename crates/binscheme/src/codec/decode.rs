@@ -71,6 +71,8 @@ pub struct Place {
     region: Region,
     /// How many bytes may still be read at offsets.
     overlap: u64,
+    /// How many schemes and elements that take no bytes may still be read.
+    empty: u64,
 }
 
 impl Extent for Place {
@@ -142,6 +144,7 @@ impl<'a, B: Builder> Decoder<'a, B> {
                     last: 0,
                 },
                 overlap: limits.max_overlap.saturating_mul(data.len() as u64),
+                empty: limits.max_empty(data.len()),
             },
             slots: Vec::new(),
             arrays: Arrays::default(),
@@ -248,6 +251,25 @@ impl<'a, B: Builder> Decoder<'a, B> {
         let start = self.position;
         self.position += size as usize;
         Ok(&self.data[start..self.position])
+    }
+
+    /// Counts a scheme or an element that takes no bytes. Arrays of them can contain each
+    /// other, so a limit for each array is not enough.
+    #[cfg_attr(kani, kani::requires(self.is_valid()))]
+    #[cfg_attr(kani, kani::modifies(&self.place))]
+    #[cfg_attr(kani, kani::ensures(|result| self.is_valid()))]
+    #[cfg_attr(kani, kani::ensures(|result| result.is_ok() == (old(self.place.empty) > 0)))]
+    #[cfg_attr(kani, kani::ensures(|result| u64::from(result.is_ok()) == old(self.place.empty) - self.place.empty))]
+    #[cold]
+    fn count_empty(&mut self) -> Result<(), B::Error> {
+        let Some(rest) = self.place.empty.checked_sub(1) else {
+            let limit = self.limits.max_empty(self.data.len());
+            return self.fail(format!(
+                "more than {limit} schemes and elements take no bytes"
+            ));
+        };
+        self.place.empty = rest;
+        Ok(())
     }
 
     /// How many bytes are left in the region.
@@ -384,9 +406,12 @@ impl<'a, B: Builder> Decoder<'a, B> {
         let plan = &self.program.schemes[id];
         let base = self.slots.len() - plan.parameters;
         self.slots.resize(base + plan.slots, ABSENT);
-        let endian = self.endian;
+        let (start, endian) = (self.position, self.endian);
         self.body(&plan.body, base, visit)?;
         self.endian = endian;
+        if self.position == start && depth > 1 {
+            self.count_empty()?;
+        }
         Ok(())
     }
 
@@ -945,7 +970,8 @@ impl<'a, B: Builder> Decoder<'a, B> {
             }
             return Ok(self.builder.finish_list(list));
         }
-        if let Some(needed) = self.check_count(element, count)? {
+        let needed = self.check_count(element, count)?;
+        if let Some(needed) = needed {
             if let Some(value) = self.skip(element, needed, depth) {
                 return Ok(value);
             }
@@ -971,12 +997,20 @@ impl<'a, B: Builder> Decoder<'a, B> {
             }
             self.position -= bytes.len();
         }
+        // Schemes count themselves.
+        let can_be_empty = needed.is_none()
+            && min_bits(element).is_none()
+            && !matches!(element, TypePlan::Scheme(..));
         let mut list = self.builder.start_list();
         for index in 0..count as usize {
             self.arrays.index = index;
+            let start = self.position;
             let value = self
                 .value(element, base, depth)
                 .map_err(|e| in_element(e, index))?;
+            if can_be_empty && self.position == start {
+                self.count_empty().map_err(|e| in_element(e, index))?;
+            }
             self.builder.element(&mut list, value)?;
         }
         Ok(self.builder.finish_list(list))

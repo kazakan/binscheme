@@ -281,6 +281,7 @@ The size of an array of a bit type must not be `...`, because padding could not 
 When reading, an implementation must not trust the element count before checking it:
 *   If every element takes at least one byte, or at least one bit in an array of a bit type, a count that needs more than remains in the input is an error, reported before memory is reserved for the elements.
 *   If an element can take zero bytes, for example a scheme whose fields are all conditional, the input size does not bound the count. A count above a limit is an error. The default limit is 65536. An implementation must let the caller raise or lower it. Other arrays have no such limit.
+*   Arrays of such elements can contain each other, so the schemes and elements that take zero bytes are also limited in total: to the same number, and 8 more for each byte of the input. The outermost scheme does not count.
 *   In an array with `...` or `until`, an element that takes zero bytes and does not end the array is an error.
 
 #### 4.3.3. String Types

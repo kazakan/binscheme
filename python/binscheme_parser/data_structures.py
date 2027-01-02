@@ -261,8 +261,10 @@ class SchemaCollection:
 
         max_depth limits how deeply schemes are nested. Nesting that is too deep for the
         stack is an error whatever max_depth is. max_empty_elements limits the
-        length of arrays whose elements can take zero bytes. max_overlap limits how many
-        times the size of the input the fields at offsets may take in total.
+        length of arrays whose elements can take zero bytes, and together with the size of
+        the input, how many schemes and elements take zero bytes in total. max_overlap
+        limits how many times the size of the input the fields at offsets may take in
+        total.
 
         The codec follows the schema as it was loaded, not later changes to these
         objects. Raises KeyError when there is no such scheme, and ValueError when the

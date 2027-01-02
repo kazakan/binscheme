@@ -146,7 +146,7 @@ packet = net_schema.codec('Packet', max_depth=16, max_empty_elements=1000)
 ```
 
 - `max_depth` (64) is how deeply schemes can be nested. Nesting that would overflow the stack is an error whatever this limit is.
-- `max_empty_elements` (65536) is the longest array whose elements can take zero bytes.
+- `max_empty_elements` (65536) is the longest array whose elements can take zero bytes. In the whole input, this many schemes and elements may take zero bytes, and 8 more for each byte of the input.
 - `max_overlap` (8) is how many times the size of the input the [fields at offsets](spec.md#46-fields-at-an-offset) may take in total. They can overlap, so a small input could stand for a huge value.
 
 ## Navigating the Schema

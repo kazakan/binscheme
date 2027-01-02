@@ -455,14 +455,44 @@ impl<'a> Symbols<'a> {
     }
 
     fn operand(&self, e: &ast::Expr, scope: &Scope<'a>, place: Place) -> Result<Operand> {
+        // Every operator can be a level of the recursion, so the other cases, which need more
+        // of the stack, are not in this function.
+        let mut first = e;
+        let mut chain = Vec::new();
+        while let ast::Expr::Binary(left, op, right) = first {
+            chain.push((*op, &**right));
+            first = left;
+        }
+        let mut result = self.single_operand(first, scope, place);
+        while let (Ok(left), Some((op, right))) = (&mut result, chain.pop()) {
+            let left = std::mem::replace(left, Operand::Integer(0));
+            result = self.binary(left, op, right, scope, place);
+        }
+        result
+    }
+
+    #[inline(never)]
+    fn binary(
+        &self,
+        left: Operand,
+        op: Operator,
+        right: &ast::Expr,
+        scope: &Scope<'a>,
+        place: Place,
+    ) -> Result<Operand> {
+        let right = self.operand(right, scope, place)?;
+        Ok(Operand::Expression(Box::new(Expression {
+            left,
+            op,
+            right,
+        })))
+    }
+
+    /// Like [`operand`](Self::operand), for everything but an operator with two sides.
+    #[inline(never)]
+    fn single_operand(&self, e: &ast::Expr, scope: &Scope<'a>, place: Place) -> Result<Operand> {
         let path = match e {
-            ast::Expr::Binary(left, op, right) => {
-                return Ok(Operand::Expression(Box::new(Expression {
-                    left: self.operand(left, scope, place)?,
-                    op: *op,
-                    right: self.operand(right, scope, place)?,
-                })));
-            }
+            ast::Expr::Binary(..) => return self.operand(e, scope, place),
             ast::Expr::Integer(value) => return Ok(Operand::Integer(*value)),
             ast::Expr::Function(function, pos) => {
                 let fail = |message: &str| Err(Error::schema(*pos, message));
