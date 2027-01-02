@@ -1,8 +1,8 @@
 # binScheme Parser
 
-A parser and codec for the binScheme language.
+Describe a binary format once, then read and write it from Python or Rust.
 
-This library loads `.binscheme` files, which define binary data layouts. It reads and writes binary data in these layouts, and gives access to the schema definition as Python data structures.
+A `.binscheme` file defines the layout of binary data, such as an image file or a network packet. This library turns it into a codec, with a core written in Rust, so there is no parsing code to write and no code to generate.
 
 ## Installation
 
@@ -10,44 +10,101 @@ This library loads `.binscheme` files, which define binary data layouts. It read
 pip install binscheme-parser
 ```
 
-## Usage
+## Reading a PNG file
 
-To parse a `.binscheme` file, use the `load` function from the `binscheme_parser` module:
+Save this as `png.binscheme`. It describes every chunk of a PNG image:
 
-```python
-from binscheme_parser import load
+```
+enum ChunkType : uint32_be {
+    HEADER = 0x49484452,  // IHDR
+    DATA = 0x49444154,    // IDAT
+    END = 0x49454E44,     // IEND
+}
 
-schema_collection = load('path/to/your/schema.binscheme')
+scheme Png {
+    const uint64_be signature = 0x89504E470D0A1A0A;
+    array<Chunk, until (type == ChunkType.END)> chunks;
+}
 
-# You can now access the parsed schemes, enums, and instances
-print(schema_collection.schemes)
-print(schema_collection.enums)
+scheme Chunk {
+    uint32_be length;
+    ChunkType type;
+    sized<Body($type), $length> body;
+    uint32_be crc;
+}
+
+scheme Body(type) {
+    if (type == ChunkType.HEADER) {
+        uint32_be width;
+        uint32_be height;
+        uint8_be bit_depth;
+        uint8_be color_type;
+    }
+    array<uint8_be, ...> data;  // the rest of the chunk
+}
 ```
 
-To read and write binary data, get a codec for a scheme:
+Then read an image:
+
+```python
+from pathlib import Path
+from binscheme_parser import load
+
+png = load('png.binscheme').codec('Png')
+image = png.decode(Path('photo.png').read_bytes())
+
+header = image['chunks'][0]['body']
+print(header['width'], header['height'])  # 640 480
+```
+
+The result is made of plain `dict`, `list`, `int` and `bytes` values. A file with a wrong signature or a chunk that is cut off raises an error that says where the problem is.
+
+## Writing a network packet
+
+The same schema also writes data. Here it is a UDP packet, with the schema in a string:
 
 ```python
 from binscheme_parser import loads
 
-schema = loads('scheme Message { uint16_be id; uint8_be size; string_utf8<$size> text; }')
-codec = schema.codec('Message')
+udp = loads('''
+    scheme Udp {
+        uint16_be source_port;
+        uint16_be destination_port;
+        uint16_be length;  // includes the 8 bytes of the header
+        uint16_be checksum;
+        array<uint8_be, $length - 8> payload;
+    }
+''').codec('Udp')
 
-data = codec.encode({'id': 1, 'text': 'hello'})  # b'\x00\x01\x05hello'
-codec.decode(data)  # {'id': 1, 'size': 5, 'text': 'hello'}
+data = udp.encode({'source_port': 5000, 'destination_port': 53, 'payload': b'hello'})
+# b'\x13\x88\x005\x00\r\x00\x00hello'
+
+udp.decode(data)
+# {'source_port': 5000, 'destination_port': 53, 'length': 13, 'checksum': 0, 'payload': b'hello'}
 ```
+
+`length` was left out, so it is computed from the payload.
 
 When you only need some of the fields, these are faster than decoding everything:
 
 ```python
-codec.view(data)['text']  # 'hello'
-codec.decode_columns(data + data, ['id'])  # {'id': [1, 1]}, from packets that follow each other
+udp.view(data)['destination_port']  # 53
+udp.decode_columns(data + data, ['source_port'])  # {'source_port': [5000, 5000]}, from packets that follow each other
 ```
+
+## More formats
+
+[examples/formats](https://github.com/kazakan/binscheme/tree/main/examples/formats) has schemas of 26 formats that you can use or start from. The tests check them with sample data.
+
+- **Images and media:** PNG, GIF, JPEG, TIFF, WAV, MP4, Ogg, TrueType
+- **Archives and programs:** ZIP, GZIP, TAR, ELF, WebAssembly
+- **Network:** Ethernet with IPv4, IPv6, TCP and UDP, DNS, TLS, HTTP/2, QUIC, WebSocket, MQTT, CoAP, RTP
+- **Data:** Protocol Buffers, MessagePack, CBOR, ASN.1 DER
 
 ## Documentation
 
 - [Language specification](https://github.com/kazakan/binscheme/blob/main/docs/spec.md): the syntax and binary format of `.binscheme` files.
 - [Python API](https://github.com/kazakan/binscheme/blob/main/docs/python-api.md): loading a schema, and reading and writing binary data from Python.
-- [Examples](https://github.com/kazakan/binscheme/tree/main/examples/formats): schemas of 26 formats, such as PNG, ZIP, Ethernet, TLS and Protocol Buffers, which the tests check with sample data.
 - [Rust API](https://github.com/kazakan/binscheme/blob/main/crates/binscheme/README.md): using the core, the crate `binscheme`, in a Rust program without Python.
 
 ## Development
