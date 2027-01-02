@@ -1,9 +1,11 @@
 //! The binary format, compared with bytes that are written out by hand.
 
+use std::cell::Cell;
+use std::io::{self, Write};
 use std::sync::Arc;
 
 use binscheme::model::{EnumMemberReference, Value};
-use binscheme::{parse_str, Codec, CodecError, Limits, Program};
+use binscheme::{parse_str, Codec, CodecError, Limits, Program, WriteError};
 
 fn codec(source: &str, scheme: &str) -> Codec {
     let schema = parse_str(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
@@ -700,6 +702,78 @@ fn values_without_bytes_cannot_follow_each_other() {
     let codec = codec("scheme S { array<uint8_be, 0> a; }", "S");
     error(codec.decode_many(b"x"), "[0]", "takes no bytes");
     error(codec.decode_columns(b"x", &["a"]), "[0]", "takes no bytes");
+}
+
+#[test]
+fn many_values_are_written_one_at_a_time() {
+    // The offset counts from the start of each value.
+    let source = "scheme S { uint8_be size; uint8_be o; string_utf8<$size> text;
+                  bit3 b; at ($o) uint8_be end; }";
+    let codec = codec(source, "S");
+    let value = |word: &str| {
+        let o = int(word.len() as i128 + 4);
+        fields([
+            ("text", text(word)),
+            ("b", int(5)),
+            ("o", o),
+            ("end", int(9)),
+        ])
+    };
+    let values = ["", "ab", "xyz"].map(value);
+    let mut output = Vec::new();
+    codec.encode_to(&mut output, &values).unwrap();
+    let expected = b"\x00\x04\xa0\x00\x09\x02\x06ab\xa0\x00\x09\x03\x07xyz\xa0\x00\x09";
+    assert_eq!(output, expected);
+    assert_eq!(codec.decode_many(&output).unwrap().len(), 3);
+
+    // Each value is written before the next one is taken from the iterator.
+    let written = Cell::new(0);
+    struct Count<'a>(&'a Cell<usize>);
+    impl Write for Count<'_> {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0.set(self.0.get() + data.len());
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let values = (0..3).map(|i| {
+        assert_eq!(written.get(), i * 5);
+        value("")
+    });
+    codec.encode_to(Count(&written), values).unwrap();
+    assert_eq!(written.get(), 15);
+
+    codec.encode_to(&mut output, [[]; 0]).unwrap();
+    assert_eq!(output, expected);
+}
+
+#[test]
+fn errors_in_written_values_have_an_index() {
+    let codec = codec("scheme S { uint8_be n; array<uint8_be, $n> a; }", "S");
+    let good = fields([("a", Value::Bytes(vec![7]))]);
+    let bad = fields([("a", ints(&[1, 256]))]);
+    let mut output = Vec::new();
+    let result = codec.encode_to(&mut output, [&good, &good, &bad, &good]);
+    let Err(WriteError::Codec(problem)) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(problem.path(), "[2].a[1]");
+    assert_eq!(output, [1, 7, 1, 7]);
+
+    let mut full = [0; 3];
+    let result = codec.encode_to(&mut full[..], [&good, &good]);
+    assert!(matches!(result, Err(WriteError::Io(_))), "{result:?}");
+
+    let empty = self::codec("scheme S { array<uint8_be, 0> a; }", "S");
+    let value = fields([("a", Value::Bytes(vec![]))]);
+    assert!(empty.encode(&value).unwrap().is_empty());
+    let result = empty.encode_to(io::sink(), [&value]);
+    let Err(WriteError::Codec(problem)) = result else {
+        panic!("{result:?}");
+    };
+    error::<()>(Err(problem), "[0]", "takes no bytes");
 }
 
 #[test]
