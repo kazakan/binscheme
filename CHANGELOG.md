@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2027-01-02
+
 The `Spec:` entries change the language. They work in every function that reads or writes
 data, from Python and from Rust.
 
@@ -168,6 +170,7 @@ parser and the codec implement.
 - `grammar_checker.py` checks the grammar of a `.binscheme` file.
 - Specification of the `.binscheme` language.
 
-[Unreleased]: https://github.com/kazakan/binscheme/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/kazakan/binscheme/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/kazakan/binscheme/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/kazakan/binscheme/compare/ab3e1ba...v0.1.0
 [0.0.1]: https://pypi.org/project/binscheme-parser/0.0.1/
