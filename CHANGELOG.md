@@ -53,6 +53,7 @@ data, from Python and from Rust.
 
 ### Changed
 
+- The license is Apache-2.0 instead of MIT. Version 0.1.0 and earlier stay under MIT.
 - Spec: a scheme or enum of your own that has the same name as one of the new types above,
   such as `scheme bit13 { ... }`, no longer loads. Give it another name.
 - Spec: bit fields that follow each other may cross byte boundaries, as elements of
