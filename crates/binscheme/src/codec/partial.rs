@@ -110,7 +110,7 @@ fn has_path(program: &Program, scheme: usize, path: &[NameId]) -> bool {
                 TypePlan::Scheme(id, _) => has_path(program, *id, &path[1..]),
                 _ => false,
             },
-            Node::Field(_) | Node::Hidden(_) | Node::Endian(_) => false,
+            Node::Field(_) | Node::Hidden(_) | Node::Endian(_) | Node::Align => false,
             Node::Conditional(branches) => branches.iter().any(|b| in_body(program, &b.body, path)),
         })
     }
@@ -347,7 +347,7 @@ impl<D: AsRef<[u8]>> View<D> {
                     *starts = rest;
                     stop(field).then_some((field, *start))
                 }
-                Node::Hidden(_) | Node::Endian(_) => None,
+                Node::Hidden(_) | Node::Endian(_) | Node::Align => None,
                 Node::Conditional(branches) => {
                     let mut bodies = branches.iter().map(|branch| &branch.body);
                     bodies.find_map(|body| visit(body, starts, stop))

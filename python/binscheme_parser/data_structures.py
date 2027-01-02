@@ -24,7 +24,7 @@ class VarintType(Type):
 
     bits: int
     signed: bool
-    encoding: str  # "leb128" or "zigzag"
+    encoding: str  # "leb128", "zigzag", "vlq" or "sqlite"
 
 
 @dataclass
@@ -36,6 +36,26 @@ class FloatType(Type):
 @dataclass
 class BitType(Type):
     bits: int
+
+
+@dataclass
+class SizedBitType(Type):
+    """An integer of size bits. The data decides the size, unless the integer is signed."""
+
+    signed: bool
+    size: "Size"
+
+
+@dataclass
+class UnaryType(Type):
+    """The number of 0 bits before the next 1."""
+
+
+@dataclass
+class RiceType(Type):
+    """A signed integer as a Rice code with size bits after the unary part."""
+
+    size: "Size"
 
 
 @dataclass
@@ -65,12 +85,14 @@ class ElementReference:
 
 @dataclass
 class FunctionCall:
-    """A value that depends on the place in the data, or the number in a text.
+    """A value that depends on the place in the data, on an array or on a text.
 
-    The arguments of "number" are a FieldReference and the base. The others have none."""
+    The argument of "count" is a FieldReference. Those of "number" are a FieldReference and
+    the base, and those of "previous" a FieldReference and the value for the first element.
+    The others have none."""
 
-    name: str  # "remaining", "end", "index" or "number"
-    arguments: List[Union[FieldReference, int]] = field(default_factory=list)
+    name: str  # "remaining", "end", "index", "count", "number" or "previous"
+    arguments: List["Operand"] = field(default_factory=list)
 
 
 @dataclass
@@ -223,6 +245,7 @@ class Scheme(_HasBody):
     name: str
     body: List[Item] = field(default_factory=list)
     parameters: List[str] = field(default_factory=list)
+    packed: bool = False
 
 
 @dataclass

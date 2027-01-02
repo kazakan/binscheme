@@ -149,6 +149,13 @@ impl Parser {
                 "imports must come before every definition",
             ));
         }
+        // `packed` is only a word of its own here, so it can still be a name.
+        let packed = self.at_word("packed")
+            && matches!(self.peek_after(1), Token::Ident(word) if word == "scheme")
+            && matches!(self.peek_after(2), Token::Ident(_));
+        if packed {
+            self.bump();
+        }
         if self.eat_word("scheme") {
             let name = self.definition_name("a scheme name")?;
             let mut parameters = Vec::new();
@@ -172,6 +179,7 @@ impl Parser {
             return Ok(Definition::Scheme(Scheme {
                 name,
                 parameters,
+                packed,
                 body,
             }));
         }
@@ -416,7 +424,7 @@ impl Parser {
             return Ok(inner);
         }
         if self.at_function() {
-            return self.function(names);
+            return self.function(names, operators);
         }
         match (self.peek(), names) {
             (Token::Integer(_) | Token::Symbol("-"), _) => Ok(Expr::Integer(self.integer()?)),
@@ -440,21 +448,55 @@ impl Parser {
         matches!(self.peek(), Token::Ident(_)) && *self.peek_after(1) == Token::Symbol("(")
     }
 
-    fn function(&mut self, names: Names) -> Result<Expr> {
+    fn function(&mut self, names: Names, operators: &mut usize) -> Result<Expr> {
         let pos = self.pos();
-        if self.at_word("number") {
-            self.bump();
+        if self.eat_word("number") {
             return self.number(names, pos);
+        }
+        if self.eat_word("count") {
+            return self.count(names);
+        }
+        if self.eat_word("previous") {
+            return self.previous(names, operators, pos);
         }
         const ALL: [Function; 3] = [Function::Remaining, Function::End, Function::Index];
         let found = ALL.into_iter().find(|f| self.at_word(f.as_str()));
         let Some(function) = found else {
-            return self.expected("`remaining()`, `end()`, `index()` or `number()`");
+            return self.expected(
+                "`remaining()`, `end()`, `index()`, `count()`, `number()` or `previous()`",
+            );
         };
         self.bump();
         self.expect("(")?;
         self.expect(")")?;
         Ok(Expr::Function(function, pos))
+    }
+
+    /// Reads what follows `count`.
+    fn count(&mut self, names: Names) -> Result<Expr> {
+        self.expect("(")?;
+        if let Names::Dollar = names {
+            self.expect("$")?;
+        }
+        let array = self.path("an array")?;
+        self.expect(")")?;
+        Ok(Expr::Count(array))
+    }
+
+    /// Reads what follows `previous`.
+    fn previous(&mut self, names: Names, operators: &mut usize, pos: Pos) -> Result<Expr> {
+        self.expect("(")?;
+        if let Names::Dollar = names {
+            self.eat("$");
+        }
+        let field = self.path("a field or a calculated variable")?;
+        self.expect(",")?;
+        let first = self.nested(|p| match names {
+            Names::Plain => p.choice(operators),
+            Names::Dollar => p.expression(CALCULATION, names, operators),
+        })?;
+        self.expect(")")?;
+        Ok(Expr::Previous(Box::new((field, first)), pos))
     }
 
     /// Reads what follows `number`.
@@ -556,6 +598,16 @@ impl Parser {
             let size = Size::Expression(self.calculation()?, pos);
             self.expect(">")?;
             TypeKind::Sized { inner, size }
+        } else if matches!(name.text.as_str(), "bit" | "sbit" | "rice") && self.eat("<") {
+            let size = Size::Expression(self.calculation()?, pos);
+            self.expect(">")?;
+            match name.text.as_str() {
+                "rice" => TypeKind::Rice { size },
+                sign => TypeKind::SizedBit {
+                    signed: sign == "sbit",
+                    size,
+                },
+            }
         } else if let Some(encoding) = string_encoding(&name.text) {
             self.expect("<")?;
             let size = self.size(Self::until_zero)?;
@@ -719,6 +771,9 @@ fn string_encoding(name: &str) -> Option<Encoding> {
 }
 
 fn primitive_type(name: &str) -> Option<TypeKind> {
+    if name == "unary" {
+        return Some(TypeKind::Unary);
+    }
     if let Some(bits) = name.strip_prefix("bit") {
         return match bits.parse() {
             Ok(number @ 1..=64) if number.to_string() == bits => {
@@ -731,18 +786,24 @@ fn primitive_type(name: &str) -> Option<TypeKind> {
         let encoding = match encoding {
             "leb128" => Some(VarintEncoding::Leb128),
             "zigzag" => Some(VarintEncoding::ZigZag),
+            "vlq" => Some(VarintEncoding::Vlq),
+            "sqlite" => Some(VarintEncoding::Sqlite),
             _ => None,
         };
         if let Some(encoding) = encoding {
             let (bits, signed) = integer_bits(base)?;
-            // Zigzag is a way to write the sign.
-            return (signed || encoding == VarintEncoding::Leb128).then_some(TypeKind::Varint(
-                VarintType {
-                    bits,
-                    signed,
-                    encoding,
-                },
-            ));
+            let exists = match encoding {
+                VarintEncoding::Leb128 => true,
+                // This is a way to write the sign.
+                VarintEncoding::ZigZag => signed,
+                VarintEncoding::Vlq => !signed,
+                VarintEncoding::Sqlite => bits == 64,
+            };
+            return exists.then_some(TypeKind::Varint(VarintType {
+                bits,
+                signed,
+                encoding,
+            }));
         }
     }
     let (base, endian) = match name.rsplit_once('_') {
@@ -758,6 +819,7 @@ fn primitive_type(name: &str) -> Option<TypeKind> {
         Some(TypeKind::Float { bits, endian })
     };
     match base {
+        "float16" => float(16),
         "float32" => float(32),
         "float64" => float(64),
         _ => {

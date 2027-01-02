@@ -36,7 +36,13 @@ impl kani::Arbitrary for VarintType {
 
 impl VarintType {
     pub fn is_valid(self) -> bool {
-        self.range().is_valid() && (self.signed || self.encoding == VarintEncoding::Leb128)
+        self.range().is_valid()
+            && match self.encoding {
+                VarintEncoding::Leb128 => true,
+                VarintEncoding::ZigZag => self.signed,
+                VarintEncoding::Vlq => !self.signed,
+                VarintEncoding::Sqlite => self.bits == 64,
+            }
     }
 }
 

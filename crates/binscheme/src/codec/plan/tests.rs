@@ -110,6 +110,7 @@ fn fold_agrees_with_evaluating_later() {
             let arrays = Arrays {
                 lists: vec![List::new(vec![3, 0])],
                 index,
+                ..Arrays::default()
             };
             let slots = [slot];
             let scope = Scope {

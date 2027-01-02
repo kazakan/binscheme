@@ -332,7 +332,7 @@ impl<'a, 's> Solver<'a, 's> {
                         self.places[slot].clone_from(place);
                     }
                 }
-                Node::Endian(_) => {}
+                Node::Endian(_) | Node::Align => {}
                 Node::Conditional(branches) => {
                     for (index, branch) in branches.iter().enumerate() {
                         place.push((branches, index));
@@ -844,7 +844,7 @@ impl<'a, 's> Solver<'a, 's> {
                         values[slot] = value;
                     }
                 }
-                Node::Endian(_) => {}
+                Node::Endian(_) | Node::Align => {}
                 Node::Conditional(branches) => match self.active(branches, values) {
                     Some(active) => {
                         for (index, branch) in branches.iter().enumerate() {

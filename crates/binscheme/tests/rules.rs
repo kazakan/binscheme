@@ -56,6 +56,10 @@ fn show_operand(operand: &Operand) -> String {
             format!("{}[{index}]{}", e.array.path(), member.unwrap_or_default())
         }
         Operand::Function(f) => format!("{}()", f.as_str()),
+        Operand::Count(array) => format!("count({})", array.path()),
+        Operand::Previous(p) => {
+            format!("previous({}, {})", p.field.path(), show_operand(&p.first))
+        }
         Operand::Number(n) => format!("number({}, {})", n.text.path(), n.base),
         Operand::Choice(c) => format!(
             "({} ? {} : {})",
@@ -120,7 +124,10 @@ fn nesting_is_limited() {
 
 #[test]
 fn primitive_types() {
-    let schema = ok("scheme A { int16_le a; uint64_be b; float32 c; float64_le d; bit3 e; }");
+    let schema = ok(
+        "scheme A { int16_le a; uint64_be b; float32 c; float64_le d; bit3 e;
+                                 float16 f; float16_dyn g; }",
+    );
     let types: Vec<_> = schema.schemes["A"].body.fields().map(|f| &f.ty).collect();
     let integer = |bits, signed, endian| {
         Type::Integer(IntegerType {
@@ -135,10 +142,12 @@ fn primitive_types() {
     assert_eq!(*types[2], float(32, Endian::Big));
     assert_eq!(*types[3], float(64, Endian::Little));
     assert_eq!(*types[4], Type::Bit { bits: 3 });
+    assert_eq!(*types[5], float(16, Endian::Big));
+    assert_eq!(*types[6], float(16, Endian::Dynamic));
     for name in [
         "int8",
         "uint40_be",
-        "float16",
+        "float8",
         "bit65",
         "bit0",
         "bit08",
@@ -152,7 +161,8 @@ fn primitive_types() {
 #[test]
 fn variable_length_types() {
     let loaded = ok(
-        "scheme A { uint32_leb128 a; int8_leb128 b = -128; int64_zigzag c; }
+        "scheme A { uint32_leb128 a; int8_leb128 b = -128; int64_zigzag c;
+                              uint16_vlq d; int64_sqlite e; uint64_sqlite f; }
                      enum E : int16_zigzag { A = -32768 }",
     );
     let varint = |bits, signed, encoding| VarintType {
@@ -165,11 +175,21 @@ fn variable_length_types() {
         varint(32, false, VarintEncoding::Leb128),
         varint(8, true, VarintEncoding::Leb128),
         varint(64, true, VarintEncoding::ZigZag),
+        varint(16, false, VarintEncoding::Vlq),
+        varint(64, true, VarintEncoding::Sqlite),
+        varint(64, false, VarintEncoding::Sqlite),
     ];
     assert!(types.into_iter().eq(&expected.map(Type::Varint)));
     let base = BaseType::Varint(varint(16, true, VarintEncoding::ZigZag));
     assert_eq!(loaded.enums["E"].base_type, base);
-    for name in ["uint32_zigzag", "float32_leb128", "int33_leb128", "leb128"] {
+    for name in [
+        "uint32_zigzag",
+        "float32_leb128",
+        "int33_leb128",
+        "leb128",
+        "int32_vlq",
+        "uint32_sqlite",
+    ] {
         schema_type_error(name, &format!("unknown type `{name}`"));
     }
     let too_large = "out of range (0 to 255)";
@@ -191,6 +211,146 @@ fn bit_types() {
         48,
         "out of range (0 to 7)",
     );
+}
+
+#[test]
+fn bit_types_with_a_size() {
+    let loaded = ok(
+        "scheme A { uint8_be n; bit<5> a; bit<$n> b; sbit<5> c; sbit<$n - 1> d;
+                                unary e; rice<0> f; rice<$n> g; array<bit<index()>, 3> h; }",
+    );
+    let types: Vec<_> = loaded.schemes["A"].body.fields().map(|f| &f.ty).collect();
+    let n = || {
+        Size::Field(FieldReference {
+            segments: vec!["n".to_string()],
+        })
+    };
+    assert_eq!(*types[1], Type::Bit { bits: 5 });
+    let sized = |signed, size| Type::SizedBit { signed, size };
+    assert_eq!(*types[2], sized(false, n()));
+    assert_eq!(*types[3], sized(true, Size::Fixed(5)));
+    assert!(matches!(
+        types[4],
+        Type::SizedBit {
+            signed: true,
+            size: Size::Expression(_)
+        }
+    ));
+    assert_eq!(*types[5], Type::Unary);
+    let rice = |size| Type::Rice { size };
+    assert_eq!(*types[6], rice(Size::Fixed(0)));
+    assert_eq!(*types[7], rice(n()));
+
+    for name in ["bit<0>", "bit<65>", "sbit<0>", "sbit<65>"] {
+        schema_type_error(name, "must be 1 to 64");
+    }
+    schema_type_error("rice<64>", "must be 0 to 63");
+    schema_type_error("sbit", "unknown type `sbit`");
+    for name in ["const unary", "const sbit<3>", "const rice<1>"] {
+        let source = format!("scheme A {{ {name} x = 1; }}");
+        schema(&source, 1, 18, "cannot be a constant");
+    }
+    schema(
+        "scheme A { unary x = 1; }",
+        1,
+        12,
+        "cannot be a constant or have a default value",
+    );
+    let measured = "cannot be in the size of a bit type";
+    schema("scheme A { bit<remaining()> x; }", 1, 16, measured);
+    syntax("scheme A { bit<...> x; }", 1, 16, "an integer or a `$`");
+    syntax("scheme unary { uint8_be x; }", 1, 8, "built-in type");
+    syntax("enum E : unary { A = 1 }", 1, 10, "an integer type");
+    schema(
+        "scheme A { array<unary, ...> x; }",
+        1,
+        18,
+        "an array of a bit type needs a size",
+    );
+    // Without `<`, these are names.
+    ok("scheme sbit { bit1 bit; } scheme rice { sbit unary; }");
+    ok("scheme A { sbit<4> x; array<rice<1>, 2> y; } A a = { x = -8, y = [-9, 9] };");
+    schema(
+        "scheme A { sbit<4> x; } A a = { x = 8 };",
+        1,
+        37,
+        "out of range (-8 to 7)",
+    );
+}
+
+#[test]
+fn packed_schemes() {
+    let loaded = ok("packed scheme A { bit1 x; } scheme packed { A a; } packed p;");
+    assert!(loaded.schemes["A"].packed);
+    assert!(!loaded.schemes["packed"].packed);
+    assert_eq!(loaded.instances["p"].scheme_name, "packed");
+    schema(
+        "packed scheme A { bit1 x; } scheme B { array<A, ...> a; }",
+        1,
+        46,
+        "an array of a bit type needs a size",
+    );
+    syntax("packed enum E : uint8_be { A = 1 }", 1, 8, "keyword");
+}
+
+#[test]
+fn numbers_of_elements() {
+    let condition = |c: &str| {
+        only_condition(&format!(
+            "scheme A {{ array<uint8_be, 3> a; if ({c}) {{ uint8_be b; }} }}"
+        ))
+    };
+    assert_eq!(show(&condition("count(a) * 2 > 5")), "((count(a) * 2) > 5)");
+    ok("scheme A { array<uint8_be, 3> a; array<uint8_be, count($a)> b; uint8_be count; }");
+    schema(
+        "scheme A { uint8_be a; array<uint8_be, count($a)> b; }",
+        1,
+        47,
+        "`a` is not an array",
+    );
+    schema(
+        "scheme A { array<uint8_be, count($a)> b; }",
+        1,
+        35,
+        "no field `a`",
+    );
+    syntax(
+        "scheme A { array<uint8_be, 3> a; array<uint8_be, count(a)> b; }",
+        1,
+        56,
+        "expected `$`",
+    );
+}
+
+#[test]
+fn values_of_the_element_before() {
+    ok("scheme A { let x = previous(y, 0); let y = x + 1; }");
+    ok("scheme A { B b; let x = previous(b.y, 1 == 1 ? 2 : 3); } scheme B { uint8_be y; }");
+    schema(
+        "scheme A { let x = previous(y, 0); if (x) { uint8_be y; } }",
+        1,
+        29,
+        "no unconditional field or variable `y`",
+    );
+    schema(
+        "scheme A(p) { let x = previous(p, 0); }",
+        1,
+        32,
+        "no unconditional field or variable `p`",
+    );
+    schema(
+        "scheme A { float32 y; let x = previous(y, 0); }",
+        1,
+        40,
+        "`y` is not an integer or an enum",
+    );
+    schema(
+        "scheme A { uint8_be y; if (previous(y, 0)) { uint8_be z; } }",
+        1,
+        28,
+        "can only be in the calculation of a variable",
+    );
+    syntax("scheme A { let x = previous(x); }", 1, 30, "expected `,`");
 }
 
 #[test]

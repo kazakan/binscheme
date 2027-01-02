@@ -6,6 +6,7 @@
 //! A language binding can implement [`Builder`] and [`Source`] to work with its own
 //! objects without a detour through `Value`.
 
+mod bits;
 mod decode;
 mod encode;
 mod partial;
@@ -42,6 +43,7 @@ pub struct Limits {
     pub max_overlap: u64,
     /// How many bytes that belong to no field may be written in total. They fill the gaps
     /// before fields at offsets, so that a small value could need a lot of memory.
+    /// The 0 bits of `unary` and `rice` count too where a number has more than 8 bytes of them.
     pub max_gap_bytes: u64,
 }
 

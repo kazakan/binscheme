@@ -3,6 +3,7 @@
 mod ast;
 pub mod codec;
 mod error;
+mod float16;
 mod lexer;
 mod loader;
 pub mod model;

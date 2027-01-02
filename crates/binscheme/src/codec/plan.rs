@@ -14,8 +14,8 @@ use super::variable::{self, ABSENT};
 use super::varint;
 use crate::model::{
     BaseType, Body, Choice, Conditional, ElementReference, Encoding, Endian, Expression,
-    FieldReference, Function, IntegerType, Item, Operand, Operator, SchemaCollection, Size,
-    TextNumber, Type, Value, VarintType,
+    FieldReference, Function, IntegerType, Item, Operand, Operator, Previous, SchemaCollection,
+    Size, TextNumber, Type, Value, VarintType,
 };
 
 /// An index into [`Program::names`].
@@ -43,6 +43,9 @@ pub(super) struct SchemePlan {
     /// has a slot while the scheme is read or written.
     pub slots: usize,
     pub slot_plans: Vec<SlotPlan>,
+    /// Pairs of a slot and another one, which gets its value in the next element if this
+    /// scheme is the element of an array. In the first element, it is [`ABSENT`].
+    pub previous: Vec<(usize, usize)>,
     /// How many parameters the scheme has. They are in the first slots.
     pub parameters: usize,
     /// Whether writing has to find out about sizes or offsets first.
@@ -52,11 +55,15 @@ pub(super) struct SchemePlan {
     pub plain_sizes: Option<Vec<(NameId, TypePlan)>>,
     /// The calculated variables that the caller can give, with their slots.
     pub variables: Vec<(NameId, Option<usize>)>,
-    /// Whether it has such variables, no other schemes and no offsets, and `plain_sizes` if
-    /// there are dynamic sizes.
+    /// Whether it has such variables, no other schemes, no offsets and no `previous`, and
+    /// `plain_sizes` if there are dynamic sizes.
     pub is_flat: bool,
     /// The slots of the fields that can be computed from variables.
     pub parts: Vec<usize>,
+    /// Whether the scheme continues the run of bits around it.
+    pub packed: bool,
+    /// For a packed scheme, a lower bound of the bits it takes.
+    pub min_bits: u64,
     /// A lower bound of the bytes the scheme takes.
     pub min_size: u64,
     /// When the scheme always takes `min_size` bytes: how many levels of schemes it
@@ -93,6 +100,8 @@ pub(super) enum Node {
     Hidden(FieldPlan),
     Conditional(Vec<Branch>),
     Endian(Endian),
+    /// In a packed scheme: what follows starts at a new byte.
+    Align,
 }
 
 #[derive(Debug)]
@@ -125,6 +134,34 @@ pub(super) struct Arrays {
     pub lists: Vec<List>,
     /// The position of the current element in the innermost array.
     pub index: usize,
+    /// How many elements the last array had that was read.
+    pub count: usize,
+    /// Whether the next scheme follows another element of its array. Then `previous` has
+    /// what the slots in [`SchemePlan::previous`] held there.
+    pub follows: bool,
+    pub previous: Vec<i128>,
+}
+
+impl Arrays {
+    /// Puts the values of the element before into the slots of a scheme that starts.
+    pub fn start(&mut self, plan: &SchemePlan, slots: &mut [i128]) {
+        let follows = std::mem::take(&mut self.follows);
+        for (index, (_, slot)) in plan.previous.iter().enumerate() {
+            slots[*slot] = match self.previous.get(index) {
+                Some(value) if follows => *value,
+                _ => ABSENT,
+            };
+        }
+    }
+
+    /// Keeps the values of a scheme that ends, if the next element needs them.
+    pub fn end(&mut self, plan: &SchemePlan, slots: &[i128]) {
+        if !plan.previous.is_empty() {
+            self.previous.clear();
+            let values = plan.previous.iter().map(|(slot, _)| slots[*slot]);
+            self.previous.extend(values);
+        }
+    }
 }
 
 /// The place of an expression in its region.
@@ -157,6 +194,9 @@ impl<'a> Scope<'a> {
                 &Arrays {
                     lists: Vec::new(),
                     index: 0,
+                    count: 0,
+                    follows: false,
+                    previous: Vec::new(),
                 }
             },
             extent: &NoExtent,
@@ -260,6 +300,17 @@ impl Expr {
             Operator::Or if left != 0 => Ok(1),
             Operator::And if left == 0 => Ok(0),
             _ => op.apply(left, right.evaluate(scope)?),
+        }
+    }
+
+    /// Whether the value depends on the position of an array element.
+    pub fn uses_index(&self) -> bool {
+        match self {
+            Self::Function(function) => *function == Function::Index,
+            Self::Element(_, index) => index.uses_index(),
+            Self::Binary(left, _, right) => left.uses_index() || right.uses_index(),
+            // Only variables have the others, and `index()` cannot be there.
+            _ => false,
         }
     }
 
@@ -700,6 +751,8 @@ pub(super) struct Kept {
     /// Those of the slots that are for calculated variables of a scheme. The caller does not
     /// have to give them.
     pub variables: Vec<usize>,
+    /// For an array, also in a region: the slots for the number of its elements.
+    pub counts: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -712,6 +765,8 @@ pub(super) enum TypePlan {
     },
     /// A bit type with this many bits.
     Bit(u8),
+    /// A bit type whose size or value decides how many bits it has.
+    Bits(BitNumber),
     /// A scheme and the values of its parameters.
     Scheme(usize, Vec<Expr>),
     Enum(EnumId, BaseType),
@@ -730,6 +785,37 @@ pub(super) enum TypePlan {
     },
     /// A calculated variable, which takes no bytes. Only the type of a field.
     Variable(Expr),
+}
+
+/// A number in a run of bits.
+#[derive(Debug, Clone)]
+pub(super) enum BitNumber {
+    Sized {
+        signed: bool,
+        size: SizePlan,
+    },
+    /// The number of 0 bits before the next 1.
+    Unary,
+    /// A Rice code with this many bits after the unary part.
+    Rice(SizePlan),
+}
+
+impl BitNumber {
+    pub fn size(&self) -> Option<&SizePlan> {
+        match self {
+            Self::Sized { size, .. } | Self::Rice(size) => Some(size),
+            Self::Unary => None,
+        }
+    }
+
+    /// A lower bound of the bits it takes if its size is `size`.
+    pub fn min_bits(&self, size: u64) -> u64 {
+        match self {
+            Self::Sized { .. } => size,
+            Self::Unary => 1,
+            Self::Rice(_) => size.saturating_add(1),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -814,6 +900,8 @@ pub(super) struct SlotPlan {
     pub in_size: bool,
     /// The base, if this is the number in the text of a string.
     pub number: Option<u32>,
+    /// Whether this is the number of elements of an array.
+    pub count: bool,
     /// Whether this is a calculated variable.
     pub calculated: bool,
     /// Its type, if it can be computed from a variable.
@@ -851,10 +939,15 @@ impl Program {
             each_field(&body, &mut |field| {
                 dynamic |= field.dynamic || field.offset.is_some();
             });
+            let previous = slots.iter().filter(|((field, _), _)| *field == PREVIOUS);
+            let previous = previous.filter_map(|((_, from), slot)| Some(((*from)?, *slot)));
             schemes.push(SchemePlan {
                 name: compiler.scheme_names[id].to_string(),
                 body,
                 slots: slots.len(),
+                previous: previous.collect(),
+                packed: compiler.packed[id],
+                min_bits: 0,
                 slot_plans: Vec::new(),
                 parameters: compiler.parameters(id).len(),
                 dynamic,
@@ -965,8 +1058,14 @@ impl Program {
 }
 
 /// A value that is needed later: a field of the scheme, by its number, and for a
-/// scheme field the slot in that scheme. For the number in a string, the base.
+/// scheme field the slot in that scheme. For the number in a string, the base. For the
+/// number of elements of an array, [`COUNT`].
 type Need = (usize, Option<usize>);
+
+const COUNT: usize = usize::MAX;
+/// Stands for a field in a [`Need`] of something from the array element before. What follows
+/// is the slot that has it there.
+const PREVIOUS: usize = usize::MAX / 2;
 
 /// A name, and the number and the type of its field.
 type Declared<'a> = (&'a str, (usize, &'a Type));
@@ -979,6 +1078,8 @@ struct Compiler<'a> {
     scheme_ids: HashMap<&'a str, usize>,
     scheme_names: Vec<&'a str>,
     enum_ids: HashMap<&'a str, EnumId>,
+    /// Whether each scheme is packed.
+    packed: Vec<bool>,
     /// For each scheme, its unconditional fields and variables with their numbers and types.
     fields: Vec<HashMap<&'a str, (usize, &'a Type)>>,
     /// For each scheme, the slot of each need.
@@ -1032,6 +1133,7 @@ impl<'a> Compiler<'a> {
                 .map(|(i, &n)| (n, i))
                 .collect(),
             enum_ids: enums.map(|(i, e)| (e.name.as_str(), i)).collect(),
+            packed: schema.schemes.iter().map(|s| s.packed).collect(),
             fields: fields.collect(),
             slots: slots.collect(),
             scheme_names,
@@ -1073,17 +1175,21 @@ impl<'a> Compiler<'a> {
         let mut nodes = Vec::new();
         let mut added: Vec<Declared> = Vec::new();
         let mut in_branches: Vec<Declared> = Vec::new();
+        // A packed scheme can start and go on in a run that came before. It notes where a run
+        // has ended.
+        let packed = self.packed[scheme];
         // Whether the last item was a bit field or an array of a bit type.
-        let mut in_run = false;
+        let mut in_run = packed;
         for item in &body.items {
             match item {
                 Item::Field(field) => {
                     let ty = self.field_type(scheme, &field.ty, scope);
-                    let is_bits = min_bits(&ty).is_some();
+                    let is_bits = self.is_bits(&ty);
                     let offset = field.offset.as_ref();
                     let offset = offset.map(|e| self.operand(scheme, e, scope));
                     let new_run = is_bits && (!in_run || offset.is_some());
-                    in_run = is_bits && offset.is_none();
+                    let ends_run = packed && !is_bits && offset.is_none();
+                    in_run = packed || (is_bits && offset.is_none());
                     scope.always.insert(&field.name, (*number, &field.ty));
                     added.push((&field.name, (*number, &field.ty)));
                     *number += 1;
@@ -1107,6 +1213,9 @@ impl<'a> Compiler<'a> {
                         kept: None,
                         has_variables: false,
                     }));
+                    if ends_run {
+                        nodes.push(Node::Align);
+                    }
                 }
                 // This does not end a run of bits.
                 Item::Variable(variable) => {
@@ -1135,11 +1244,14 @@ impl<'a> Compiler<'a> {
                     });
                 }
                 Item::Endian(endian) => {
-                    in_run = false;
+                    in_run = packed;
                     nodes.push(Node::Endian(*endian));
+                    if packed {
+                        nodes.push(Node::Align);
+                    }
                 }
                 Item::Conditional(conditional) => {
-                    in_run = false;
+                    in_run = packed;
                     let mut branches = Vec::new();
                     let mut in_chain = Vec::new();
                     for block in &conditional.branches {
@@ -1174,12 +1286,28 @@ impl<'a> Compiler<'a> {
         nodes
     }
 
+    /// Whether this is a bit type, a packed scheme or an array of them.
+    fn is_bits(&self, ty: &TypePlan) -> bool {
+        match ty {
+            TypePlan::Bit(_) | TypePlan::Bits(_) => true,
+            TypePlan::Array { element, .. } => self.is_bits(element),
+            TypePlan::Scheme(id, _) => self.packed[*id],
+            _ => false,
+        }
+    }
+
     fn field_type(&mut self, scheme: usize, ty: &Type, scope: &Names<'a>) -> TypePlan {
         match ty {
             Type::Integer(integer) => TypePlan::Integer(*integer),
             Type::Varint(varint) => TypePlan::Varint(*varint),
             &Type::Float { bits, endian } => TypePlan::Float { bits, endian },
             &Type::Bit { bits } => TypePlan::Bit(bits),
+            Type::SizedBit { signed, size } => TypePlan::Bits(BitNumber::Sized {
+                signed: *signed,
+                size: self.size(scheme, size, scope),
+            }),
+            Type::Unary => TypePlan::Bits(BitNumber::Unary),
+            Type::Rice { size } => TypePlan::Bits(BitNumber::Rice(self.size(scheme, size, scope))),
             Type::Scheme { name, arguments } => TypePlan::Scheme(
                 self.scheme_ids[name.as_str()],
                 arguments
@@ -1231,6 +1359,7 @@ impl<'a> Compiler<'a> {
             Size::Expression(e) => Operand::Expression(e.clone()),
             Size::Element(element) => Operand::Element(element.clone()),
             Size::Function(function) => Operand::Function(*function),
+            Size::Count(array) => Operand::Count(array.clone()),
             Size::Rest => return SizePlan::Rest,
             Size::UntilZero => return SizePlan::UntilZero,
             Size::Until(_) => unreachable!("only arrays of schemes have a condition"),
@@ -1278,9 +1407,24 @@ impl<'a> Compiler<'a> {
             }),
             Operand::Number(TextNumber { text, base }) => {
                 self.reference(text, scope, |compiler, first| {
-                    let slot = compiler.slot(scheme, first, &text.segments[1..], Some(*base));
+                    let base = Some(*base as usize);
+                    let slot = compiler.slot(scheme, first, &text.segments[1..], base);
                     (slot, Expr::Number(slot))
                 })
+            }
+            Operand::Count(array) => self.reference(array, scope, |compiler, first| {
+                let slot = compiler.slot(scheme, first, &array.segments[1..], Some(COUNT));
+                (slot, Expr::Slot(slot))
+            }),
+            Operand::Previous(previous) => {
+                let Previous { field, first } = &**previous;
+                let own = self.fields[scheme][field.segments[0].as_str()];
+                let from = self.slot(scheme, own, &field.segments[1..], None);
+                let slots = &mut self.slots[scheme];
+                let next = slots.len();
+                let slot = *slots.entry((PREVIOUS, Some(from))).or_insert(next);
+                let first = self.operand(scheme, first, scope);
+                Expr::Optional(slot, Box::new([Expr::Slot(slot), first]))
             }
             Operand::Choice(choice) => {
                 let Choice {
@@ -1334,14 +1478,14 @@ impl<'a> Compiler<'a> {
     }
 
     /// The slot in `scheme` for the field at the end of a path. `first` is the number and
-    /// the type of the first field, and `rest` the names after it. `base` is for the number
-    /// in a string.
+    /// the type of the first field, and `rest` the names after it. `part` is for something
+    /// else than the value: the base for the number in a string, or [`COUNT`].
     fn slot(
         &mut self,
         scheme: usize,
         (number, mut ty): (usize, &'a Type),
         rest: &[String],
-        base: Option<u32>,
+        part: Option<usize>,
     ) -> usize {
         // The scheme and the field number of every step on the path.
         let mut steps = vec![(scheme, number)];
@@ -1357,7 +1501,7 @@ impl<'a> Compiler<'a> {
             steps.push((id, number));
             ty = next;
         }
-        let mut inner = base.map(|base| base as usize);
+        let mut inner = part;
         for (scheme, number) in steps.into_iter().rev() {
             let slots = &mut self.slots[scheme];
             let next = slots.len();
@@ -1410,6 +1554,22 @@ fn set_slots(
                         .push((inner, slot));
                     Origin::Inner(field.name, *number, id, inner)
                 }
+                (Some(COUNT), TypePlan::Array { .. }) => {
+                    field.kept.get_or_insert_default().counts.push(slot);
+                    Origin::Field(SlotPlan {
+                        path: vec![field.name],
+                        element: None,
+                        numbers: vec![*number],
+                        enumeration: None,
+                        default: None,
+                        in_size: false,
+                        number: None,
+                        count: true,
+                        calculated: false,
+                        part: None,
+                        in_calculation: false,
+                    })
+                }
                 (inner, TypePlan::Array { element, .. }) => {
                     field
                         .kept
@@ -1441,6 +1601,7 @@ fn set_slots(
                         },
                         in_size: false,
                         number: Some(base),
+                        count: false,
                         calculated: false,
                         part: None,
                         in_calculation: false,
@@ -1461,6 +1622,7 @@ fn set_slots(
                         default: field.default_integer,
                         in_size: false,
                         number: None,
+                        count: false,
                         calculated,
                         // A constant always has its value.
                         part: Part::of(ty).filter(|_| !field.constant),
@@ -1480,7 +1642,7 @@ fn each_field_mut(body: &mut [Node], visit: &mut impl FnMut(&mut FieldPlan)) {
     for node in body {
         match node {
             Node::Field(field) | Node::Hidden(field) => visit(field),
-            Node::Endian(_) => {}
+            Node::Endian(_) | Node::Align => {}
             Node::Conditional(branches) => {
                 for branch in branches {
                     each_field_mut(&mut branch.body, visit);
@@ -1494,7 +1656,7 @@ pub(super) fn each_field<'a>(body: &'a [Node], visit: &mut impl FnMut(&'a FieldP
     for node in body {
         match node {
             Node::Field(field) => visit(field),
-            Node::Hidden(_) | Node::Endian(_) => {}
+            Node::Hidden(_) | Node::Endian(_) | Node::Align => {}
             Node::Conditional(branches) => {
                 for branch in branches {
                     each_field(&branch.body, visit);
@@ -1513,7 +1675,7 @@ fn each_calculation(body: &[Node], visit: &mut impl FnMut(&Expr)) {
                     visit(e);
                 }
             }
-            Node::Endian(_) => {}
+            Node::Endian(_) | Node::Align => {}
             Node::Conditional(branches) => {
                 for branch in branches {
                     each_calculation(&branch.body, visit);
@@ -1534,7 +1696,7 @@ fn add_conditions(body: &[Node], optional: &HashSet<usize>, found: &mut HashSet<
                 let mut slots = field.slot.into_iter().chain(kept);
                 matches!(field.ty, TypePlan::Variable(_)) || slots.any(|s| optional.contains(&s))
             }
-            Node::Endian(_) => false,
+            Node::Endian(_) | Node::Align => false,
             Node::Conditional(branches) => {
                 let mut decides = false;
                 for branch in branches {
@@ -1568,7 +1730,7 @@ fn set_optional(body: &mut [Node], optional: &HashSet<usize>, found: &mut Vec<us
                         .filter(|s| optional.contains(s)),
                 );
             }
-            Node::Endian(_) => {}
+            Node::Endian(_) | Node::Align => {}
             Node::Conditional(branches) => {
                 for branch in branches {
                     set_optional(&mut branch.body, optional, &mut branch.optional);
@@ -1629,7 +1791,8 @@ fn set_plain_sizes(schemes: &mut [SchemePlan]) {
 fn set_flat(schemes: &mut [SchemePlan]) {
     for scheme in schemes {
         let simple = scheme.plain_sizes.is_some() || !scheme.dynamic;
-        let mut flat = simple && !scheme.variables.is_empty();
+        // The values of the element before are only there when the scheme starts.
+        let mut flat = simple && !scheme.variables.is_empty() && scheme.previous.is_empty();
         each_field(&scheme.body, &mut |field| {
             let mut ty = field.ty.unwrap_sized();
             while let TypePlan::Array { element, .. } = ty {
@@ -1702,6 +1865,7 @@ fn slot_plans(schemes: &[SchemePlan], origins: &[HashMap<usize, Origin>]) -> Vec
                             default: None,
                             in_size,
                             number: None,
+                            count: false,
                             calculated: false,
                             part: None,
                             in_calculation: false,
@@ -1733,6 +1897,7 @@ fn slot_plans(schemes: &[SchemePlan], origins: &[HashMap<usize, Origin>]) -> Vec
                         default: None,
                         in_size,
                         number: None,
+                        count: false,
                         calculated: false,
                         part: None,
                         in_calculation: false,
@@ -1750,7 +1915,7 @@ fn slot_plans(schemes: &[SchemePlan], origins: &[HashMap<usize, Origin>]) -> Vec
 pub(super) fn sets_endian(body: &[Node]) -> bool {
     body.iter().any(|node| match node {
         Node::Endian(_) => true,
-        Node::Field(_) | Node::Hidden(_) => false,
+        Node::Field(_) | Node::Hidden(_) | Node::Align => false,
         Node::Conditional(branches) => branches.iter().any(|b| sets_endian(&b.body)),
     })
 }
@@ -1761,7 +1926,8 @@ impl Kept {
         let exports = self.exports.iter().map(|e| e.1);
         let collects = self.collects.iter().map(|c| c.1);
         let numbers = self.numbers.iter().map(|n| n.1);
-        exports.chain(collects).chain(numbers)
+        let counts = self.counts.iter().copied();
+        exports.chain(collects).chain(numbers).chain(counts)
     }
 }
 
@@ -1800,10 +1966,10 @@ impl TypePlan {
         while let Self::Array { element, .. } = ty {
             ty = element;
         }
-        if let Self::Scheme(_, arguments) = ty {
-            for argument in arguments {
-                argument.each_slot(visit);
-            }
+        match ty {
+            Self::Scheme(_, arguments) => arguments.iter().for_each(|e| e.each_slot(visit)),
+            Self::Bits(number) => number.size().iter().for_each(|size| size.each_slot(visit)),
+            _ => {}
         }
     }
 
@@ -1858,6 +2024,14 @@ fn show(operand: &Operand) -> String {
             )
         }
         Operand::Function(function) => format!("{}()", function.as_str()),
+        Operand::Count(array) => format!("count(${})", array.path()),
+        Operand::Previous(previous) => {
+            format!(
+                "previous({}, {})",
+                previous.field.path(),
+                show(&previous.first)
+            )
+        }
         Operand::Number(number) => format!("number({}, {})", number.text.path(), number.base),
         Operand::Choice(choice) => {
             let part = |part: &Operand| match part {
@@ -1886,7 +2060,7 @@ fn show_condition(condition: &Expression) -> String {
     show(&Operand::Expression(Box::new(condition.clone()))).replace('$', "")
 }
 
-/// Computes `min_size` from 0 upwards, so that every intermediate result is a valid
+/// Computes `min_size` and `min_bits` from 0 upwards, so that every intermediate result is a valid
 /// lower bound. One pass is exact unless schemes contain each other in a circle; those
 /// get more passes, up to a fixed number. Then sets `fixed_levels`, which such schemes
 /// do not have.
@@ -1896,9 +2070,15 @@ fn set_sizes(schemes: &mut [SchemePlan]) {
     for _ in 0..MAX_PASSES {
         let mut changed = false;
         for &id in &order {
-            let size = body_min_size(&schemes[id].body, schemes);
-            changed |= size != schemes[id].min_size;
+            let (size, bits) = if schemes[id].packed {
+                let bits = body_min_bits(&schemes[id].body, schemes);
+                (bits.div_ceil(8), bits)
+            } else {
+                (body_min_size(&schemes[id].body, schemes), 0)
+            };
+            changed |= (size, bits) != (schemes[id].min_size, schemes[id].min_bits);
             schemes[id].min_size = size;
+            schemes[id].min_bits = bits;
         }
         if !changed {
             break;
@@ -1914,7 +2094,7 @@ fn set_sizes(schemes: &mut [SchemePlan]) {
         });
         let inner = levels.collect::<Option<Vec<_>>>();
         // Values that take no bytes are limited, so they have to be counted.
-        let inner = inner.filter(|_| schemes[id].min_size > 0);
+        let inner = inner.filter(|_| schemes[id].min_size > 0 && !schemes[id].packed);
         schemes[id].fixed_levels = inner.map(|l| 1 + l.into_iter().max().unwrap_or(0));
     }
 }
@@ -1927,6 +2107,7 @@ pub(super) fn fixed_levels(ty: &TypePlan, schemes: &[SchemePlan]) -> Option<usiz
         TypePlan::Scheme(..)
         | TypePlan::Sized { .. }
         | TypePlan::Variable(_)
+        | TypePlan::Bits(_)
         | TypePlan::Varint(_)
         | TypePlan::Enum(_, BaseType::Varint(_)) => None,
         // Without a byte order, these cannot be read.
@@ -1938,7 +2119,8 @@ pub(super) fn fixed_levels(ty: &TypePlan, schemes: &[SchemePlan]) -> Option<usiz
         TypePlan::Float { endian, .. } if *endian == Endian::Dynamic => None,
         TypePlan::Array { element, size } => {
             // The number of empty elements is limited, so they have to be counted.
-            let empty = min_bits(element).unwrap_or_else(|| min_size(element, schemes)) == 0;
+            let empty =
+                min_bits(element, schemes).unwrap_or_else(|| min_size(element, schemes)) == 0;
             match size {
                 SizePlan::Fixed(_) if !empty => fixed_levels(element, schemes),
                 _ => None,
@@ -1965,7 +2147,7 @@ fn inner_first(schemes: &[SchemePlan]) -> Vec<usize> {
                         found.push(*id);
                     }
                 }
-                Node::Hidden(_) | Node::Endian(_) => {}
+                Node::Hidden(_) | Node::Endian(_) | Node::Align => {}
                 Node::Conditional(branches) => {
                     for branch in branches {
                         contained(&branch.body, found);
@@ -2010,8 +2192,8 @@ fn body_min_size(body: &[Node], schemes: &[SchemePlan]) -> u64 {
     for node in body {
         size = size.saturating_add(match node {
             Node::Field(field) if field.offset.is_some() => 0,
-            Node::Hidden(_) | Node::Endian(_) => 0,
-            Node::Field(field) => match min_bits(&field.ty) {
+            Node::Hidden(_) | Node::Endian(_) | Node::Align => 0,
+            Node::Field(field) => match min_bits(&field.ty, schemes) {
                 Some(bits) => {
                     let before = if field.new_run { 0 } else { run };
                     run = before.saturating_add(bits);
@@ -2030,14 +2212,36 @@ fn body_min_size(body: &[Node], schemes: &[SchemePlan]) -> u64 {
     size
 }
 
-/// For a bit type and arrays of it, a lower bound of the bits it takes.
-pub(super) fn min_bits(ty: &TypePlan) -> Option<u64> {
+/// Like [`body_min_size`], for a packed scheme and in bits. Leaves out the padding.
+fn body_min_bits(body: &[Node], schemes: &[SchemePlan]) -> u64 {
+    let bits = body.iter().map(|node| match node {
+        Node::Field(field) if field.offset.is_some() => 0,
+        Node::Hidden(_) | Node::Endian(_) | Node::Align => 0,
+        Node::Field(field) => min_bits(&field.ty, schemes)
+            .unwrap_or_else(|| min_size(&field.ty, schemes).saturating_mul(8)),
+        Node::Conditional(branches) if branches.iter().all(|b| b.condition.is_some()) => 0,
+        Node::Conditional(branches) => {
+            let sizes = branches.iter().map(|b| body_min_bits(&b.body, schemes));
+            sizes.min().unwrap_or(0)
+        }
+    });
+    bits.fold(0, u64::saturating_add)
+}
+
+/// For a bit type, a packed scheme and arrays of them, a lower bound of the bits it takes.
+pub(super) fn min_bits(ty: &TypePlan, schemes: &[SchemePlan]) -> Option<u64> {
     match ty {
         TypePlan::Bit(bits) => Some(u64::from(*bits)),
+        TypePlan::Bits(number) => Some(number.min_bits(match number.size() {
+            Some(SizePlan::Fixed(size)) => *size,
+            _ => 0,
+        })),
+        TypePlan::Scheme(id, _) if schemes[*id].packed => Some(schemes[*id].min_bits),
         TypePlan::Array { element, size } => {
-            let bits = min_bits(element)?;
+            let bits = min_bits(element, schemes)?;
             Some(match size {
                 SizePlan::Fixed(size) => size.saturating_mul(bits),
+                SizePlan::Until(..) => bits,
                 _ => 0,
             })
         }
@@ -2045,14 +2249,14 @@ pub(super) fn min_bits(ty: &TypePlan) -> Option<u64> {
     }
 }
 
-/// A lower bound of the bytes a type takes that is not a bit type or an array of one.
+/// A lower bound of the bytes a type takes for which [`min_bits`] has none.
 pub(super) fn min_size(ty: &TypePlan, schemes: &[SchemePlan]) -> u64 {
     match ty {
         TypePlan::Integer(ty) | TypePlan::Enum(_, BaseType::Integer(ty)) => u64::from(ty.bits / 8),
         TypePlan::Varint(_) | TypePlan::Enum(_, BaseType::Varint(_)) => 1,
         TypePlan::Float { bits, .. } => u64::from(bits / 8),
         TypePlan::Bit(_) => 1,
-        TypePlan::Variable(_) => 0,
+        TypePlan::Bits(_) | TypePlan::Variable(_) => 0,
         TypePlan::Scheme(id, _) => schemes[*id].min_size,
         TypePlan::Array { element, size } => match size {
             SizePlan::Fixed(size) => size.saturating_mul(min_size(element, schemes)),

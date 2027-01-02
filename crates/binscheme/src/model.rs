@@ -89,6 +89,8 @@ pub struct Scheme {
     pub name: String,
     /// Integers that come from outside of the scheme.
     pub parameters: Vec<String>,
+    /// Whether its bit fields go on across its borders and those of its conditionals.
+    pub packed: bool,
     pub body: Body,
 }
 
@@ -199,7 +201,10 @@ pub enum Operand {
     Field(FieldReference),
     Element(Box<ElementReference>),
     Function(Function),
+    /// How many elements an array has.
+    Count(FieldReference),
     Number(TextNumber),
+    Previous(Box<Previous>),
     Choice(Box<Choice>),
     EnumMember(EnumMemberReference),
     Integer(i128),
@@ -219,6 +224,14 @@ pub struct TextNumber {
     pub text: FieldReference,
     /// 2 to 36.
     pub base: u32,
+}
+
+/// `previous(field, first)`: the value of a field or a variable of the same scheme in the
+/// array element before, or `first` if there is none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Previous {
+    pub field: FieldReference,
+    pub first: Operand,
 }
 
 /// A value that depends on the place in the data.
@@ -434,6 +447,10 @@ pub enum VarintEncoding {
     Leb128,
     /// LEB128 of a number whose lowest bit is the sign. Only for signed types.
     ZigZag,
+    /// The groups of 7 bits start with the highest ones. Only for unsigned types.
+    Vlq,
+    /// Like `Vlq`, but a ninth byte has 8 bits of the number. Only for 64 bits.
+    Sqlite,
 }
 
 /// An integer that takes more bytes the further it is from 0.
@@ -462,11 +479,18 @@ impl VarintType {
         self.range().max()
     }
 
-    /// How many bytes the longest number takes. Each has 7 bits of it.
+    /// How many bytes the longest number takes. Each has 7 bits of it, except for the ninth
+    /// byte of [`VarintEncoding::Sqlite`], which has 8.
     #[cfg_attr(kani, kani::requires(self.is_valid()))]
-    #[cfg_attr(kani, kani::ensures(|bytes| bytes * 7 >= usize::from(self.bits) && (bytes - 1) * 7 < usize::from(self.bits)))]
+    #[cfg_attr(kani, kani::ensures(|bytes| {
+        let more = usize::from(self.encoding == VarintEncoding::Sqlite);
+        bytes * 7 + more >= usize::from(self.bits) && (bytes - 1) * 7 < usize::from(self.bits)
+    }))]
     pub fn max_bytes(self) -> usize {
-        usize::from(self.bits.div_ceil(7))
+        match self.encoding {
+            VarintEncoding::Sqlite => 9,
+            _ => usize::from(self.bits.div_ceil(7)),
+        }
     }
 }
 
@@ -512,13 +536,15 @@ impl Encoding {
     }
 }
 
-/// Elements for an array, bytes for a string or a region.
+/// Elements for an array, bytes for a string or a region, bits for a bit type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Size {
     Fixed(u64),
     Field(FieldReference),
     Element(Box<ElementReference>),
     Function(Function),
+    /// How many elements an array has.
+    Count(FieldReference),
     /// A calculation that depends on the data.
     Expression(Box<Expression>),
     /// Everything up to the end of the region.
@@ -541,6 +567,18 @@ pub enum Type {
     },
     Bit {
         bits: u8,
+    },
+    /// An integer of as many bits as `size` says. The size is fixed only if the type is
+    /// signed. Otherwise it is a [`Type::Bit`].
+    SizedBit {
+        signed: bool,
+        size: Size,
+    },
+    /// The number of 0 bits before the next 1.
+    Unary,
+    /// A signed integer as a Rice code with this many bits after the unary part.
+    Rice {
+        size: Size,
     },
     Scheme {
         name: String,

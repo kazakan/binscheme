@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use crate::ast::{self, Definition, TypeKind, ValueKind};
 use crate::error::{Error, Pos, Result};
+use crate::float16;
 use crate::model::*;
 
 pub struct Source {
@@ -36,6 +37,8 @@ struct Scope<'a> {
     /// The fields and variables of the conditional blocks before the current position. Only
     /// variables can refer to them. Several branches can have the same name.
     sometimes: HashMap<&'a str, Vec<&'a ast::Type>>,
+    /// The scheme with the expression.
+    scheme: &'a str,
 }
 
 /// What parameters and variables look like to the expressions that use them.
@@ -56,6 +59,8 @@ enum Place {
     Variable,
     /// Whether it belongs to the type of an array element.
     Size(Element),
+    /// The size of a bit type.
+    Width(Element),
     Argument(Element),
 }
 
@@ -106,6 +111,7 @@ impl<'a> Symbols<'a> {
                             fields: Scope {
                                 always: fields.collect(),
                                 sometimes: HashMap::new(),
+                                scheme: &scheme.name.text,
                             },
                         };
                         symbols.schemes.insert(&name.text, symbol);
@@ -151,6 +157,23 @@ impl<'a> Symbols<'a> {
         }
     }
 
+    /// Whether this is a bit type, a packed scheme or an array of them, which has no end that
+    /// data could show.
+    fn is_bits(&self, ty: &ast::Type) -> bool {
+        match &ty.kind {
+            TypeKind::Bit { .. }
+            | TypeKind::SizedBit { .. }
+            | TypeKind::Unary
+            | TypeKind::Rice { .. } => true,
+            TypeKind::Array { element, .. } => self.is_bits(element),
+            TypeKind::Named(name, _) => {
+                let scheme = self.schemes.get(name.as_str());
+                scheme.is_some_and(|scheme| scheme.definition.packed)
+            }
+            _ => false,
+        }
+    }
+
     /// Whether a value of this type reaches to the end of the data.
     fn is_open(&self, ty: &ast::Type) -> bool {
         match &ty.kind {
@@ -166,7 +189,10 @@ impl<'a> Symbols<'a> {
         match definition {
             Definition::Scheme(scheme) => {
                 let mut used = HashSet::new();
-                let mut scope = Scope::default();
+                let mut scope = Scope {
+                    scheme: &scheme.name.text,
+                    ..Scope::default()
+                };
                 for parameter in &scheme.parameters {
                     if !used.insert(parameter.text.as_str()) {
                         let message = format!("parameter `{}` is already defined", parameter.text);
@@ -179,6 +205,7 @@ impl<'a> Symbols<'a> {
                 schema.schemes.push(Scheme {
                     name: scheme.name.text.clone(),
                     parameters: parameters.collect(),
+                    packed: scheme.packed,
                     body: self.body(&scheme.body, &mut scope, &mut false, &mut Vec::new())?,
                 });
             }
@@ -233,6 +260,12 @@ impl<'a> Symbols<'a> {
                     let ty = self.field_type(&field.ty, scope, false)?;
                     if field.constant && matches!(ty, Type::Float { .. }) {
                         let message = "a float cannot be a constant";
+                        return Err(Error::schema(field.ty.pos, message));
+                    }
+                    if field.default.is_some()
+                        && matches!(ty, Type::SizedBit { .. } | Type::Unary | Type::Rice { .. })
+                    {
+                        let message = "this type cannot be a constant or have a default value";
                         return Err(Error::schema(field.ty.pos, message));
                     }
                     let default = match &field.default {
@@ -298,6 +331,29 @@ impl<'a> Symbols<'a> {
             TypeKind::Varint(varint) => Type::Varint(*varint),
             &TypeKind::Float { bits, endian } => Type::Float { bits, endian },
             &TypeKind::Bit { bits } => Type::Bit { bits },
+            TypeKind::SizedBit { signed, size } => {
+                let size = self.size(size, scope, Place::Width(in_array))?;
+                match size {
+                    Size::Fixed(bits @ 1..=64) if !signed => Type::Bit { bits: bits as u8 },
+                    Size::Fixed(0 | 65..) => {
+                        let message = "the size of a bit type must be 1 to 64";
+                        return Err(Error::schema(ty.pos, message));
+                    }
+                    size => Type::SizedBit {
+                        signed: *signed,
+                        size,
+                    },
+                }
+            }
+            TypeKind::Unary => Type::Unary,
+            TypeKind::Rice { size } => {
+                let size = self.size(size, scope, Place::Width(in_array))?;
+                if matches!(size, Size::Fixed(64..)) {
+                    let message = "the size of a Rice code must be 0 to 63";
+                    return Err(Error::schema(ty.pos, message));
+                }
+                Type::Rice { size }
+            }
             TypeKind::Named(name, arguments) => {
                 let scheme = self.schemes.get(name.as_str());
                 let parameters = scheme.map_or(0, |s| s.definition.parameters.len());
@@ -332,7 +388,7 @@ impl<'a> Symbols<'a> {
                 if self.is_open(element) {
                     return fail("the elements of an array cannot reach to the end of the data");
                 }
-                if matches!(size, ast::Size::Rest) && is_bits(element) {
+                if matches!(size, ast::Size::Rest) && self.is_bits(element) {
                     return fail("an array of a bit type needs a size");
                 }
                 let size = match size {
@@ -348,7 +404,7 @@ impl<'a> Symbols<'a> {
                         };
                         Size::Until(Box::new(self.condition(condition, fields)?))
                     }
-                    size => self.size(size, scope, in_array)?,
+                    size => self.size(size, scope, Place::Size(in_array))?,
                 };
                 Type::Array {
                     element: Box::new(self.field_type(element, scope, true)?),
@@ -356,7 +412,7 @@ impl<'a> Symbols<'a> {
                 }
             }
             TypeKind::String { encoding, size } => {
-                let fixed = self.size(size, scope, in_array)?;
+                let fixed = self.size(size, scope, Place::Size(in_array))?;
                 if let (Size::Fixed(bytes), ast::Size::Expression(_, pos)) = (&fixed, size) {
                     if *encoding != Encoding::Utf8 && bytes % 2 != 0 {
                         return Err(Error::schema(
@@ -377,13 +433,13 @@ impl<'a> Symbols<'a> {
                 }
                 Type::Sized {
                     inner: Box::new(self.field_type(inner, scope, in_array)?),
-                    size: self.size(size, scope, in_array)?,
+                    size: self.size(size, scope, Place::Size(in_array))?,
                 }
             }
         })
     }
 
-    fn size(&self, size: &ast::Size, scope: &Scope<'a>, in_array: Element) -> Result<Size> {
+    fn size(&self, size: &ast::Size, scope: &Scope<'a>, place: Place) -> Result<Size> {
         if let Some(size) = fixed_size(size)? {
             return Ok(Size::Fixed(size));
         }
@@ -393,14 +449,16 @@ impl<'a> Symbols<'a> {
             ast::Size::UntilZero => return Ok(Size::UntilZero),
             ast::Size::Until(_) => unreachable!("only arrays have `until (condition)`"),
         };
-        Ok(match self.operand(e, scope, Place::Size(in_array))? {
+        Ok(match self.operand(e, scope, place)? {
             Operand::Field(field) => Size::Field(field),
             Operand::Element(element) => Size::Element(element),
             Operand::Function(function) => Size::Function(function),
+            Operand::Count(array) => Size::Count(array),
             Operand::Expression(e) => Size::Expression(e),
             Operand::Integer(_)
             | Operand::EnumMember(_)
             | Operand::Number(_)
+            | Operand::Previous(_)
             | Operand::Choice(_) => {
                 unreachable!("sizes without references are fixed, and have no choices")
             }
@@ -500,9 +558,10 @@ impl<'a> Symbols<'a> {
                     (Function::Remaining | Function::End, Place::Variable) => {
                         fail("`remaining()` and `end()` cannot be in the calculation of a variable")
                     }
-                    (Function::Index, Place::Size(true) | Place::Argument(true)) => {
-                        Ok(Operand::Function(*function))
-                    }
+                    (
+                        Function::Index,
+                        Place::Size(true) | Place::Width(true) | Place::Argument(true),
+                    ) => Ok(Operand::Function(*function)),
                     (Function::Index, _) => {
                         fail("`index()` needs to be in the type of the elements of an array")
                     }
@@ -510,8 +569,20 @@ impl<'a> Symbols<'a> {
                     (_, Place::Argument(_)) => {
                         fail("`remaining()` and `end()` cannot be in an argument")
                     }
+                    (_, Place::Width(_)) => {
+                        fail("`remaining()` and `end()` cannot be in the size of a bit type")
+                    }
                     _ => Ok(Operand::Function(*function)),
                 };
+            }
+            ast::Expr::Count(array) => return self.count(array, scope, place),
+            ast::Expr::Previous(parts, pos) => {
+                if place != Place::Variable {
+                    let message =
+                        "`previous()` can only be in the calculation of a variable (`let`)";
+                    return Err(Error::schema(*pos, message));
+                }
+                return self.previous(&parts.0, &parts.1, scope);
             }
             ast::Expr::Number(text, base, pos) => {
                 if place != Place::Variable {
@@ -565,6 +636,39 @@ impl<'a> Symbols<'a> {
             return Err(unknown_field(path, place));
         }
         self.enum_member(path).map(Operand::EnumMember)
+    }
+
+    fn count(&self, array: &ast::Path, scope: &Scope<'a>, place: Place) -> Result<Operand> {
+        let types = self.lookup(array, scope, place)?;
+        if types.is_empty() {
+            return Err(unknown_field(array, place));
+        }
+        let is_array = |ty: &&ast::Type| matches!(unwrap_sized(ty).kind, TypeKind::Array { .. });
+        if !types.iter().all(is_array) {
+            let message = format!("`{}` is not an array", array.segments.join("."));
+            return Err(Error::schema(array.pos, message));
+        }
+        Ok(Operand::Count(FieldReference {
+            segments: array.segments.clone(),
+        }))
+    }
+
+    fn previous(&self, field: &ast::Path, first: &ast::Expr, scope: &Scope<'a>) -> Result<Operand> {
+        let own = &self.schemes[scope.scheme].fields;
+        let Some(ty) = self.lookup(field, own, Place::Variable)?.pop() else {
+            let message = format!(
+                "scheme `{}` has no unconditional field or variable `{}`",
+                scope.scheme, field.segments[0]
+            );
+            return Err(Error::schema(field.pos, message));
+        };
+        self.check_usable(ty, field, &field.segments.join("."), Place::Variable)?;
+        Ok(Operand::Previous(Box::new(Previous {
+            field: FieldReference {
+                segments: field.segments.clone(),
+            },
+            first: self.operand(first, scope, Place::Variable)?,
+        })))
     }
 
     fn element(
@@ -632,9 +736,15 @@ impl<'a> Symbols<'a> {
         place: Place,
     ) -> Result<()> {
         let usable = match &ty.kind {
-            TypeKind::Integer(_) | TypeKind::Varint(_) | TypeKind::Bit { .. } => true,
+            TypeKind::Integer(_)
+            | TypeKind::Varint(_)
+            | TypeKind::Bit { .. }
+            | TypeKind::SizedBit { .. }
+            | TypeKind::Unary
+            | TypeKind::Rice { .. } => true,
             TypeKind::Named(name, _) => {
-                !matches!(place, Place::Size(_)) && self.enums.contains_key(name.as_str())
+                !matches!(place, Place::Size(_) | Place::Width(_))
+                    && self.enums.contains_key(name.as_str())
             }
             _ => false,
         };
@@ -645,7 +755,7 @@ impl<'a> Symbols<'a> {
             Place::Condition => {
                 format!("`{name}` is not an integer or an enum, so a condition cannot use it")
             }
-            Place::Size(_) => format!("`{name}` is not an integer field"),
+            Place::Size(_) | Place::Width(_) => format!("`{name}` is not an integer field"),
             Place::Variable | Place::Argument(_) => {
                 format!("`{name}` is not an integer or an enum")
             }
@@ -700,6 +810,15 @@ impl<'a> Symbols<'a> {
             (Type::Integer(t), ValueKind::Integer(v)) => integer(*v, t.min(), t.max()),
             (Type::Varint(t), ValueKind::Integer(v)) => integer(*v, t.min(), t.max()),
             (Type::Bit { bits }, ValueKind::Integer(v)) => integer(*v, 0, (1 << bits) - 1),
+            (Type::SizedBit { signed, size }, ValueKind::Integer(v)) => match (signed, size) {
+                (true, Size::Fixed(bits)) => integer(*v, -(1 << (bits - 1)), (1 << (bits - 1)) - 1),
+                (true, _) => integer(*v, i64::MIN.into(), i64::MAX.into()),
+                (false, _) => integer(*v, 0, u64::MAX.into()),
+            },
+            (Type::Unary, ValueKind::Integer(v)) => integer(*v, 0, u64::MAX.into()),
+            (Type::Rice { .. }, ValueKind::Integer(v)) => {
+                integer(*v, i64::MIN.into(), i64::MAX.into())
+            }
             (Type::Bit { bits: 1 }, ValueKind::Bool(v)) => Ok(Value::Integer(i128::from(*v))),
             (Type::Float { bits, .. }, ValueKind::Integer(_) | ValueKind::Float(_)) => {
                 let v = match value.kind {
@@ -707,8 +826,13 @@ impl<'a> Symbols<'a> {
                     ValueKind::Float(v) => v,
                     _ => unreachable!("only numbers reach this arm"),
                 };
-                if *bits == 32 && !(v as f32).is_finite() {
-                    return fail(format!("{v} is out of range for a 32-bit float"));
+                let fits = match bits {
+                    16 => float16::from_f64(v).is_some(),
+                    32 => (v as f32).is_finite(),
+                    _ => true,
+                };
+                if !fits {
+                    return fail(format!("{v} is out of range for a {bits}-bit float"));
                 }
                 Ok(Value::Float(v))
             }
@@ -848,6 +972,22 @@ impl<'a> Symbols<'a> {
             TypeKind::Varint(varint) => Type::Varint(*varint),
             &TypeKind::Float { bits, endian } => Type::Float { bits, endian },
             &TypeKind::Bit { bits } => Type::Bit { bits },
+            TypeKind::SizedBit { signed, size: s } => match (signed, size(s)) {
+                // A size that is not valid is reported for the scheme.
+                (false, Size::Fixed(bits)) => Type::Bit {
+                    bits: bits.clamp(1, 64) as u8,
+                },
+                (true, Size::Fixed(bits)) => Type::SizedBit {
+                    signed: true,
+                    size: Size::Fixed(bits.clamp(1, 64)),
+                },
+                (_, size) => Type::SizedBit {
+                    signed: *signed,
+                    size,
+                },
+            },
+            TypeKind::Unary => Type::Unary,
+            TypeKind::Rice { size: s } => Type::Rice { size: size(s) },
             TypeKind::Named(name, _) if self.enums.contains_key(name.as_str()) => {
                 Type::Enum(name.clone())
             }
@@ -1035,15 +1175,6 @@ fn enumeration(definition: &ast::Enum) -> Result<Enum> {
     })
 }
 
-/// Whether this is a bit type or an array of one, which has no end that data could show.
-fn is_bits(ty: &ast::Type) -> bool {
-    match &ty.kind {
-        TypeKind::Bit { .. } => true,
-        TypeKind::Array { element, .. } => is_bits(element),
-        _ => false,
-    }
-}
-
 /// Where an expression uses the end of the data.
 fn measured(e: &ast::Expr) -> Option<Pos> {
     match e {
@@ -1063,6 +1194,8 @@ fn constant(e: &ast::Expr) -> Option<std::result::Result<i128, &'static str>> {
         | ast::Expr::Element(_)
         | ast::Expr::Function(..)
         | ast::Expr::Number(..)
+        | ast::Expr::Count(_)
+        | ast::Expr::Previous(..)
         // Only conditions and variables have choices, and those are not calculated here.
         | ast::Expr::Choice(_) => None,
         ast::Expr::Binary(left, op, right) => {
@@ -1108,7 +1241,12 @@ fn unknown_field(path: &ast::Path, place: Place) -> Error {
 
 fn describe(ty: &Type) -> String {
     match ty {
-        Type::Integer(_) | Type::Varint(_) | Type::Bit { .. } => "an integer".to_string(),
+        Type::Integer(_)
+        | Type::Varint(_)
+        | Type::Bit { .. }
+        | Type::SizedBit { .. }
+        | Type::Unary
+        | Type::Rice { .. } => "an integer".to_string(),
         Type::Float { .. } => "a number".to_string(),
         Type::Enum(name) => format!("a member of enum `{name}` or an integer"),
         Type::String { .. } => "a string".to_string(),

@@ -78,6 +78,30 @@ def test_types():
     ]
 
 
+def test_types_for_streams_of_bits():
+    schema = loads(
+        "packed scheme S(w) { float16_le a; uint32_vlq b; int64_sqlite c; bit<5> d; bit<$w> e;"
+        " sbit<5> f; unary g; rice<$w> h; array<unary, 2> i; } scheme T { uint8_be x; }"
+        " scheme U { array<T, 2> ts; let n = count(ts); let m = previous(n, 0) + 1; }"
+    )
+    size = ds.FieldReference("w")
+    assert [f.type for f in schema.schemes["S"].body] == [
+        ds.FloatType(16, "le"),
+        ds.VarintType(32, False, "vlq"),
+        ds.VarintType(64, True, "sqlite"),
+        ds.BitType(5),
+        ds.SizedBitType(False, size),
+        ds.SizedBitType(True, 5),
+        ds.UnaryType(),
+        ds.RiceType(size),
+        ds.ArrayType(ds.UnaryType(), 2),
+    ]
+    assert schema.schemes["S"].packed and not schema.schemes["T"].packed
+    n, m = schema.schemes["U"].iter_variables()
+    assert n.value == ds.FunctionCall("count", [ds.FieldReference("ts")])
+    assert m.value.left == ds.FunctionCall("previous", [ds.FieldReference("n"), 0])
+
+
 def test_defaults():
     schema = loads(
         "enum E : int8_be { LOW = -1 }"

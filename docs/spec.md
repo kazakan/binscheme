@@ -67,6 +67,8 @@ scheme Player {
 
 A scheme can also have calculated variables, which start with `let`. They are not part of the data; see 4.11.
 
+`packed scheme` starts a scheme whose bit fields do not stop at its borders; see 4.1.6.
+
 ## 4. Field Definitions
 
 A field is a single piece of data within a scheme. It has a type and a name.
@@ -91,11 +93,14 @@ scheme Settings {
 
 #### 4.1.2. Float Types
 Standard IEEE 754 floating-point numbers.
+*   `float16_be`, `float16_le` (2 bytes)
 *   `float32_be`, `float32_le` (4 bytes)
 *   `float64_be`, `float64_le` (8 bytes)
-*   `float32_dyn`, `float64_dyn`; see 4.1.4
+*   `float16_dyn`, `float32_dyn`, `float64_dyn`; see 4.1.4
 
-`float32` and `float64` without a suffix are big endian: they are aliases of `float32_be` and `float64_be`.
+`float16`, `float32` and `float64` without a suffix are big endian: they are aliases of `float16_be`, `float32_be` and `float64_be`.
+
+When writing, a number is rounded to the nearest one that the type has, and to the one with an even last bit if two are equally near. A finite number that would become infinite is an error.
 
 #### 4.1.3. Bit Types
 Unsigned integers of 1 to 64 bits, named `bit1` to `bit64`. Consecutive bit fields are packed into bytes without gaps, starting from the most significant bit (MSB) to the least significant bit (LSB). A bit field may cross byte boundaries; its most significant bit comes first.
@@ -105,7 +110,7 @@ Unsigned integers of 1 to 64 bits, named `bit1` to `bit64`. Consecutive bit fiel
 *   ...
 *   `bit64` (0-18446744073709551615)
 
-A run of consecutive bit fields ends at the next field that is not a bit field, at the start or end of a conditional block, at a field at an offset, at an `endian` statement, and at the end of the scheme. If the run ends partway through a byte, the remaining bits are written as `0` and the next field starts at the next byte. When reading, the padding bits are ignored. A calculated variable does not end a run. Arrays of a bit type are part of such a run; see 4.3.2.
+A run of consecutive bit fields ends at the next field that is not a bit field, at the start or end of a conditional block, at a field at an offset, at an `endian` statement, and at the end of the scheme. A `packed scheme` has fewer of these ends; see 4.1.6. If the run ends partway through a byte, the remaining bits are written as `0` and the next field starts at the next byte. When reading, the padding bits are ignored. A calculated variable does not end a run. Arrays of a bit type are part of such a run; see 4.3.2.
 
 ```
 scheme Flags {
@@ -153,6 +158,19 @@ Each byte holds 7 bits of the number, starting with the lowest ones. Its highest
 
 When writing, a number takes as few bytes as possible. When reading, it may take more, because some programs reserve space that way, but not more than the longest number of its type: 2 bytes for 8 bits, 3 for 16, 4 for 24, 5 for 32 and 10 for 64. A longer number is an error, and so is a value that does not fit the type. Writing a value that was read from a longer form gives the shorter one.
 
+**Highest bits first:** Some formats write the groups of 7 bits in the opposite order, starting with the highest ones. The highest bit of a byte says again whether another byte follows.
+
+*   **`uint32_vlq`** etc.: A variable-length quantity, as in MIDI files and the object identifiers of ASN.1. There is no signed form, because formats do not agree on one.
+*   **`uint64_sqlite`** and **`int64_sqlite`**: The integers of SQLite. They are written like `uint64_vlq`, but take at most 9 bytes: a ninth byte holds 8 bits of the number, and no byte follows it. `int64_sqlite` is in two's complement of 64 bits, so every negative number takes 9 bytes.
+
+| Value | `uint32_vlq` | `int64_sqlite` |
+| --- | --- | --- |
+| 1 | `01` | `01` |
+| 300 | `82 2C` | `82 2C` |
+| -1 | | `FF FF FF FF FF FF FF FF FF` |
+
+What is said above about the number of bytes holds for these types too: writing gives the shortest form, and reading accepts up to the longest one, which is 9 bytes for the types of SQLite and the same as for LEB128 for the others.
+
 These types can be used wherever the other integer types can: for sizes, conditions, enums, constants, array elements and default values.
 
 ```
@@ -173,6 +191,56 @@ scheme Message {
 ```
 
 In Protocol Buffers, `uint32` and `uint64` correspond to the `_leb128` types and `sint32` and `sint64` to the `_zigzag` types. `int32` and `int64` are `uint64_leb128`, where a negative number appears as itself plus 2^64.
+
+#### 4.1.6. Bit Streams
+Compressed data, such as the sound in FLAC files, is often a stream of bits. The width of a number then depends on the data, and nothing in it starts at a full byte. These types belong to a run of bit fields, like `bit5` (see 4.1.3):
+
+*   **`bit<SIZE>`**: An unsigned integer of `SIZE` bits. `bit<5>` is the same as `bit5`.
+*   **`sbit<SIZE>`**: A signed integer of `SIZE` bits in two's complement.
+*   **`unary`**: The number of `0` bits before the next `1` bit, which is part of the field. The bits `0001` are the number 3.
+*   **`rice<SIZE>`**: A signed integer as a Rice code. It starts with a number in the form of `unary`. Then follow `SIZE` bits, which are the lowest bits of a number whose upper bits are the first number. This number stands for 0, -1, 1, -2, 2 and so on, as for the `_zigzag` types.
+
+| Value | `sbit<4>` | `unary` | `rice<0>` | `rice<2>` |
+| --- | --- | --- | --- | --- |
+| 0 | `0000` | `1` | `1` | `100` |
+| 3 | `0011` | `0001` | `0000001` | `0110` |
+| -3 | `1101` | | `000001` | `0101` |
+
+`SIZE` is written like the size of an array (see 4.3.4), but without `remaining()` and `end()`. It is 1 to 64 for `bit` and `sbit`, and 0 to 63 for `rice`. If the data decides it, it may also be 0 for `bit` and `sbit`: the field then takes no bits and has the value 0. Any other size is an error. A number of a Rice code that does not fit 64 bits is an error, too.
+
+These types can be used like other bit types: in arrays, sizes, conditions and calculated variables. They cannot be constants or have a default value, and they cannot be the base of an enum.
+
+When writing, a value that does not fit the size is an error. The size is not computed from the value, so the fields that it refers to must be given if nothing else computes them.
+
+A large number in the form of `unary`, or in a Rice code with a small `SIZE`, needs a huge output. The `0` bits of a number that fill more than 8 bytes therefore count towards the limit for bytes that belong to no field (see 4.6).
+
+**`packed scheme`:** The bit fields of a normal scheme start at a full byte and are padded at its end. In a `packed scheme`, they continue across its borders:
+
+*   The start and the end of the scheme do not end a run. If the scheme is the type of a field or of an array element, its first bits follow the bits before it, and what comes after it continues after its last bit.
+*   Conditional blocks do not end a run, either.
+*   Everything else is as in 4.1.3: a field that is not a bit field starts at the next full byte, and so does what comes after a field at an offset or an `endian` statement. A packed scheme counts as a bit field here, and so does an array of packed schemes.
+
+```
+packed scheme Samples(count) {
+    bit4 parameter;
+    if (parameter == 15) {
+        bit5 width;
+        array<sbit<$width>, $count> plain;
+    } else {
+        array<rice<$parameter>, $count> coded;
+    }
+};
+
+scheme Block {
+    uint8_be count;
+    array<Samples($count), 2> channels;  // the second one starts right after the last bit of the first one
+    uint16_be checksum;                  // starts at the next full byte
+};
+```
+
+A packed scheme that is read on its own, or as the type of a `sized` field, starts at a full byte and is padded at its end.
+
+The size of an array of packed schemes must not be `...`, as for an array of a bit type.
 
 ### 4.2. Enum Definition
 
@@ -276,11 +344,11 @@ scheme Samples {
 
 An array of a bit type belongs to a run of consecutive bit fields (see 4.1.3) and continues it. Its elements follow each other without gaps. What follows the array continues the run if it is a bit field or another array of a bit type. Otherwise the run ends and is padded as usual. The same holds for nested arrays, such as `array<array<bit3, 4>, 2>`.
 
-The size of an array of a bit type must not be `...`, because padding could not be told from elements.
+The size of an array of a bit type must not be `...`, because padding could not be told from elements. The types in 4.1.6 and packed schemes count as bit types here and in the following rules.
 
 When reading, an implementation must not trust the element count before checking it:
 *   If every element takes at least one byte, or at least one bit in an array of a bit type, a count that needs more than remains in the input is an error, reported before memory is reserved for the elements.
-*   If an element can take zero bytes, for example a scheme whose fields are all conditional, the input size does not bound the count. A count above a limit is an error. The default limit is 65536. An implementation must let the caller raise or lower it. Other arrays have no such limit.
+*   If an element can take zero bytes (zero bits for a bit type), for example a scheme whose fields are all conditional, the input size does not bound the count. A count above a limit is an error. The default limit is 65536. An implementation must let the caller raise or lower it. Other arrays have no such limit.
 *   Arrays of such elements can contain each other, so the schemes and elements that take zero bytes are also limited in total: to the same number, and 8 more for each byte of the input. The outermost scheme does not count.
 *   In an array with `...` or `until`, an element that takes zero bytes and does not end the array is an error.
 
@@ -550,6 +618,8 @@ A function gives a number that depends on the place in the data. It is written w
 *   `end()`: the offset of this end, counted like the offsets in 4.6. `at (end() - 4)` is 4 bytes before the end.
 *   `index()`: the position of the current element in the innermost array around it. The first element has the position 0.
 
+Two more functions are about arrays and have arguments: `count($ARRAY)` in 4.10 and `previous(NAME, FIRST)` in 4.11. `number(FIELD)` in 4.11 is about text.
+
 ```
 scheme Gzip {
     array<uint8_be, 10> header;
@@ -631,6 +701,18 @@ The value must be an integer, or an enum where a field with an enum could be use
 
 When writing, the elements are not computed from the data that uses them. They must be given.
 
+**Number of elements:** `count($ARRAY)` is how many elements an array has that is serialized before. Conditions and calculated variables leave out the `$`, as in `count(types)`. It is for arrays whose size is not in the data as a number, because they end with `...` or `until`:
+
+```
+scheme Record {
+    uint8_be types_length;
+    sized<array<uint8_vlq, ...>, $types_length> types;
+    array<array<uint8_be, $types[index()]>, count($types)> values; // one for each type
+};
+```
+
+The elements can have any type. The array may also be in a nested scheme, as in `count($header.types)`, but it cannot be an element of another array.
+
 ### 4.11. Calculated Variables
 
 `let NAME = EXPRESSION;` gives a name to the result of a calculation. What starts with `let` is a calculated variable and takes no bytes. Everything else is a field and is in the data.
@@ -674,7 +756,7 @@ The expression is written like a condition: names have no `$`, and all operators
 
 An operation can be undone if all but one of its operands are known and it is one that a size can undo (see 4.3.4), or `&`, `|`, `^` or a `%` by a power of two with a number. Two unknown operands of `|`, `^` or `+` can be told apart if they use different bits, as in `high << 8 | low`. If no solution is found this way, the missing fields are treated as if the variable was not known, which usually leads to an error, because the result differs from the known value.
 
-Parameters, elements of arrays and the text in `number()` are not computed.
+Parameters, elements of arrays, the text in `number()` and fields of the types in 4.1.6 are not computed. Neither is anything in the element before, when `previous()` refers to it. `bit<SIZE>` is computed like `bit5` if the data does not decide the size.
 
 **Numbers in text:** `number(FIELD)` is the number that the text of a string field stands for. `number(FIELD, BASE)` reads it with a base from 2 to 36 instead of 10. It can only be used in calculated variables.
 
@@ -691,6 +773,31 @@ scheme TarHeader {
 ```
 
 Spaces and zero characters at both ends of the text are ignored. Then follow an optional `-` and digits. Digits above 9 are the letters from `a` or `A`. Text that has nothing else than spaces and zero characters is the number 0. Any other text is an error if its number is used.
+
+**The element before:** `previous(NAME, FIRST)` is the value that the field or calculated variable `NAME` has in the element before, when the scheme is the element of an array. In the first element, and where the scheme is not the element of an array, it is `FIRST`. It can only be used in calculated variables.
+
+With it, an element can depend on what all elements before it have in common, such as a sum:
+
+```
+scheme Event {
+    uint32_vlq delta;
+    let time = previous(time, 0) + delta;    // the sum of all `delta` up to here
+    uint8_be data;
+};
+
+scheme Constant {
+    let skipped = previous(wide, 0);         // the constant before takes two places
+    if (skipped == 0) {
+        uint8_be tag;
+        array<uint8_be, 8> value;
+    }
+    let wide = skipped ? 0 : tag == 5 || tag == 6;
+};
+```
+
+`NAME` is a field or a calculated variable of the same scheme that is not in a conditional block. It may stand after the expression, as `wide` does above, and it must be an integer or an enum. `.` leads to a field of a nested scheme. `FIRST` is an expression like the one around it.
+
+The scheme that is the element itself has to use `previous()`. A scheme inside of it can get the value as a parameter.
 
 ## 5. Data Instance Definition
 
@@ -741,6 +848,7 @@ The root of a loaded schema.
 ### 6.2. `Scheme`
 Represents a single `scheme` definition.
 - `name` (text): The name of the scheme (e.g., "Player").
+- `packed` (true or false): Whether it is a `packed scheme`.
 - `parameters` (ordered list of text): The names of the parameters.
 - `body` (ordered list of Field, Variable, Conditional or EndianStatement): Every field, calculated variable and `if` chain, in declaration order. This is the authoritative content of the scheme, and serialization follows it.
 - `fields` (map of name to Field): A lookup by name of the fields in `body` that are outside of any conditional. It is derived from `body`. It has no calculated variables.
@@ -786,9 +894,12 @@ Represents a data `instance` definition.
 
 ### 6.9. Type and Reference Objects
 - **`IntegerType(Type)`**: `bits`, `signed`, `endian` (`be`, `le` or `dyn`)
-- **`VarintType(Type)`**: `bits`, `signed`, `encoding` (`leb128` or `zigzag`)
+- **`VarintType(Type)`**: `bits`, `signed`, `encoding` (`leb128`, `zigzag`, `vlq` or `sqlite`)
 - **`FloatType(Type)`**: `bits`, `endian`
-- **`BitType(Type)`**: `bits`
+- **`BitType(Type)`**: `bits`. Also for `bit<SIZE>` if the data does not decide the size.
+- **`SizedBitType(Type)`**: `signed`, `size` (like that of a `SizedType`), for `sbit<SIZE>` and for `bit<SIZE>` if the data decides the size.
+- **`UnaryType(Type)`**: The type `unary`.
+- **`RiceType(Type)`**: `size` (like that of a `SizedType`).
 - **`SchemeType(Type)`**: Represents a field whose type is another scheme. `name`, and `arguments` (ordered list of Expression, FieldReference, ElementReference, FunctionCall or integer).
 - **`EnumType(Type)`**: Represents a field whose type is an enum.
 - **`ArrayType(Type)`**: `element_type`, `size` (which is an integer, `FieldReference`, `ElementReference`, `FunctionCall`, `Expression`, `Rest` or `Until`). A calculation without references is stored as its result.
@@ -804,8 +915,8 @@ Represents a data `instance` definition.
   - `index` (Expression, Choice, FieldReference, ElementReference, FunctionCall, EnumMemberReference or integer): The index.
   - `member` (text or none): The path to a field of the element (e.g., "size"), if the elements are schemes.
 - **`FunctionCall`**: Represents a function (e.g., `remaining()`).
-  - `name` (text): `remaining`, `end`, `index` or `number`.
-  - `arguments` (ordered list): For `number`, the FieldReference and the base, which is 10 if the schema has none. Empty for the others.
+  - `name` (text): `remaining`, `end`, `index`, `count`, `number` or `previous`.
+  - `arguments` (ordered list): For `count`, the FieldReference of the array. For `number`, the FieldReference and the base, which is 10 if the schema has none. For `previous`, the FieldReference and the value for the first element, which is like the side of an `Expression`. Empty for the others.
 - **`Choice`**: Represents `condition ? then : otherwise`.
   - `condition`, `then`, `otherwise`: Like the sides of an `Expression`.
 - **`EnumMemberReference`**: Represents a reference to a member of an enum (e.g., `PacketType.CHAT_MESSAGE`).

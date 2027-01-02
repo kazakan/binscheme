@@ -1,12 +1,14 @@
 use std::borrow::Cow;
 
+use super::bits::split_rice;
 use super::parts::{self, Equation, Known};
 use super::plan::{
-    each_field, sets_endian, Arrays, Branch, EnumId, Expr, FieldPlan, Kept, List, NameId, Node,
-    Program, SchemePlan, Scope, SizePlan, SlotPlan, TypePlan,
+    each_field, sets_endian, Arrays, BitNumber, Branch, EnumId, Expr, FieldPlan, Kept, List,
+    NameId, Node, Program, SchemePlan, Scope, SizePlan, SlotPlan, TypePlan,
 };
 use super::variable::{self, ABSENT};
 use super::{in_element, in_field, varint, Codec, CodecError, Failure, Limits, StackGuard};
+use crate::float16;
 use crate::model::{BaseType, Encoding, Endian, IntegerType, Operator, Value, VarintType};
 
 /// Gives a codec access to the values that it writes.
@@ -240,7 +242,7 @@ struct Encoder<'a, S> {
     origin: Expr,
     /// Whether something in `output` reaches to the end of the region.
     open: bool,
-    /// How many bytes that belong to no field were written. See [`Limits::max_gap_bytes`].
+    /// How many bytes that count for [`Limits::max_gap_bytes`] were written.
     gaps: u64,
     /// Whether this only finds out variables. See [`Encoder::try_out`].
     trying: bool,
@@ -317,6 +319,7 @@ impl<'a, S: Source> Encoder<'a, S> {
             self.body(&plan.body, value, base, depth, &mut used)?;
             self.endian = endian;
         }
+        self.arrays.end(plan, &self.slots[base..]);
         if !self.regions.is_empty() {
             self.regions.retain(|(b, ..)| *b != base);
         }
@@ -349,6 +352,14 @@ impl<'a, S: Source> Encoder<'a, S> {
     ) {
         self.slots.resize(base + plan.slots, 0);
         self.states.resize(base + plan.slots, State::Unknown);
+        self.arrays.start(plan, &mut self.slots[base..]);
+        for &(_, slot) in &plan.previous {
+            let state = match self.slots[base + slot] {
+                ABSENT => State::Absent,
+                _ => State::Given,
+            };
+            self.states[base + slot] = state;
+        }
         for &(slot, from) in known {
             let state = self.states[outer + from];
             if !matches!(state, State::Missing | State::Pending | State::Absent) {
@@ -423,6 +434,7 @@ impl<'a, S: Source> Encoder<'a, S> {
     ) -> Result<bool, S::Error> {
         let (end, last) = (self.output.len(), self.output.last().copied());
         let (used_bits, checks, open) = (self.used_bits, self.checks.len(), self.open);
+        let gaps = self.gaps;
         let guessed = std::mem::replace(&mut self.guessed, false);
         let mut slots = plan.variables.iter().filter_map(|v| v.1);
         let known = slots.any(|slot| self.states[base + slot] != State::Unknown);
@@ -439,7 +451,7 @@ impl<'a, S: Source> Encoder<'a, S> {
         if let (Some(byte), Some(last)) = (self.output.last_mut(), last) {
             *byte = last;
         }
-        (self.used_bits, self.open) = (used_bits, open);
+        (self.used_bits, self.open, self.gaps) = (used_bits, open, gaps);
         self.checks.truncate(checks);
         Ok(false)
     }
@@ -633,11 +645,23 @@ impl<'a, S: Source> Encoder<'a, S> {
         let Some(value) = self.follow(&slot.path, scheme)? else {
             return Ok(None);
         };
+        if slot.count {
+            return Ok(self.count(&value));
+        }
         if let Some(base) = slot.number {
             let text = self.source.string(&value).ok();
             return Ok(text.map(|text| variable::text_slot(&text, base)));
         }
         Ok(self.number_in(&value, slot.enumeration).ok())
+    }
+
+    /// What a slot holds for the number of elements in an array.
+    fn count(&self, array: &S::Value) -> Option<i128> {
+        let count = match self.source.bytes(array) {
+            Some(bytes) => bytes.len(),
+            None => self.source.list_len(array).ok()?,
+        };
+        Some(count as i128)
     }
 
     /// The value at the end of a path, if the caller gives it.
@@ -752,6 +776,7 @@ impl<'a, S: Source> Encoder<'a, S> {
                     self.endian = Some(*endian);
                     pass.uncertain_endian = pass.uncertain;
                 }
+                Node::Align => {}
                 Node::Conditional(branches) => match self.known_branch(branches, value, base) {
                     Some(body) => {
                         self.leave_out(branches, body, base);
@@ -937,6 +962,7 @@ impl<'a, S: Source> Encoder<'a, S> {
         self.regions.truncate(regions);
         self.remove_slots(inner);
         (self.open, self.endian, self.arrays.index) = (open, endian, index);
+        self.arrays.follows = false;
         self.checks = checks;
         self.used_bits = used_bits;
         self.placed = placed;
@@ -1424,7 +1450,17 @@ impl<'a, S: Source> Encoder<'a, S> {
         let (id, arguments) = match ty {
             TypePlan::Scheme(id, arguments) => (id, arguments),
             TypePlan::Array { element, size } => {
-                return self.collecting(kept, element, size, value, base, depth);
+                if kept.collects.is_empty() {
+                    self.value(ty, value, base, depth)?;
+                } else {
+                    self.collecting(kept, element, size, value, base, depth)?;
+                }
+                for slot in &kept.counts {
+                    if let Some(count) = self.count(value) {
+                        self.set(base + slot, State::Given, count);
+                    }
+                }
+                return Ok(());
             }
             TypePlan::String { encoding, size } => {
                 let text = self.source.string(value)?;
@@ -1517,7 +1553,7 @@ impl<'a, S: Source> Encoder<'a, S> {
         for node in body {
             match node {
                 Node::Field(field) => names.push(&self.program.names()[field.name]),
-                Node::Hidden(_) | Node::Endian(_) => {}
+                Node::Hidden(_) | Node::Endian(_) | Node::Align => {}
                 Node::Conditional(branches) => {
                     // The conditions were evaluated before, so this does not fail.
                     let body = match self.active(branches, base) {
@@ -1574,6 +1610,7 @@ impl<'a, S: Source> Encoder<'a, S> {
                         .map_err(|e| in_field(e, &self.program.names()[field.name]))?;
                 }
                 Node::Endian(endian) => self.endian = Some(*endian),
+                Node::Align => self.used_bits = 0,
                 Node::Conditional(branches) => {
                     let body = match self.active(branches, base)? {
                         Some(body) => body,
@@ -1602,15 +1639,17 @@ impl<'a, S: Source> Encoder<'a, S> {
         if field.new_run {
             self.used_bits = 0;
         }
-        let value = match (&field.ty, &given) {
-            (TypePlan::Integer(_) | TypePlan::Varint(_) | TypePlan::Bit(_), Some(value)) => {
-                self.source.integer(value)?
-            }
-            (TypePlan::Integer(_) | TypePlan::Varint(_) | TypePlan::Bit(_), None) => {
-                self.omitted_integer(field, base)?
-            }
-            (TypePlan::Enum(id, _), Some(value)) => self.source.enumeration(value, *id)?,
-            (TypePlan::Enum(..), None) => self.omitted_enum(field, base)?,
+        // What does not lead to other schemes is in functions of its own, because this one takes
+        // up the stack at every level.
+        match (&field.ty, &given) {
+            (
+                TypePlan::Integer(_)
+                | TypePlan::Varint(_)
+                | TypePlan::Bit(_)
+                | TypePlan::Bits(_)
+                | TypePlan::Enum(..),
+                given,
+            ) => self.number_field(field, given.as_ref(), base),
             (TypePlan::Sized { inner, size }, Some(value)) => {
                 let written = self.regions.iter();
                 let mut written = written.map(|(b, name, _)| *b == base && *name == field.name);
@@ -1620,43 +1659,68 @@ impl<'a, S: Source> Encoder<'a, S> {
                 };
                 self.check_size(size, bytes.len(), "bytes", base)?;
                 self.output.extend_from_slice(&bytes);
-                return Ok(());
+                Ok(())
             }
             (ty @ (TypePlan::Scheme(..) | TypePlan::Array { .. }), Some(value))
                 if field.kept.is_some() =>
             {
-                return self.exporting(field, ty, value, base, depth);
+                self.exporting(field, ty, value, base, depth)
             }
-            (TypePlan::Variable(_), _) => return self.variable(field, given.as_ref(), base),
-            (ty @ TypePlan::String { .. }, Some(value)) if field.constant => {
-                if let Some(Value::String(expected)) = &field.default {
-                    if self.source.string(value)? != expected.as_str() {
-                        return fail(format!("must be {expected:?}"));
-                    }
+            (TypePlan::Variable(_), _) => self.variable(field, given.as_ref(), base),
+            (ty @ TypePlan::String { .. }, Some(value))
+                if field.constant || field.kept.is_some() =>
+            {
+                if field.constant {
+                    self.check_constant_text(field, value)?;
                 }
-                return self.exporting(field, ty, value, base, depth);
+                self.exporting(field, ty, value, base, depth)
             }
-            (ty @ TypePlan::String { .. }, Some(value)) if field.kept.is_some() => {
-                return self.exporting(field, ty, value, base, depth);
-            }
-            (ty, Some(value)) => return self.value(ty, value, base, depth),
+            (ty, Some(value)) => self.value(ty, value, base, depth),
             (TypePlan::Scheme(id, arguments), None) => {
-                return self.omitted_scheme(field, *id, arguments, base, depth);
+                self.omitted_scheme(field, *id, arguments, base, depth)
             }
-            (ty, None) => {
-                return match (ty, &field.default) {
-                    (TypePlan::Float { bits, endian }, Some(Value::Float(value))) => {
-                        self.float(*value, *bits, *endian)
-                    }
-                    (TypePlan::String { encoding, size }, Some(Value::String(text))) => {
-                        if let Some(kept) = &field.kept {
-                            self.keep_numbers(kept, text, base);
-                        }
-                        self.string(text, *encoding, size, base)
-                    }
-                    _ => fail("a value is missing"),
-                };
+            (_, None) => self.default_value(field, base),
+        }
+    }
+
+    fn check_constant_text(&self, field: &FieldPlan, value: &S::Value) -> Result<(), S::Error> {
+        if let Some(Value::String(expected)) = &field.default {
+            if self.source.string(value)? != expected.as_str() {
+                return fail(format!("must be {expected:?}"));
             }
+        }
+        Ok(())
+    }
+
+    /// Writes the default value of a missing float or string.
+    fn default_value(&mut self, field: &'a FieldPlan, base: usize) -> Result<(), S::Error> {
+        match (&field.ty, &field.default) {
+            (TypePlan::Float { bits, endian }, Some(Value::Float(value))) => {
+                self.float(*value, *bits, *endian)
+            }
+            (TypePlan::String { encoding, size }, Some(Value::String(text))) => {
+                if let Some(kept) = &field.kept {
+                    self.keep_numbers(kept, text, base);
+                }
+                self.string(text, *encoding, size, base)
+            }
+            _ => fail("a value is missing"),
+        }
+    }
+
+    /// Writes a field whose value is an integer or an enum member.
+    #[inline]
+    fn number_field(
+        &mut self,
+        field: &FieldPlan,
+        given: Option<&S::Value>,
+        base: usize,
+    ) -> Result<(), S::Error> {
+        let value = match (&field.ty, given) {
+            (TypePlan::Enum(id, _), Some(value)) => self.source.enumeration(value, *id)?,
+            (TypePlan::Enum(..), None) => self.omitted_enum(field, base)?,
+            (_, Some(value)) => self.source.integer(value)?,
+            (_, None) => self.omitted_integer(field, base)?,
         };
         if let (true, Some(expected)) = (field.constant, field.default_integer) {
             if value != expected {
@@ -1665,10 +1729,11 @@ impl<'a, S: Source> Encoder<'a, S> {
         }
         match &field.ty {
             TypePlan::Bit(bits) => self.bits(value, *bits)?,
+            TypePlan::Bits(number) => self.bit_number(value, number, base)?,
             TypePlan::Integer(ty) => self.integer(value, *ty)?,
             TypePlan::Varint(ty) => self.varint(value, *ty)?,
             TypePlan::Enum(_, ty) => self.base(value, *ty)?,
-            _ => unreachable!("other types return above"),
+            _ => unreachable!("other types are no numbers"),
         }
         if let Some(slot) = field.slot {
             self.slots[base + slot] = value;
@@ -1769,13 +1834,6 @@ impl<'a, S: Source> Encoder<'a, S> {
         depth: usize,
     ) -> Result<(), S::Error> {
         match ty {
-            TypePlan::Integer(ty) => self.integer(self.source.integer(value)?, *ty),
-            TypePlan::Varint(ty) => self.varint(self.source.integer(value)?, *ty),
-            TypePlan::Enum(id, ty) => self.base(self.source.enumeration(value, *id)?, *ty),
-            TypePlan::Bit(bits) => self.bits(self.source.integer(value)?, *bits),
-            TypePlan::Float { bits, endian } => {
-                self.float(self.source.float(value)?, *bits, *endian)
-            }
             TypePlan::Scheme(id, arguments) => {
                 let (inner, kept) = (self.slots.len(), self.arrays.lists.len());
                 self.push_arguments(arguments, base)?;
@@ -1787,9 +1845,33 @@ impl<'a, S: Source> Encoder<'a, S> {
             TypePlan::Array { element, size } => {
                 self.array(element, size, value, base, depth, &mut [])
             }
+            _ => self.plain_value(ty, value, base),
+        }
+    }
+
+    /// Writes a value that is not a scheme or an array.
+    #[inline]
+    fn plain_value(
+        &mut self,
+        ty: &'a TypePlan,
+        value: &S::Value,
+        base: usize,
+    ) -> Result<(), S::Error> {
+        match ty {
+            TypePlan::Integer(ty) => self.integer(self.source.integer(value)?, *ty),
+            TypePlan::Varint(ty) => self.varint(self.source.integer(value)?, *ty),
+            TypePlan::Enum(id, ty) => self.base(self.source.enumeration(value, *id)?, *ty),
+            TypePlan::Bit(bits) => self.bits(self.source.integer(value)?, *bits),
+            TypePlan::Bits(number) => self.bit_number(self.source.integer(value)?, number, base),
+            TypePlan::Float { bits, endian } => {
+                self.float(self.source.float(value)?, *bits, *endian)
+            }
             TypePlan::String { encoding, size } => {
                 let text = self.source.string(value)?;
                 self.string(&text, *encoding, size, base)
+            }
+            TypePlan::Scheme(..) | TypePlan::Array { .. } => {
+                unreachable!("`value` writes these")
             }
             TypePlan::Sized { .. } | TypePlan::Variable(_) => {
                 unreachable!("only fields are regions or variables")
@@ -1837,6 +1919,7 @@ impl<'a, S: Source> Encoder<'a, S> {
             let start = self.output.len();
             let checks = self.checks.len();
             self.arrays.index = index;
+            self.arrays.follows = index > 0;
             let until = match size {
                 SizePlan::Until(condition, text, measured) => Some((
                     condition,
@@ -1861,6 +1944,7 @@ impl<'a, S: Source> Encoder<'a, S> {
             result.map_err(|e| in_element(e, index))?;
             self.locate(checks, Step::Element(index));
         }
+        self.arrays.follows = false;
         Ok(())
     }
 
@@ -1932,6 +2016,10 @@ impl<'a, S: Source> Encoder<'a, S> {
             }
             Number::Float(64) => self.source.floats(value, |value| {
                 write(value.to_bits());
+                Ok(())
+            })?,
+            Number::Float(16) => self.source.floats(value, |value| {
+                write(u64::from(narrow16(value)?));
                 Ok(())
             })?,
             Number::Float(_) => self.source.floats(value, |value| {
@@ -2019,6 +2107,82 @@ impl<'a, S: Source> Encoder<'a, S> {
         Ok(())
     }
 
+    /// Writes a bit type whose size or value decides how many bits it has.
+    fn bit_number(&mut self, value: i128, number: &BitNumber, base: usize) -> Result<(), S::Error> {
+        match number {
+            BitNumber::Sized { signed, size } => {
+                let bits = self.width(size, 64, base)?;
+                let (min, max) = match (signed, bits) {
+                    (_, 0) => (0, 0),
+                    (true, _) => (-(1 << (bits - 1)), (1 << (bits - 1)) - 1),
+                    (false, _) => (0, (1 << bits) - 1),
+                };
+                check_range(value, min, max)?;
+                self.some_bits(value & ((1 << bits) - 1), bits)
+            }
+            BitNumber::Unary => {
+                check_range(value, 0, u64::MAX.into())?;
+                self.zeros(value as u64)?;
+                self.bits(1, 1)
+            }
+            BitNumber::Rice(size) => {
+                let bits = self.width(size, 63, base)?;
+                check_range(value, i64::MIN.into(), i64::MAX.into())?;
+                let (high, low) = split_rice(value as i64, bits);
+                self.zeros(high)?;
+                self.bits(1, 1)?;
+                self.some_bits(low.into(), bits)
+            }
+        }
+    }
+
+    /// Like [`bits`](Self::bits), but `bits` may be 0.
+    fn some_bits(&mut self, value: i128, bits: u8) -> Result<(), S::Error> {
+        if bits == 0 {
+            return Ok(());
+        }
+        self.bits(value, bits)
+    }
+
+    /// Writes this many 0 bits.
+    fn zeros(&mut self, count: u64) -> Result<(), S::Error> {
+        // What is free in the last byte is 0 already.
+        let free = u64::from((8 - self.used_bits) % 8);
+        let Some(more) = count.checked_sub(free) else {
+            self.used_bits += count as u8;
+            return Ok(());
+        };
+        self.used_bits = (more % 8) as u8;
+        match usize::try_from(more.div_ceil(8)) {
+            Ok(0) => Ok(()),
+            Ok(bytes) => {
+                // The value itself takes more memory than the first 8.
+                let Some(gaps) = self.limits.add_gap(self.gaps, bytes.saturating_sub(8)) else {
+                    let limit = self.limits.max_gap_bytes;
+                    return fail(format!(
+                        "the 0 bits of the numbers take more than {limit} bytes"
+                    ));
+                };
+                self.gaps = gaps;
+                self.pad(bytes)
+            }
+            Err(_) => fail("the data is too large for the memory"),
+        }
+    }
+
+    /// The size of a bit type.
+    fn width(&self, size: &SizePlan, max: u8, base: usize) -> Result<u8, S::Error> {
+        let size = match size.evaluate(&self.scope(base)) {
+            Some(Ok(size)) => size,
+            Some(Err(problem)) => return fail(format!("the size cannot be computed: {problem}")),
+            None => unreachable!("bit types have a size"),
+        };
+        match u8::try_from(size) {
+            Ok(bits) if bits <= max => Ok(bits),
+            _ => fail(format!("a size of {size} bits is not 0 to {max}")),
+        }
+    }
+
     fn check_size(
         &mut self,
         size: &'a SizePlan,
@@ -2088,10 +2252,12 @@ impl<'a, S: Source> Encoder<'a, S> {
     }
 
     fn float(&mut self, value: f64, bits: u8, endian: Endian) -> Result<(), S::Error> {
-        if bits == 64 {
-            return self.write(value.to_bits(), bits, endian);
-        }
-        self.write(u64::from(narrow(value)?.to_bits()), bits, endian)
+        let raw = match bits {
+            16 => u64::from(narrow16(value)?),
+            32 => u64::from(narrow(value)?.to_bits()),
+            _ => value.to_bits(),
+        };
+        self.write(raw, bits, endian)
     }
 
     /// Writes the lowest bits of a value.
@@ -2169,6 +2335,14 @@ fn narrow<E: Failure>(value: f64) -> Result<f32, E> {
     Ok(narrow)
 }
 
+/// Like [`narrow`], for the bits of a 16-bit float.
+fn narrow16<E: Failure>(value: f64) -> Result<u16, E> {
+    match float16::from_f64(value) {
+        Some(bits) => Ok(bits),
+        None => fail(format!("{value} is out of range for a 16-bit float")),
+    }
+}
+
 #[inline]
 #[cfg_attr(kani, kani::ensures(|result| result.is_ok() == (min <= value && value <= max)))]
 fn check_range<E: Failure>(value: i128, min: i128, max: i128) -> Result<(), E> {
@@ -2224,7 +2398,7 @@ fn names_in(body: &[Node]) -> Vec<NameId> {
 fn contains(body: &[Node], name: &str, names: &[String]) -> bool {
     body.iter().any(|node| match node {
         Node::Field(field) => names[field.name] == name,
-        Node::Hidden(_) | Node::Endian(_) => false,
+        Node::Hidden(_) | Node::Endian(_) | Node::Align => false,
         Node::Conditional(branches) => branches.iter().any(|b| contains(&b.body, name, names)),
     })
 }
