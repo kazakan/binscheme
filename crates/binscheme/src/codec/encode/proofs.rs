@@ -40,6 +40,7 @@ fn encoder<'a>(program: &'a Program, source: &'a Values<'a>) -> Encoder<'a, Valu
         checks: Vec::new(),
         origin: Expr::Constant(0),
         open: false,
+        gaps: 0,
         trying: false,
     };
     kani::assume(encoder.is_valid());
@@ -55,6 +56,15 @@ fn ranges() {
 #[kani::proof_for_contract(place_before)]
 fn places_before_the_end() {
     place_before(kani::any(), kani::any(), kani::any());
+}
+
+#[kani::proof_for_contract(Limits::add_gap)]
+fn add_gap() {
+    let limits = Limits {
+        max_gap_bytes: kani::any(),
+        ..Limits::default()
+    };
+    limits.add_gap(kani::any(), kani::any());
 }
 
 #[kani::proof_for_contract(narrow)]

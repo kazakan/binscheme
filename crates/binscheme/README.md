@@ -126,7 +126,7 @@ fn main() {
 
 `Codec::with_parameters()` gives values to the [parameters](https://github.com/kazakan/binscheme/blob/main/docs/spec.md#47-parameters) of a scheme, such as `scheme Image(w, h) { ... }`.
 
-`Codec::with_limits()` changes the limits that protect against malicious data: how deeply schemes can be nested, how long an array can be when its elements take no bytes, and how much data can be read more than once.
+`Codec::with_limits()` changes the limits that protect against malicious data: how deeply schemes can be nested, how long an array can be when its elements take no bytes, how much data can be read more than once, and how many bytes can be written to fill the gaps before fields at offsets.
 
 ```rust
 use binscheme::{parse_str, Codec, Limits, Program};

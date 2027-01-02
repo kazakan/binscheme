@@ -15,6 +15,7 @@ class Schema:
         max_depth: int,
         max_empty_elements: int,
         max_overlap: int,
+        max_gap_bytes: int,
         parameters: List[Tuple[str, int]],
     ) -> Codec: ...
 

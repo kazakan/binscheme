@@ -254,6 +254,7 @@ class SchemaCollection:
         max_depth: int = 64,
         max_empty_elements: int = 65536,
         max_overlap: int = 8,
+        max_gap_bytes: int = 16 * 1024 * 1024,
     ) -> Codec:
         """Returns a codec that reads and writes the binary form of a scheme.
 
@@ -264,7 +265,8 @@ class SchemaCollection:
         length of arrays whose elements can take zero bytes, and together with the size of
         the input, how many schemes and elements take zero bytes in total. max_overlap
         limits how many times the size of the input the fields at offsets may take in
-        total.
+        total. max_gap_bytes limits how many bytes encode() may write in total to fill
+        the gaps before fields at offsets.
 
         The codec follows the schema as it was loaded, not later changes to these
         objects. Raises KeyError when there is no such scheme, and ValueError when the
@@ -277,6 +279,7 @@ class SchemaCollection:
             max_depth,
             max_empty_elements,
             max_overlap,
+            max_gap_bytes,
             list((parameters or {}).items()),
         )
 

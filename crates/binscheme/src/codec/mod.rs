@@ -26,7 +26,7 @@ use crate::model::Value;
 use decode::Decoder;
 use value::Values;
 
-/// What a codec accepts, so that a small input cannot use up the stack or the memory.
+/// What a codec accepts, so that a small input or value cannot use up the stack or the memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// How deeply schemes may be nested. The outermost scheme is level 1. Nesting that
@@ -39,6 +39,9 @@ pub struct Limits {
     /// How many times the size of the input the fields at offsets may take in total.
     /// They can overlap, so the input size alone does not limit them.
     pub max_overlap: u64,
+    /// How many bytes that belong to no field may be written in total. They fill the gaps
+    /// before fields at offsets, so that a small value could need a lot of memory.
+    pub max_gap_bytes: u64,
 }
 
 impl Limits {
@@ -49,6 +52,14 @@ impl Limits {
         let more = (size as u64).saturating_mul(8);
         self.max_empty_elements.saturating_add(more)
     }
+
+    /// How many bytes belong to no field after another gap, if there may be so many.
+    #[cfg_attr(kani, kani::ensures(|sum| sum.is_some() == (u128::from(gaps) + size as u128 <= u128::from(self.max_gap_bytes))))]
+    #[cfg_attr(kani, kani::ensures(|sum| sum.map_or(true, |sum| u128::from(sum) == u128::from(gaps) + size as u128)))]
+    fn add_gap(&self, gaps: u64, size: usize) -> Option<u64> {
+        let sum = gaps.checked_add(size as u64)?;
+        (sum <= self.max_gap_bytes).then_some(sum)
+    }
 }
 
 impl Default for Limits {
@@ -57,6 +68,7 @@ impl Default for Limits {
             max_depth: 64,
             max_empty_elements: 65536,
             max_overlap: 8,
+            max_gap_bytes: 16 << 20,
         }
     }
 }

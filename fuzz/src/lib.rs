@@ -82,10 +82,6 @@ pub fn check(codec: &Codec, data: &[u8]) {
     }
 }
 
-/// Changed offsets are not in this range: the output really gets several GB for them.
-const FAR: i128 = 1 << 22;
-const MAX: i128 = (1 << 62) - 1;
-
 fn change_fields(fields: &mut Vec<(String, Value)>, random: &mut Random) {
     if fields.is_empty() {
         return;
@@ -94,10 +90,7 @@ fn change_fields(fields: &mut Vec<(String, Value)>, random: &mut Random) {
     match random.below(8) {
         0..=2 => drop(fields.remove(at)),
         3 => {
-            let other = fields[random.below(fields.len())].1.clone();
-            if !matches!(other, Value::Integer(FAR..=MAX)) {
-                fields[at].1 = other;
-            }
+            fields[at].1 = fields[random.below(fields.len())].1.clone();
         }
         _ => change(&mut fields[at].1, random),
     }
@@ -129,7 +122,7 @@ fn change(value: &mut Value, random: &mut Random) {
                 0 => number.wrapping_add(1),
                 1 => number.wrapping_sub(1),
                 2 => -*number,
-                3 => 1 << [random.below(22), 62 + random.below(4)][random.below(2)],
+                3 => 1 << random.below(66),
                 _ => random.below(300) as i128,
             }
         }
