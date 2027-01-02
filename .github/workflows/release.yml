@@ -1,14 +1,17 @@
 name: Release
 
-# A release is a commit on main that changes the version in pyproject.toml and adds a
-# `## [X.Y.Z]` section to CHANGELOG.md. When main has a version without a tag vX.Y.Z,
-# this builds and tests the packages, creates the tag, publishes the packages to PyPI
-# and publishes the GitHub Release with that CHANGELOG section as notes. Other commits
-# on main do nothing here. Do not create the tag by hand: a version that has a tag
-# counts as released.
+# A release is a commit on main that changes the version in pyproject.toml, Cargo.toml and
+# Cargo.lock and adds a `## [X.Y.Z]` section to CHANGELOG.md. When main has a version
+# without a tag vX.Y.Z, this builds and tests the packages, creates the tag, publishes the
+# packages to PyPI and crates.io and publishes the GitHub Release with that CHANGELOG
+# section as notes. Other commits on main do nothing here. Do not create the tag by hand:
+# a version that has a tag counts as released.
 #
 # PyPI uses Trusted Publishing (no stored token; the repository, this workflow file and
-# the environment `pypi` are registered as a trusted publisher there).
+# the environment `pypi` are registered as a trusted publisher there). So does crates.io,
+# with the environment `crates-io`, but only for a crate that exists. The first version of
+# the crate needs a token, in the secret CARGO_REGISTRY_TOKEN of that environment. Register
+# the trusted publisher after it, delete the secret and revoke the token.
 #
 # Pull requests that change the packaging, and running it by hand, only build the
 # packages as artifacts.
@@ -43,6 +46,11 @@ jobs:
         name: Look for the tag of the version in pyproject.toml
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          crate=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if [[ "$crate" != "$version" ]]; then
+            echo "::error::pyproject.toml has version $version, but Cargo.toml has $crate"
+            exit 1
+          fi
           tag=v$version
           release=false
           found=$(git ls-remote --tags origin "refs/tags/$tag")
@@ -120,9 +128,19 @@ jobs:
           path: dist
           if-no-files-found: error
 
+  crate:
+    name: Rust crate
+    needs: version
+    if: github.event_name != 'push' || needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      # Everything that `cargo publish` does except for the upload.
+      - run: cargo publish -p binscheme --locked --dry-run
+
   tag:
     name: Create the tag
-    needs: [version, wheel, sdist]
+    needs: [version, wheel, sdist, crate]
     if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -154,6 +172,28 @@ jobs:
           merge-multiple: true
           path: dist
       - uses: pypa/gh-action-pypi-publish@release/v1
+
+  crates-io:
+    name: Publish to crates.io
+    needs: tag
+    runs-on: ubuntu-latest
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/binscheme
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      # Only for the first version. See the top of this file.
+      FIRST_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+        if: env.FIRST_TOKEN == ''
+      - run: cargo publish -p binscheme --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || env.FIRST_TOKEN }}
 
   github:
     name: GitHub Release
