@@ -3,6 +3,7 @@
 //! A [`Program`] is a schema compiled for this purpose, and a [`Codec`] runs it for
 //! one scheme. [`Codec::decode`] and [`Codec::encode`] work with [`Value`], and
 //! [`Codec::view`] and [`Codec::decode_columns`] read only the fields that are needed.
+//! [`Codec::encode_to`] writes many values into a file or a socket, one after another.
 //! A language binding can implement [`Builder`] and [`Source`] to work with its own
 //! objects without a detour through `Value`.
 
@@ -17,6 +18,7 @@ mod variable;
 mod varint;
 
 use std::fmt;
+use std::io;
 use std::sync::Arc;
 
 pub use decode::Builder;
@@ -145,6 +147,55 @@ pub trait Failure: From<CodecError> {
 impl Failure for CodecError {
     fn codec_error(&mut self) -> Option<&mut CodecError> {
         Some(self)
+    }
+}
+
+/// Why [`Codec::encode_to`] stopped.
+#[derive(Debug)]
+pub enum WriteError {
+    /// A value does not fit the schema. The path starts with its index, such as
+    /// `[2].message`.
+    Codec(CodecError),
+    /// The writer failed.
+    Io(io::Error),
+}
+
+impl fmt::Display for WriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Codec(error) => error.fmt(f),
+            Self::Io(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for WriteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Codec(error) => Some(error),
+            Self::Io(error) => Some(error),
+        }
+    }
+}
+
+impl From<CodecError> for WriteError {
+    fn from(error: CodecError) -> Self {
+        Self::Codec(error)
+    }
+}
+
+impl From<io::Error> for WriteError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl Failure for WriteError {
+    fn codec_error(&mut self) -> Option<&mut CodecError> {
+        match self {
+            Self::Codec(error) => Some(error),
+            Self::Io(_) => None,
+        }
     }
 }
 
@@ -366,5 +417,67 @@ impl Codec {
         source: &S,
     ) -> Result<Vec<u8>, S::Error> {
         encode::run(self, value, source)
+    }
+
+    /// Writes values that follow each other, which [`decode_many`](Self::decode_many) can
+    /// read. Takes them from the iterator one at a time and passes each one to the writer
+    /// when it is complete, so only one has to be in memory.
+    ///
+    /// After an error, the values before the one with the problem are written, and nothing
+    /// of that one unless the writer itself failed. The writer gets one call of `write_all`
+    /// for each value, so a [`BufWriter`](io::BufWriter) is faster for small values. It is
+    /// not flushed.
+    ///
+    /// ```
+    /// use binscheme::model::Value;
+    /// use binscheme::{parse_str, Codec, Program};
+    ///
+    /// let schema = parse_str("scheme Point { uint8_be x; uint8_be y; }")?;
+    /// let codec = Codec::new(Program::new(&schema).into(), "Point").unwrap();
+    /// let points = (1..=3).map(|x| [("x".to_string(), Value::Integer(x))]);
+    /// let mut file = Vec::new();
+    /// codec.encode_to(&mut file, points)?;
+    /// assert_eq!(file, [1, 0, 2, 0, 3, 0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn encode_to(
+        &self,
+        mut writer: impl io::Write,
+        values: impl IntoIterator<Item = impl AsRef<[(String, Value)]>>,
+    ) -> Result<(), WriteError> {
+        let source = Values(&self.program);
+        each(values, |fields| {
+            let value = value::Given::Fields(fields.as_ref());
+            let bytes = self.encode_one_of_many(&value, &source)?;
+            Ok(writer.write_all(&bytes)?)
+        })
+    }
+
+    /// Like [`encode_to`](Self::encode_to), for the values of a [`Source`]. Getting a value
+    /// and writing its bytes can fail with errors of the caller.
+    pub fn encode_to_with<S: Source, E: Failure + From<S::Error>>(
+        &self,
+        values: impl IntoIterator<Item = Result<S::Value, E>>,
+        source: &S,
+        mut write: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        each(values, |value| {
+            write(&self.encode_one_of_many(&value?, source)?)
+        })
+    }
+
+    /// Like [`encode_with`](Self::encode_with), but fails if nothing could find the value
+    /// among others.
+    fn encode_one_of_many<S: Source>(
+        &self,
+        value: &S::Value,
+        source: &S,
+    ) -> Result<Vec<u8>, S::Error> {
+        let bytes = self.encode_with(value, source)?;
+        if bytes.is_empty() {
+            let message = "takes no bytes, so it could not be found when reading";
+            return Err(CodecError::new(message).into());
+        }
+        Ok(bytes)
     }
 }

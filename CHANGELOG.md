@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `encode_to()` writes many packets into a file or a socket, one after another. It takes
+  them from a generator or another iterable, so they do not have to fit in memory together.
+  In Rust, `Codec::encode_to()` does this for an iterator and an `io::Write`, and
+  `Codec::encode_to_with()` for your own types.
 - Schemas of FLAC, SQLite and Java class files in `examples/formats`. The entries below are
   what they needed.
 - Spec: numbers in streams of bits: `bit<$width>` and `sbit<$width>`, whose width is in the

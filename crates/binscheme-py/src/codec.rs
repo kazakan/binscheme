@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use binscheme::codec::{each, Builder, EnumId, Failure, NameId, Source, View};
 use binscheme::{Codec, CodecError, Limits, Program, SchemaCollection};
-use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyBlockingIOError, PyKeyError, PyOSError, PyTypeError, PyValueError};
+use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
 use pyo3::sync::PyOnceLock;
@@ -174,6 +175,46 @@ impl PyCodec {
         let bytes = self.codec.encode_with(&value, &self.objects(py));
         let bytes = bytes.map_err(|e| e.into_exception(py))?;
         Ok(PyBytes::new(py, &bytes))
+    }
+
+    /// Writes dicts that follow each other into a binary file. Takes them from an iterable
+    /// one at a time, and writes each one when it is complete.
+    fn encode_to<'py>(&self, file: Object<'py>, values: Object<'py>) -> PyResult<()> {
+        let py = file.py();
+        let write = file.getattr(intern!(py, "write"))?;
+        let values = values.try_iter()?.map(|value| Ok(value?));
+        let written = self
+            .codec
+            .encode_to_with(values, &self.objects(py), |bytes| {
+                Ok(write_all(&file, &write, bytes)?)
+            });
+        written.map_err(|e: Problem| e.into_exception(py))
+    }
+}
+
+/// Calls the method `write` of a file until all bytes are written. Files without a buffer,
+/// such as those of sockets, may take only some of them.
+fn write_all<'py>(file: &Object<'py>, write: &Object<'py>, bytes: &[u8]) -> PyResult<()> {
+    let py = file.py();
+    let mut rest = bytes;
+    loop {
+        let result = write.call1((PyBytes::new(py, rest),))?;
+        if result.is_none() {
+            // A raw file that does not block returns this when it cannot take anything.
+            // Other objects with a method `write` may not return a number at all.
+            let raw = py.import("io")?.getattr("RawIOBase")?;
+            if file.is_instance(&raw)? {
+                return Err(PyBlockingIOError::new_err(
+                    "the file is not ready for writing",
+                ));
+            }
+            return Ok(());
+        }
+        match result.extract::<usize>() {
+            Ok(0) => return Err(PyOSError::new_err("the file takes no more bytes")),
+            Ok(size) if size < rest.len() => rest = &rest[size..],
+            _ => return Ok(()),
+        }
     }
 }
 

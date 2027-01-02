@@ -146,6 +146,25 @@ Fields can be left out:
 
 Names that the scheme does not have, and fields of branches that do not apply, are errors.
 
+### Writing Many Packets
+
+`encode_to()` writes packets that follow each other into a file that is open for writing bytes. It takes them from a `list`, a generator or another iterable, one at a time, and writes each one when it is complete. So the packets do not have to fit in memory together:
+
+```python
+def packets():
+    for i in range(1_000_000):
+        yield {'sequence_id': i, 'type': 1, 'message': 'hello'}
+
+with open('packets.bin', 'wb') as file:
+    packet.encode_to(file, packets())
+```
+
+`decode_many()` reads them again. This does not work for a scheme that takes the rest of the data, as with `...` as a size, because nothing tells where a packet ends.
+
+`file` can be any object with a method `write()` that takes `bytes`, such as `gzip.open('packets.gz', 'wb')` or `socket.makefile('wb')`. It is called at least once for each packet. `encode_to()` neither flushes nor closes the file.
+
+When a packet has an error, the packets before it are already written, and nothing of the packet itself. The `path` of the `CodecError` starts with the index of the packet, such as `[2].message`. A packet that takes no bytes is an error. Errors of the file and of the iterable are raised unchanged; if the file fails, a part of a packet may be written.
+
 ### Codec Errors
 
 `CodecError`, a subclass of `ValueError`, is raised for data that does not fit the schema. `message` describes the problem, `path` is the field, such as `items[2].name`, and `offset` is the position in the input, or `None` when encoding.

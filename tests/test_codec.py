@@ -1,6 +1,7 @@
 """Codecs on Python objects. The binary format is tested in crates/binscheme."""
 
 import copy
+import io
 import json
 import pickle
 import struct
@@ -114,6 +115,95 @@ def test_decode_many(network):
     with pytest.raises(CodecError) as caught:
         packet.decode_many(stream[:-1])
     assert (caught.value.path, caught.value.offset) == ("[4].type", len(stream) - 1)
+
+
+def test_encode_to(network, tmp_path):
+    packet = network.codec("Packet")
+    packets = [{"sequence_id": i, "type": 1, "message": "m" * i} for i in range(4)]
+    stream = b"".join(map(packet.encode, packets))
+    with open(tmp_path / "packets", "wb") as file:
+        assert packet.encode_to(file, packets) is None
+        packet.encode_to(file, [])
+        packet.encode_to(file, tuple(packets))
+    assert (tmp_path / "packets").read_bytes() == stream * 2
+
+    # Each packet is written before the next one is taken from the generator.
+    file = io.BytesIO()
+
+    def generate():
+        for value in packets:
+            assert file.getvalue() == b"".join(map(packet.encode, packets[:value["sequence_id"]]))
+            yield value
+
+    packet.encode_to(file, generate())
+    assert file.getvalue() == stream
+
+
+def test_encode_to_errors(network):
+    packet = network.codec("Packet")
+    good = {"type": 1, "message": "a"}
+    file = io.BytesIO()
+    with pytest.raises(CodecError) as caught:
+        packet.encode_to(file, [good, good, {"type": 1, "message": 5}, good])
+    assert caught.value.path == "[2].message"
+    assert file.getvalue() == packet.encode(good) * 2
+
+    def broken():
+        yield good
+        raise LookupError("no more")
+
+    file = io.BytesIO()
+    with pytest.raises(LookupError, match="no more"):
+        packet.encode_to(file, broken())
+    assert file.getvalue() == packet.encode(good)
+
+    file.close()
+    with pytest.raises(ValueError, match="closed"):
+        packet.encode_to(file, [good])
+    with pytest.raises(TypeError):
+        packet.encode_to(io.StringIO(), [good])
+    with pytest.raises(AttributeError):
+        packet.encode_to("name", [good])
+    with pytest.raises(TypeError):
+        packet.encode_to(io.BytesIO(), 5)
+    with pytest.raises(CodecError, match="takes no bytes") as caught:
+        codec = loads("scheme S { array<uint8_be, 0> a; }").codec("S")
+        codec.encode_to(io.BytesIO(), [{"a": b""}])
+    assert caught.value.path == "[0]"
+
+
+def test_encode_to_files_that_take_only_some_bytes(network):
+    class Raw(io.RawIOBase):
+        def __init__(self, sizes):
+            self.sizes = iter(sizes)
+            self.data = b""
+
+        def write(self, data):
+            size = next(self.sizes, len(data))
+            self.data += data[:size or 0]
+            return size
+
+    packet = network.codec("Packet")
+    packets = [{"sequence_id": i, "type": 1, "message": "hello"} for i in range(2)]
+    stream = b"".join(map(packet.encode, packets))
+    file = Raw([1, 3])
+    packet.encode_to(file, packets)
+    assert file.data == stream
+    with pytest.raises(BlockingIOError):
+        packet.encode_to(Raw([1, None]), packets)
+    with pytest.raises(OSError, match="no more bytes"):
+        packet.encode_to(Raw([0]), packets)
+
+    class Collector:
+        def __init__(self):
+            self.parts = []
+
+        def write(self, data):
+            self.parts.append(data)
+
+    collector = Collector()
+    packet.encode_to(collector, packets)
+    assert collector.parts == [packet.encode(p) for p in packets]
 
 
 def test_decode_columns(network):

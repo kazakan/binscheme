@@ -103,11 +103,35 @@ Text in fields that are not read is not checked. `decode_columns()` has `None` w
 
 The offset of a field at an offset is not computed, so it must be given. So are the elements of an array that other fields refer to, as in `$sizes[0]`. Names that the scheme does not have, and fields of branches that do not apply, are errors.
 
+`encode_to()` writes many values that follow each other into a file, a socket or another `io::Write`. It takes them from an iterator one at a time and writes each one when it is complete, so they do not have to fit in memory together:
+
+```rust
+use std::io::{BufWriter, Write};
+
+use binscheme::model::Value;
+use binscheme::{parse_str, Codec, Program};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let schema = parse_str("scheme Sample { uint32_be time; uint16_be level; }")?;
+    let codec = Codec::new(Program::new(&schema).into(), "Sample").expect("the scheme exists");
+
+    let samples = (0..1000).map(|time| {
+        [("time".to_string(), Value::Integer(time)), ("level".to_string(), Value::Integer(7))]
+    });
+    let mut file = BufWriter::new(std::io::sink()); // or a `File`
+    codec.encode_to(&mut file, samples)?;
+    file.flush()?;
+    Ok(())
+}
+```
+
+When a value has an error, the values before it are already written, and nothing of the value itself. `decode_many()` reads the values again, unless the scheme takes the rest of the data, as with `...` as a size.
+
 An enum can be given as an `Integer` or an `EnumMember`, and a float also as an `Integer`.
 
 ## Errors
 
-Loading a schema returns an `Error` with the file, line and column of the first problem. Reading and writing return a `CodecError` with the path of the field and, when reading, the offset in the data:
+Loading a schema returns an `Error` with the file, line and column of the first problem. Reading and writing return a `CodecError` with the path of the field and, when reading, the offset in the data. `encode_to()` returns a `WriteError`, which is a `CodecError` or the `io::Error` of the writer.
 
 ```rust
 use binscheme::{parse_str, Codec, Program};
@@ -177,7 +201,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Using Your Own Types
 
-`Value` is not the only way to hold the data. Implement `codec::Builder` to read straight into your own types with `decode_with()` and the other methods that end in `_with`, and `codec::Source` to write from them with `encode_with()`. The Python package does this for Python objects, and the example [`json.rs`](https://github.com/kazakan/binscheme/blob/main/crates/binscheme/examples/json.rs) turns binary data into JSON.
+`Value` is not the only way to hold the data. Implement `codec::Builder` to read straight into your own types with `decode_with()` and the other methods that end in `_with`, and `codec::Source` to write from them with `encode_with()` and `encode_to_with()`. The Python package does this for Python objects, and the example [`json.rs`](https://github.com/kazakan/binscheme/blob/main/crates/binscheme/examples/json.rs) turns binary data into JSON.
 
 ## License
 

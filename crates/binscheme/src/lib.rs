@@ -10,7 +10,7 @@ pub mod model;
 mod parser;
 mod resolve;
 
-pub use codec::{Codec, CodecError, Limits, Program};
+pub use codec::{Codec, CodecError, Limits, Program, WriteError};
 pub use error::{Error, ErrorKind};
 pub use loader::{load, parse_str};
 pub use model::SchemaCollection;
