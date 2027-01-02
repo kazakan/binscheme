@@ -128,7 +128,20 @@ Fields can be left out:
 - A constant has its value. If it is given, it must be that value.
 - The offset of a field at an offset is not computed, so it must be given. So are the elements of an array that other fields refer to, as in `$sizes[0]`.
 - If a condition uses `remaining()` or `end()`, the names that are given [decide which branch applies](spec.md#49-functions).
-- A calculated variable is not written. If it is given, it must be the calculated value. The fields in its calculation are not computed from it.
+- A calculated variable is not written. If it is given, it must be the calculated value. Integer, bit and enum fields in its calculation that are left out are [computed](spec.md#411-calculated-variables) from it, or from the size of the data that uses it:
+
+  ```python
+  schema = binscheme_parser.loads('''
+      scheme Frame {
+          uint8_be len;
+          if (len == 254) { uint16_be len16; }
+          let length = len < 254 ? len : len16;
+          array<uint8_be, $length> payload;
+      }
+  ''')
+  data = schema.codec('Frame').encode({'payload': bytes(300)})
+  data[:3]  # b'\xfe\x01,': len is 254 and len16 is 300
+  ```
 - Other fields take their default value. Integers and bit fields without one are `0`; for other types a missing value is an error.
 
 Names that the scheme does not have, and fields of branches that do not apply, are errors.

@@ -353,7 +353,7 @@ When writing:
 *   If several fields refer to the same size field, they must lead to the same value.
 *   A size that does not fit in the referenced field's type is an error.
 *   Nothing is computed from a size that uses `remaining()` or `end()`, and elements of an array are not computed.
-*   Nothing is computed through a calculated variable: a size that uses one does not tell the fields that the variable is calculated from.
+*   A calculated variable in a size is computed like a field, if it is not given and fields in its calculation are missing. Then these fields are computed from it; see 4.11.
 *   A size is not computed from a `sized` field if the size itself decides, in a condition, whether that field is there.
 
 A size field's default value does not count as a given value: it is only used if the value cannot be computed.
@@ -660,7 +660,21 @@ The expression is written like a condition: names have no `$`, and all operators
 
 **When reading,** the value of the scheme has the calculated variable at its place among the fields.
 
-**When writing,** the value is calculated from the fields and is not written. It may be omitted. If it is given and differs from the calculated one, it is an error. The fields in the calculation are not computed from it, so they must be given if nothing else computes them. If calculated variables of nested schemes decide, over several levels, which sizes there are, an implementation may also need values for these sizes.
+**When writing,** the value is calculated from the fields and is not written. It may be omitted. If it is given and differs from the calculated one, it is an error. If calculated variables of nested schemes decide, over several levels, which sizes there are, an implementation may also need values for these sizes.
+
+**Computing the fields in a calculation:** When writing, fields that a calculated variable is calculated from can be left out if the value of the variable is known: because it is given, or because it is computed from the size of the data (see 4.3.4). They are computed so that the calculation gives this value. With the scheme above, `length = 300` or a `payload` of 300 bytes is enough to write `len = 126` and `len16 = 300`.
+
+*   The conditions in the calculation, and those of the conditional blocks with its fields, are part of the computation. They decide together which fields are there.
+*   Fields that are given keep their values. With `len = 127`, the 300 is written to `len64`.
+*   If several solutions are possible, it is one that has a place for every given field in the calculation. Of these, it is the one where the missing fields of the calculation take the fewest bits. A variable of another scheme counts as 8 bits. Of several such solutions, it is the one whose choices come first in the calculation. Within it, each field has the value closest to 0, and the positive one of two.
+*   If several variables are calculated from the same missing field, their known values are used together. In `let number = tag >> 3; let wire_type = tag & 7;`, `number = 2` and `wire_type = 1` give `tag = 17`. Bits that no variable tells are `0`.
+*   An enum field gets the value of one of its members.
+*   A default value does not count as given, but it is kept if there is a solution with it. If there is none with all default values, those of the last fields are given up first.
+*   If a scheme field is missing, and a calculated variable in it is known from the size of the data, the field is written as if it was given without any values.
+
+An operation can be undone if all but one of its operands are known and it is one that a size can undo (see 4.3.4), or `&`, `|`, `^` or a `%` by a power of two with a number. Two unknown operands of `|`, `^` or `+` can be told apart if they use different bits, as in `high << 8 | low`. If no solution is found this way, the missing fields are treated as if the variable was not known, which usually leads to an error, because the result differs from the known value.
+
+Parameters, elements of arrays and the text in `number()` are not computed.
 
 **Numbers in text:** `number(FIELD)` is the number that the text of a string field stands for. `number(FIELD, BASE)` reads it with a base from 2 to 36 instead of 10. It can only be used in calculated variables.
 

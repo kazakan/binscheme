@@ -40,15 +40,6 @@ impl VarintType {
     }
 }
 
-impl Operator {
-    pub fn is_condition(self) -> bool {
-        matches!(
-            self,
-            Self::Or | Self::And | Self::Eq | Self::Ne | Self::Lt | Self::Le | Self::Gt | Self::Ge
-        )
-    }
-}
-
 #[kani::proof_for_contract(IntegerType::min)]
 fn integer_min() {
     kani::any::<IntegerType>().min();

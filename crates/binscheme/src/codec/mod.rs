@@ -9,6 +9,7 @@
 mod decode;
 mod encode;
 mod partial;
+mod parts;
 mod plan;
 mod value;
 mod variable;

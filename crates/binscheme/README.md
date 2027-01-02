@@ -96,6 +96,7 @@ Text in fields that are not read is not checked. `decode_columns()` has `None` w
 `encode()` takes the fields in any order. These can be left out:
 
 - A size field is computed from the data that refers to it. If it is given, it must match the data.
+- Fields in the calculation of a [calculated variable](https://github.com/kazakan/binscheme/blob/main/docs/spec.md#411-calculated-variables) are computed from it, or from the data whose size it is.
 - A constant has its value. If it is given, it must be that value.
 - A calculated variable is calculated from the fields and not written. If it is given, it must be the calculated value.
 - Other fields take their default value. Integers and bit fields without one are `0`; for other types a missing value is an error.

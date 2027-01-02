@@ -2177,9 +2177,12 @@ fn a_variable_takes_no_bytes() {
     );
     wrong[6].1 = text("300");
     error(codec.encode(&wrong), "length", "expected an integer");
-    // The parts are not computed from the data.
+    // The other tests for missing parts are in `parts.rs`.
     let parts = without(&long, &["length", "len", "len16"]);
-    error(codec.encode(&parts), "payload", "has 300 elements");
+    assert_eq!(
+        codec.encode(&parts).unwrap(),
+        data(&[0x82, 126, 1, 44], 300)
+    );
 }
 
 #[test]
@@ -2487,7 +2490,7 @@ fn random_input_with_variables() {
     let mut random = random_numbers();
     for source in sources {
         let codec = codec(source, "S");
-        let mut read = 0;
+        let (mut read, mut solved) = (0, 0);
         for _ in 0..30_000 {
             let bytes: Vec<_> = (0..random() % 24)
                 .map(|_| [0, 1, 2, 3, 0x80, b'0', b'1', 0x40][(random() % 8) as usize])
@@ -2509,7 +2512,20 @@ fn random_input_with_variables() {
             assert_eq!(codec.decode(&written).unwrap(), value);
             let value = without(&value, &variables);
             assert_eq!(codec.encode(&value).unwrap(), written, "{value:?}");
+            // The variables tell these again, but not always the same.
+            let value = codec.decode(&written).unwrap();
+            let less = without(
+                &value,
+                [&["long", "low"], &["high", "low"], &["k", "l"]][read % 3],
+            );
+            if let Ok(shorter) = codec.encode(&less) {
+                let again = codec.decode(&shorter).unwrap();
+                let names = ["long", "high", "low", "k", "l"];
+                assert_eq!(without(&again, &names), without(&value, &names), "{less:?}");
+                solved += 1;
+            }
         }
         assert!(read > 1000, "only {read} inputs were valid");
+        assert!(solved > 1000, "only {solved} of {read} could be computed");
     }
 }
