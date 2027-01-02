@@ -304,17 +304,14 @@ fn bit_operators() {
     assert_eq!(condition("a & 1 << 2 + b"), "(a & (1 << (2 + b)))");
     assert_eq!(condition("a >> 1 << b"), "((a >> 1) << b)");
     assert_eq!(condition("a & 1 && b | 2"), "((a & 1) && (b | 2))");
-    // Like in C, and without a trap.
     assert_eq!(condition("a << 1 > b >> 1"), "((a << 1) > (b >> 1))");
-    assert_eq!(condition("(a & 3) == (b | 1)"), "((a & 3) == (b | 1))");
+    // Unlike in C, comparisons come last.
+    assert_eq!(condition("a & 4 == 4"), "((a & 4) == 4)");
+    assert_eq!(condition("4 != a & 4"), "(4 != (a & 4))");
+    assert_eq!(condition("a | 1 < b ^ 2"), "((a | 1) < (b ^ 2))");
     assert_eq!(condition("a & (b == 1)"), "(a & (b == 1))");
 
     let with = |condition: &str| format!("scheme A {{ uint8_be a;\nif ({condition}) {{ A b; }} }}");
-    let message = "`&` next to `==` needs parentheses";
-    syntax(&with("a & 4 == 4"), 2, 11, message);
-    syntax(&with("4 == a & 4"), 2, 7, message);
-    syntax(&with("a == 1 ^ 2 != 3"), 2, 7, "`^` next to `==`");
-    syntax(&with("a < 1 | 2"), 2, 7, "`|` next to `<`");
     syntax(&with("~a"), 2, 5, "unexpected character `~`");
     syntax(&with("a & & a"), 2, 9, "expected a field");
 

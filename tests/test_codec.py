@@ -402,7 +402,7 @@ def test_variable_length_integers_and_bit_operators():
         enum Kind : uint8_leb128 { NUMBER = 0, TEXT = 2 }
         scheme Message {
             uint32_leb128 tag;
-            if ((tag & 7) == Kind.TEXT) {
+            if (tag & 7 == Kind.TEXT) {
                 uint32_leb128 length;
                 string_utf8<$length> text;
             } else {

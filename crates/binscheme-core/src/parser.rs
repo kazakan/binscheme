@@ -316,7 +316,7 @@ impl Parser {
     }
 
     fn condition(&mut self) -> Result<Expr> {
-        let condition = self.expression(1, Names::Plain, &mut 0)?.0;
+        let condition = self.expression(1, Names::Plain, &mut 0)?;
         if matches!(condition, Expr::Binary(..)) {
             return Ok(condition);
         }
@@ -327,19 +327,17 @@ impl Parser {
 
     /// Reads a size, an offset or an argument.
     fn calculation(&mut self) -> Result<Expr> {
-        Ok(self.expression(CALCULATION, Names::Dollar, &mut 0)?.0)
+        self.expression(CALCULATION, Names::Dollar, &mut 0)
     }
 
-    /// Also returns the operator that is applied last, unless it is in parentheses.
     /// `operators` counts the operators of the whole expression.
     fn expression(
         &mut self,
         min_precedence: u8,
         names: Names,
         operators: &mut usize,
-    ) -> Result<(Expr, Option<Operator>)> {
+    ) -> Result<Expr> {
         let mut left = self.operand(names, operators)?;
-        let mut last = None;
         while let Token::Symbol(symbol) = *self.peek() {
             let Some((op, precedence)) = operator(symbol) else {
                 break;
@@ -354,20 +352,11 @@ impl Parser {
                     format!("more than {MAX_OPERATORS} operators in one expression"),
                 ));
             }
-            let pos = self.pos();
             self.bump();
-            let (right, last_in_right) = self.expression(precedence + 1, names, operators)?;
-            if COMPARISONS.contains(&precedence) {
-                let mut sides = [last, last_in_right].into_iter().flatten();
-                if let Some(inner) = sides.find(|op| is_bitwise(*op)) {
-                    let message = format!("`{inner}` next to `{op}` needs parentheses");
-                    return Err(Error::syntax(pos, message));
-                }
-            }
+            let right = self.expression(precedence + 1, names, operators)?;
             left = Expr::Binary(Box::new(left), op, Box::new(right));
-            last = Some(op);
         }
-        Ok((left, last))
+        Ok(left)
     }
 
     fn operand(&mut self, names: Names, operators: &mut usize) -> Result<Expr> {
@@ -376,7 +365,7 @@ impl Parser {
                 Names::Plain => 1,
                 Names::Dollar => CALCULATION,
             };
-            let (inner, _) = self.nested(|p| p.expression(lowest, names, operators))?;
+            let inner = self.nested(|p| p.expression(lowest, names, operators))?;
             self.expect(")")?;
             return Ok(inner);
         }
@@ -578,16 +567,9 @@ enum Names {
     Dollar,
 }
 
-/// The precedences of the operators that compare.
-const COMPARISONS: std::ops::RangeInclusive<u8> = 3..=4;
-/// The lowest precedence of the operators that calculate.
+/// The lowest precedence of the operators that calculate. Those below compare. Unlike in
+/// C, `&`, `^` and `|` calculate before anything is compared.
 const CALCULATION: u8 = 5;
-
-/// C puts these below the comparisons, other languages above them. So a schema has to
-/// use parentheses.
-fn is_bitwise(op: Operator) -> bool {
-    matches!(op, Operator::BitOr | Operator::BitXor | Operator::BitAnd)
-}
 
 /// An operator and its precedence; a higher number binds tighter.
 fn operator(symbol: &str) -> Option<(Operator, u8)> {

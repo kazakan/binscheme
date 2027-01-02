@@ -994,7 +994,7 @@ fn bit_operators() {
     };
     assert_eq!(holds("a & 0x80", 0x7f, 0), Ok(false));
     // A negative number has endless ones in front.
-    assert_eq!(holds("(a & 0xFF0) == 0xFF0", -1, 0), Ok(true));
+    assert_eq!(holds("a & 0xFF0 == 0xFF0", -1, 0), Ok(true));
     assert_eq!(holds("(a | b) == -1", -2, 1), Ok(true));
     assert_eq!(holds("(a ^ b) == -4", 1, -3), Ok(true));
     // `>>` rounds down, `/` rounds towards zero.
