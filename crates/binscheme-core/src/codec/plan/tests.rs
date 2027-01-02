@@ -89,6 +89,12 @@ fn fold_agrees_with_evaluating_later() {
             expressions.extend(inner.iter().map(|e| binary(leaf, op, e)));
         }
     }
+    for condition in &leaves {
+        let choice = |e: &Expr| Box::new([condition.clone(), e.clone(), leaves[0].clone()]);
+        expressions.extend(inner.iter().map(|e| Expr::Choice(choice(e))));
+        let other = |e: &Expr| Box::new([e.clone(), condition.clone(), leaves[1].clone()]);
+        expressions.extend(inner.iter().map(|e| Expr::Choice(other(e))));
+    }
     struct At(i128);
     impl Extent for At {
         fn remaining(&self) -> i128 {

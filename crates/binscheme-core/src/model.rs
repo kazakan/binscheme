@@ -109,7 +109,15 @@ impl Body {
     pub fn fields(&self) -> impl Iterator<Item = &Field> {
         self.items.iter().filter_map(|item| match item {
             Item::Field(field) => Some(field),
-            Item::Conditional(_) | Item::Endian(_) => None,
+            Item::Variable(_) | Item::Conditional(_) | Item::Endian(_) => None,
+        })
+    }
+
+    /// The calculated variables directly in this body.
+    pub fn variables(&self) -> impl Iterator<Item = &Variable> {
+        self.items.iter().filter_map(|item| match item {
+            Item::Variable(variable) => Some(variable),
+            Item::Field(_) | Item::Conditional(_) | Item::Endian(_) => None,
         })
     }
 
@@ -122,6 +130,7 @@ impl Body {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     Field(Field),
+    Variable(Variable),
     Conditional(Conditional),
     /// Sets the byte order of the types with [`Endian::Dynamic`] after it.
     Endian(Endian),
@@ -139,6 +148,25 @@ pub struct Field {
     pub offset: Option<Operand>,
 }
 
+/// A name for the result of a calculation. It is not in the data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Variable {
+    pub name: String,
+    pub value: Operand,
+}
+
+impl Variable {
+    /// The values that a variable can have: those of all integer fields.
+    pub const MIN: i128 = i64::MIN as i128;
+    pub const MAX: i128 = u64::MAX as i128;
+
+    /// Whether the name says that this is only a step in a calculation, which is not part
+    /// of the value of the scheme.
+    pub fn is_hidden(&self) -> bool {
+        self.name.starts_with('_')
+    }
+}
+
 /// A whole `if` / `else if` / `else` chain.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Conditional {
@@ -152,7 +180,7 @@ pub struct ConditionalBlock {
     pub body: Body,
 }
 
-/// A binary operation in a condition, a size, an offset or an argument.
+/// A binary operation in a condition, a variable, a size, an offset or an argument.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expression {
     pub left: Operand,
@@ -166,8 +194,26 @@ pub enum Operand {
     Field(FieldReference),
     Element(Box<ElementReference>),
     Function(Function),
+    Number(TextNumber),
+    Choice(Box<Choice>),
     EnumMember(EnumMemberReference),
     Integer(i128),
+}
+
+/// `condition ? then : otherwise`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    pub condition: Operand,
+    pub then: Operand,
+    pub otherwise: Operand,
+}
+
+/// `number(text, base)`: the number that the text of a string field stands for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextNumber {
+    pub text: FieldReference,
+    /// 2 to 36.
+    pub base: u32,
 }
 
 /// A value that depends on the place in the data.

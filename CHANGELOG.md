@@ -47,6 +47,14 @@ data, from Python and from Rust.
 - Spec: `$sizes[0]` and `$entries[$i].size` refer to an element of an array. With
   `index()`, each element of an array can use an element of another one:
   `array<Part($sizes[index()]), $count>`.
+- Spec: calculated variables, such as `let length = len == 126 ? len16 : len;`. They take
+  no bytes, and what comes after them can use them like a field. They are in the result of
+  reading, unless their name starts with `_`. When writing, a given value must be the
+  calculated one.
+- Spec: `a ? b : c` in conditions and calculated variables.
+- Spec: `number(size_text, 8)` is the number that a text stands for, as in TAR files.
+- The Python model has calculated variables apart from the fields of the data, as
+  `Variable` in `body`, `variables` and `iter_variables()`. `Choice` stands for `? :`.
 - The Python model describes the new syntax with `VarintType`, `SizedType`, `Rest`,
   `Until`, `UntilZero`, `ElementReference`, `FunctionCall`, `EndianStatement`,
   `Field.constant`, `Field.offset`, `Scheme.parameters` and `SchemeType.arguments`.
@@ -56,6 +64,7 @@ data, from Python and from Rust.
 - The license is Apache-2.0 instead of MIT. Version 0.1.0 and earlier stay under MIT.
 - Spec: a scheme or enum of your own that has the same name as one of the new types above,
   such as `scheme bit13 { ... }`, no longer loads. Give it another name.
+- Spec: an enum can no longer have the name `let`.
 - Spec: bit fields that follow each other may cross byte boundaries, as elements of
   bit arrays already did. A schema such as `bit5 a; bit4 b;` used to be rejected.
 - `encode()` writes arrays of integers and floats about twice as fast.

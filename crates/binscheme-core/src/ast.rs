@@ -42,6 +42,7 @@ pub struct Scheme {
 #[derive(Debug)]
 pub enum Item {
     Field(Field),
+    Variable(Variable),
     Conditional(Vec<Branch>),
     /// `endian = be;` or `endian = le;`.
     Endian(Endian),
@@ -55,6 +56,13 @@ pub struct Field {
     pub constant: bool,
     /// The offset in `at (offset)`.
     pub offset: Option<Expr>,
+}
+
+/// `let name = value;`.
+#[derive(Debug)]
+pub struct Variable {
+    pub name: Name,
+    pub value: Expr,
 }
 
 #[derive(Debug)]
@@ -104,6 +112,10 @@ pub enum Expr {
     Path(Path),
     Element(Box<Element>),
     Function(Function, Pos),
+    /// `number(text, base)`. The position is that of the function.
+    Number(Path, u32, Pos),
+    /// `condition ? then : otherwise`.
+    Choice(Box<[Expr; 3]>),
     Integer(i128),
 }
 

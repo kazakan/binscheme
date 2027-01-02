@@ -4,6 +4,7 @@ use super::plan::{
     each_field, sets_endian, Arrays, Branch, EnumId, Expr, FieldPlan, Kept, List, NameId, Node,
     Program, SchemePlan, Scope, SizePlan, SlotPlan, TypePlan,
 };
+use super::variable::{self, ABSENT};
 use super::{in_element, in_field, varint, Codec, CodecError, Failure, Limits, StackGuard};
 use crate::model::{BaseType, Encoding, Endian, IntegerType, Operator, Value, VarintType};
 
@@ -86,6 +87,7 @@ pub fn run<S: Source>(codec: &Codec, value: &S::Value, source: &S) -> Result<Vec
         checks: Vec::new(),
         origin: Expr::Constant(0),
         open: false,
+        trying: false,
     };
     encoder.region(|encoder| encoder.scheme(codec.root, value, &[], 0, 1))
 }
@@ -102,6 +104,10 @@ enum State {
     Computed,
     /// Several fields lead to different values.
     Conflict,
+    /// A calculated variable whose calculation is not known yet.
+    Pending,
+    /// In a branch that does not apply.
+    Absent,
 }
 
 /// Something that is written at an offset.
@@ -229,6 +235,8 @@ struct Encoder<'a, S> {
     origin: Expr,
     /// Whether something in `output` reaches to the end of the region.
     open: bool,
+    /// Whether this only finds out variables. See [`Encoder::try_out`].
+    trying: bool,
 }
 
 /// The state of [`Encoder::settle`].
@@ -246,6 +254,8 @@ struct Pass {
     uncertain: bool,
     /// Whether the byte order at this point depends on a condition that is not known.
     uncertain_endian: bool,
+    /// Slots that variables refer to, in branches of which it is not known whether they apply.
+    unsure: Vec<usize>,
 }
 
 fn fail<T, E: Failure>(message: impl Into<String>) -> Result<T, E> {
@@ -276,7 +286,7 @@ impl<'a, S: Source> Encoder<'a, S> {
         self.states.resize(base + plan.slots, State::Unknown);
         for &(slot, from) in known {
             let state = self.states[outer + from];
-            if state != State::Missing {
+            if !matches!(state, State::Missing | State::Pending | State::Absent) {
                 self.set(base + slot, state, self.slots[outer + from]);
             }
         }
@@ -336,6 +346,8 @@ impl<'a, S: Source> Encoder<'a, S> {
             };
             if let Some(given) = given {
                 self.set(base + slot, State::Given, given);
+            } else if description.calculated {
+                self.states[base + slot] = State::Pending;
             } else if !description.in_size {
                 self.set_default(base + slot, description);
             }
@@ -379,6 +391,11 @@ impl<'a, S: Source> Encoder<'a, S> {
         self.slots[slot] = value;
     }
 
+    /// Whether sizes and conditions can use the value of a slot.
+    fn is_known(&self, slot: usize) -> bool {
+        !matches!(self.states[slot], State::Unknown | State::Pending)
+    }
+
     fn set_default(&mut self, slot: usize, plan: &SlotPlan) {
         match plan.default {
             Some(value) => self.set(slot, State::Given, value),
@@ -392,6 +409,10 @@ impl<'a, S: Source> Encoder<'a, S> {
         let Some(value) = self.follow(&slot.path, scheme)? else {
             return Ok(None);
         };
+        if let Some(base) = slot.number {
+            let text = self.source.string(&value).ok();
+            return Ok(text.map(|text| variable::text_slot(&text, base)));
+        }
         Ok(self.number_in(&value, slot.enumeration).ok())
     }
 
@@ -484,18 +505,30 @@ impl<'a, S: Source> Encoder<'a, S> {
     ) -> Result<(), S::Error> {
         for node in body {
             match node {
-                Node::Field(field) if field.dynamic => {
+                Node::Field(field) if field.dynamic || field.has_variables => {
                     let given = self.source.field(value, field.name)?;
-                    self.look_at_field(field, given, base, depth, pass)
-                        .map_err(|e| in_field(e, &self.program.names()[field.name]))?;
+                    if field.has_variables {
+                        self.look_at_variables(field, given.as_ref(), base, depth, pass);
+                    }
+                    if field.dynamic {
+                        self.look_at_field(field, given, base, depth, pass)
+                            .map_err(|e| in_field(e, &self.program.names()[field.name]))?;
+                    }
                 }
-                Node::Field(_) => {}
+                Node::Field(field) | Node::Hidden(field) => {
+                    if let (TypePlan::Variable(e), Some(slot)) = (&field.ty, field.slot) {
+                        self.look_at_variable(e, slot, base, pass);
+                    }
+                }
                 Node::Endian(endian) => {
                     self.endian = Some(*endian);
                     pass.uncertain_endian = pass.uncertain;
                 }
                 Node::Conditional(branches) => match self.known_branch(branches, value, base) {
-                    Some(body) => self.look_ahead(body, value, base, depth, pass)?,
+                    Some(body) => {
+                        self.leave_out(branches, body, base);
+                        self.look_ahead(body, value, base, depth, pass)?;
+                    }
                     None => {
                         pass.waiting = true;
                         let before = std::mem::replace(&mut pass.uncertain, true);
@@ -507,6 +540,8 @@ impl<'a, S: Source> Encoder<'a, S> {
                         for branch in looked_at {
                             self.look_ahead(&branch.body, value, base, depth, pass)?;
                         }
+                        let unsure = branches.iter().flat_map(|b| &b.optional);
+                        pass.unsure.extend(unsure.map(|slot| base + slot));
                         pass.uncertain = before;
                         pass.uncertain_endian |= branches.iter().any(|b| sets_endian(&b.body));
                     }
@@ -514,6 +549,122 @@ impl<'a, S: Source> Encoder<'a, S> {
             }
         }
         Ok(())
+    }
+
+    /// Notes that the fields in the branches other than `body` are not there.
+    #[inline]
+    fn leave_out(&mut self, branches: &[Branch], body: &[Node], base: usize) {
+        for branch in branches {
+            if !branch.optional.is_empty() && !std::ptr::eq(&*branch.body, body) {
+                for slot in &branch.optional {
+                    self.set(base + slot, State::Absent, ABSENT);
+                }
+            }
+        }
+    }
+
+    /// Calculates a variable, if everything that it refers to is known.
+    fn look_at_variable(&mut self, e: &Expr, slot: usize, base: usize, pass: &mut Pass) {
+        let mut known = true;
+        e.each_slot(&mut |s| {
+            let s = base + s;
+            if self.states[s] == State::Unknown {
+                pass.undecided.push(s);
+            }
+            known &= self.is_known(s) && !pass.unsure.contains(&s);
+        });
+        let before = self.is_known(base + slot);
+        if !known {
+            pass.waiting |= !before;
+            return;
+        }
+        // Writing reports problems with the calculation.
+        if let Ok(value) = e.evaluate(&self.scope(base)) {
+            self.set_variable(e, slot, value, base);
+            pass.progress |= !before;
+        }
+    }
+
+    fn set_variable(&mut self, e: &Expr, slot: usize, value: i128, base: usize) {
+        let mut missing = false;
+        e.each_slot(&mut |s| missing |= self.states[base + s] == State::Missing);
+        let state = if missing {
+            State::Missing
+        } else {
+            State::Given
+        };
+        self.set(base + slot, state, value);
+    }
+
+    /// Finds out the variables in a scheme or an array that expressions refer to.
+    #[cold]
+    fn look_at_variables(
+        &mut self,
+        field: &'a FieldPlan,
+        given: Option<&S::Value>,
+        base: usize,
+        depth: usize,
+        pass: &mut Pass,
+    ) {
+        let (Some(value), Some(kept)) = (given, &field.kept) else {
+            return;
+        };
+        let states = kept.slots().map(|slot| self.states[base + slot]);
+        let (mut pending, mut known) = (false, !pass.uncertain && !pass.uncertain_endian);
+        for state in states {
+            pending |= state == State::Pending;
+            known &= state != State::Unknown;
+        }
+        if !pending {
+            return;
+        }
+        let ty = field.ty.unwrap_sized();
+        ty.each_slot(&mut |slot| known &= self.is_known(base + slot));
+        // Without the limit to one level, every level would double the work.
+        if known && !self.trying && self.try_out(field, ty, kept, value, base, depth).is_ok() {
+            pass.progress = true;
+        } else {
+            pass.waiting = true;
+        }
+    }
+
+    /// Writes a field only to find out its variables. If this fails, writing it at its place
+    /// reports the problem, or the values that were missing are known then.
+    fn try_out(
+        &mut self,
+        field: &'a FieldPlan,
+        ty: &'a TypePlan,
+        kept: &Kept,
+        value: &S::Value,
+        base: usize,
+        depth: usize,
+    ) -> Result<(), S::Error> {
+        let slots = kept.slots().map(|slot| base + slot);
+        let before = slots.map(|slot| (slot, self.states[slot], self.slots[slot]));
+        let before: Vec<_> = before.collect();
+        let output = std::mem::take(&mut self.output);
+        let placed = std::mem::take(&mut self.placed);
+        let used_bits = std::mem::take(&mut self.used_bits);
+        let checks = std::mem::take(&mut self.checks);
+        let (open, endian, index) = (self.open, self.endian, self.arrays.index);
+        let (inner, regions) = (self.slots.len(), self.regions.len());
+        self.trying = true;
+        let result = self.exporting(field, ty, value, base, depth);
+        self.trying = false;
+        self.regions.truncate(regions);
+        self.remove_slots(inner);
+        (self.open, self.endian, self.arrays.index) = (open, endian, index);
+        self.checks = checks;
+        self.used_bits = used_bits;
+        self.placed = placed;
+        self.output = output;
+        for (slot, state, value) in before {
+            // Only the variables are new.
+            if result.is_err() || state != State::Pending {
+                self.set(slot, state, value);
+            }
+        }
+        result
     }
 
     /// The branch that applies, if the values in the conditions are known.
@@ -526,7 +677,7 @@ impl<'a, S: Source> Encoder<'a, S> {
         for branch in branches {
             if let Some(condition) = &branch.condition {
                 let mut known = true;
-                condition.each_slot(&mut |s| known &= self.states[base + s] != State::Unknown);
+                condition.each_slot(&mut |s| known &= self.is_known(base + s));
                 if !known {
                     return None;
                 }
@@ -589,7 +740,9 @@ impl<'a, S: Source> Encoder<'a, S> {
             let extra = given.iter().filter(|name| !names.contains(name));
             // Fields in conditional blocks may be absent.
             let missing = body.iter().filter(|node| match node {
-                Node::Field(field) => !given.contains(&field.name),
+                Node::Field(field) => {
+                    !given.contains(&field.name) && !matches!(field.ty, TypePlan::Variable(_))
+                }
                 _ => false,
             });
             (extra.count(), missing.count())
@@ -639,7 +792,7 @@ impl<'a, S: Source> Encoder<'a, S> {
             Some((.., bytes)) => bytes.len(),
             None => {
                 let mut known = !pass.uncertain_endian;
-                inner.each_slot(&mut |s| known &= self.states[base + s] != State::Unknown);
+                inner.each_slot(&mut |s| known &= self.is_known(base + s));
                 if !known {
                     pass.waiting = true;
                     return Ok(());
@@ -712,11 +865,17 @@ impl<'a, S: Source> Encoder<'a, S> {
         }
         let mut unknown = Vec::new();
         let mut computed = Vec::new();
+        let mut pending = false;
         size.each_slot(&mut |slot| match self.states[base + slot] {
             State::Unknown => unknown.push(slot),
             State::Computed => computed.push(slot),
+            State::Pending => pending = true,
             _ => {}
         });
+        if pending {
+            pass.waiting = true;
+            return;
+        }
         let actual = actual as i128;
         match unknown[..] {
             [] => {
@@ -950,7 +1109,7 @@ impl<'a, S: Source> Encoder<'a, S> {
     }
 
     /// Writes a value and keeps what expressions need from it: the slots that the field
-    /// exports, or lists of the values in an array.
+    /// exports, lists of the values in an array, or the number in a text.
     fn exporting(
         &mut self,
         field: &FieldPlan,
@@ -967,7 +1126,12 @@ impl<'a, S: Source> Encoder<'a, S> {
             TypePlan::Array { element, size } => {
                 return self.collecting(kept, element, size, value, base, depth);
             }
-            _ => unreachable!("only schemes and arrays have parts"),
+            TypePlan::String { encoding, size } => {
+                let text = self.source.string(value)?;
+                self.keep_numbers(kept, &text, base);
+                return self.string(&text, *encoding, size, base);
+            }
+            _ => unreachable!("only schemes, arrays and strings have parts"),
         };
         let inner = self.slots.len();
         self.push_arguments(arguments, base)?;
@@ -977,6 +1141,12 @@ impl<'a, S: Source> Encoder<'a, S> {
         }
         self.remove_slots(inner);
         Ok(())
+    }
+
+    fn keep_numbers(&mut self, kept: &Kept, text: &str, base: usize) {
+        for &(number, slot) in &kept.numbers {
+            self.set(base + slot, State::Given, variable::text_slot(text, number));
+        }
     }
 
     /// Writes an array and keeps lists of its values.
@@ -1034,7 +1204,7 @@ impl<'a, S: Source> Encoder<'a, S> {
         for node in body {
             match node {
                 Node::Field(field) => names.push(&self.program.names()[field.name]),
-                Node::Endian(_) => {}
+                Node::Hidden(_) | Node::Endian(_) => {}
                 Node::Conditional(branches) => {
                     // The conditions were evaluated before, so this does not fail.
                     let body = match self.active(branches, base) {
@@ -1086,6 +1256,10 @@ impl<'a, S: Source> Encoder<'a, S> {
                     .map_err(|e| in_field(e, &self.program.names()[field.name]))?;
                     self.locate(checks, Step::Field(field.name));
                 }
+                Node::Hidden(field) => {
+                    self.variable(field, None, base)
+                        .map_err(|e| in_field(e, &self.program.names()[field.name]))?;
+                }
                 Node::Endian(endian) => self.endian = Some(*endian),
                 Node::Conditional(branches) => {
                     let body = match self.active(branches, base)? {
@@ -1096,6 +1270,7 @@ impl<'a, S: Source> Encoder<'a, S> {
                             body
                         }
                     };
+                    self.leave_out(branches, body, base);
                     self.body(body, value, base, depth, used)?;
                 }
             }
@@ -1142,13 +1317,17 @@ impl<'a, S: Source> Encoder<'a, S> {
             {
                 return self.exporting(field, ty, value, base, depth);
             }
+            (TypePlan::Variable(_), _) => return self.variable(field, given.as_ref(), base),
             (ty @ TypePlan::String { .. }, Some(value)) if field.constant => {
                 if let Some(Value::String(expected)) = &field.default {
                     if self.source.string(value)? != expected.as_str() {
                         return fail(format!("must be {expected:?}"));
                     }
                 }
-                return self.value(ty, value, base, depth);
+                return self.exporting(field, ty, value, base, depth);
+            }
+            (ty @ TypePlan::String { .. }, Some(value)) if field.kept.is_some() => {
+                return self.exporting(field, ty, value, base, depth);
             }
             (ty, Some(value)) => return self.value(ty, value, base, depth),
             (ty, None) => {
@@ -1157,6 +1336,9 @@ impl<'a, S: Source> Encoder<'a, S> {
                         self.float(*value, *bits, *endian)
                     }
                     (TypePlan::String { encoding, size }, Some(Value::String(text))) => {
+                        if let Some(kept) = &field.kept {
+                            self.keep_numbers(kept, text, base);
+                        }
                         self.string(text, *encoding, size, base)
                     }
                     _ => fail("a value is missing"),
@@ -1181,6 +1363,34 @@ impl<'a, S: Source> Encoder<'a, S> {
         Ok(())
     }
 
+    /// Calculates a variable, and compares it with the value that the caller gives.
+    #[cold]
+    fn variable(
+        &mut self,
+        field: &FieldPlan,
+        given: Option<&S::Value>,
+        base: usize,
+    ) -> Result<(), S::Error> {
+        let TypePlan::Variable(e) = &field.ty else {
+            unreachable!("only variables are calculated");
+        };
+        let value = match e.evaluate(&self.scope(base)) {
+            Ok(value) if variable::fits(value) => value,
+            Ok(value) => return fail(variable::out_of_range(value)),
+            Err(problem) => return fail(format!("cannot be calculated: {problem}")),
+        };
+        if let Some(given) = given {
+            let given = self.source.integer(given)?;
+            if given != value {
+                return fail(format!("is calculated as {value}, but {given} is given"));
+            }
+        }
+        if let Some(slot) = field.slot {
+            self.set_variable(e, slot, value, base);
+        }
+        Ok(())
+    }
+
     fn omitted_integer(&self, field: &FieldPlan, base: usize) -> Result<i128, S::Error> {
         if let Some(slot) = field.slot {
             match self.states[base + slot] {
@@ -1188,7 +1398,7 @@ impl<'a, S: Source> Encoder<'a, S> {
                 State::Conflict => {
                     return fail("the fields that use this size have different sizes");
                 }
-                State::Unknown | State::Missing => {}
+                State::Unknown | State::Missing | State::Pending | State::Absent => {}
             }
         }
         Ok(field.default_integer.unwrap_or(0))
@@ -1224,7 +1434,9 @@ impl<'a, S: Source> Encoder<'a, S> {
                 let text = self.source.string(value)?;
                 self.string(&text, *encoding, size, base)
             }
-            TypePlan::Sized { .. } => unreachable!("only fields are regions"),
+            TypePlan::Sized { .. } | TypePlan::Variable(_) => {
+                unreachable!("only fields are regions or variables")
+            }
         }
     }
 
@@ -1649,7 +1861,7 @@ fn names_in(body: &[Node]) -> Vec<NameId> {
 fn contains(body: &[Node], name: &str, names: &[String]) -> bool {
     body.iter().any(|node| match node {
         Node::Field(field) => names[field.name] == name,
-        Node::Endian(_) => false,
+        Node::Hidden(_) | Node::Endian(_) => false,
         Node::Conditional(branches) => branches.iter().any(|b| contains(&b.body, name, names)),
     })
 }

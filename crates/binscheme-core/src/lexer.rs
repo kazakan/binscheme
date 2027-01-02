@@ -27,9 +27,9 @@ impl Token {
 }
 
 /// Longer symbols come before their prefixes.
-const SYMBOLS: [&str; 31] = [
+const SYMBOLS: [&str; 32] = [
     "...", "==", "!=", ">=", "<=", "&&", "||", "<<", ">>", "{", "}", "(", ")", "[", "]", "<", ">",
-    ",", ";", ":", "=", ".", "$", "+", "-", "*", "/", "%", "&", "^", "|",
+    ",", ";", ":", "=", ".", "$", "+", "-", "*", "/", "%", "&", "^", "|", "?",
 ];
 
 pub fn tokenize(source: &str) -> Result<Vec<(Token, Pos)>> {

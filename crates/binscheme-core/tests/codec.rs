@@ -2010,3 +2010,407 @@ fn only_what_is_written_reaches_to_the_end() {
     let value = fields([("a", int(1)), ("b", int(7)), ("c", ints(&[]))]);
     error(codec.encode(&value), "", "2 bytes at offsets follow");
 }
+
+/// The value without its calculated variables, also in nested schemes.
+fn without(value: &[(String, Value)], variables: &[&str]) -> Fields {
+    fn inner(value: &Value, variables: &[&str]) -> Value {
+        match value {
+            Value::Scheme(fields) => Value::Scheme(without(fields, variables)),
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|item| inner(item, variables)).collect())
+            }
+            other => other.clone(),
+        }
+    }
+    let fields = value.iter();
+    let fields = fields.filter(|(name, _)| !variables.contains(&name.as_str()));
+    fields
+        .map(|(name, value)| (name.clone(), inner(value, variables)))
+        .collect()
+}
+
+const WEB_SOCKET: &str = "scheme S { bit1 fin; bit3 rsv; bit4 opcode; bit1 mask; bit7 len;
+    if (len == 126) { uint16_be len16; } if (len == 127) { uint64_be len64; }
+    let length = len < 126 ? len : len == 126 ? len16 : len64;
+    if (mask) { uint32_be key; } array<uint8_be, $length> payload; }";
+
+#[test]
+fn a_variable_takes_no_bytes() {
+    let codec = codec(WEB_SOCKET, "S");
+    let frame = |len: i128, extra: Option<(&str, i128)>, size: usize| {
+        let mut value = fields([
+            ("fin", int(1)),
+            ("rsv", int(0)),
+            ("opcode", int(2)),
+            ("mask", int(0)),
+            ("len", int(len)),
+        ]);
+        value.extend(extra.map(|(name, value)| (name.to_string(), int(value))));
+        value.extend(fields([
+            ("length", int(size as i128)),
+            ("payload", Value::Bytes(vec![7; size])),
+        ]));
+        value
+    };
+    let data = |head: &[u8], size: usize| [head, &vec![7; size]].concat();
+    let long = frame(126, Some(("len16", 300)), 300);
+    for (value, bytes) in [
+        (frame(3, None, 3), data(&[0x82, 3], 3)),
+        (long.clone(), data(&[0x82, 126, 1, 44], 300)),
+        (
+            frame(127, Some(("len64", 2)), 2),
+            data(&[0x82, 127, 0, 0, 0, 0, 0, 0, 0, 2], 2),
+        ),
+    ] {
+        both_ways(&codec, value.clone(), &bytes);
+        let value = without(&value, &["length"]);
+        assert_eq!(codec.encode(&value).unwrap(), bytes);
+        partial_readers_agree(&codec, &bytes);
+    }
+
+    // What is given has to be the result.
+    let mut wrong = long.clone();
+    wrong[6].1 = int(301);
+    error(
+        codec.encode(&wrong),
+        "length",
+        "is calculated as 300, but 301 is given",
+    );
+    wrong[6].1 = text("300");
+    error(codec.encode(&wrong), "length", "expected an integer");
+    // The parts are not computed from the data.
+    let parts = without(&long, &["length", "len", "len16"]);
+    error(codec.encode(&parts), "payload", "has 300 elements");
+}
+
+#[test]
+fn variables_do_not_end_a_run_of_bits() {
+    let source = "scheme S { bit3 a; let b = a * 2; bit5 c; let d = b + c; uint8_be e; }";
+    let value = fields([
+        ("a", int(5)),
+        ("b", int(10)),
+        ("c", int(3)),
+        ("d", int(13)),
+        ("e", int(9)),
+    ]);
+    both_ways(&codec(source, "S"), value, &[0b1010_0011, 9]);
+}
+
+#[test]
+fn steps_of_a_calculation_are_hidden() {
+    let source = "scheme H { uint8_be a; let _b = a + 1; let c = _b * 2; uint8_be _d; }
+        scheme S { H h; array<uint8_be, $h._b> x; }";
+    let codec = codec(source, "S");
+    let h = scheme([("a", int(1)), ("c", int(4)), ("_d", int(9))]);
+    let value = fields([("h", h), ("x", ints(&[5, 6]))]);
+    let bytes = [1, 9, 5, 6];
+    assert_eq!(codec.encode(&value).unwrap(), bytes);
+    partial_readers_agree(&codec, &bytes);
+    let decoded = codec.decode(&bytes).unwrap();
+    assert_eq!(decoded[0], value[0]);
+
+    let view = codec.view(&bytes).unwrap();
+    assert_eq!(view.get("h.c").unwrap(), Some(int(4)));
+    assert_eq!(view.get("h._b").unwrap(), None);
+    assert_eq!(view.get("h._d").unwrap(), Some(int(9)));
+    error(
+        codec.decode_columns(&bytes, &["h._b"]),
+        "h._b",
+        "no such field",
+    );
+    let given = fields([("h", scheme([("a", int(1)), ("_b", int(2)), ("_d", int(9))]))]);
+    error(codec.encode(&given), "h._b", "no such field");
+}
+
+#[test]
+fn problems_with_variables() {
+    // Only the side that is chosen matters.
+    let source = "scheme S { uint8_be a; if (a) { uint8_be b; } let x = a ? 100 / b : 7; }";
+    let codec = codec(source, "S");
+    both_ways(&codec, fields([("a", int(0)), ("x", int(7))]), &[0]);
+    both_ways(
+        &codec,
+        fields([("a", int(1)), ("b", int(9)), ("x", int(11))]),
+        &[1, 9],
+    );
+    error(codec.decode(&[1, 0]), "x", "division by zero");
+    let value = fields([("a", int(1)), ("b", int(0))]);
+    error(codec.encode(&value), "x", "division by zero");
+
+    let source = "scheme S { uint8_be a; if (a) { uint8_be b; } let x = b; }";
+    let codec = self::codec(source, "S");
+    assert_eq!(codec.decode(&[1, 0]).unwrap()[2].1, int(0));
+    error(codec.decode(&[0]), "x", "a field that is not there");
+    error(
+        codec.encode(&fields([("a", int(0))])),
+        "x",
+        "a field that is not there",
+    );
+
+    // Every value of an integer field fits, and nothing else.
+    let source = "scheme S { uint64_be a; int64_be b; uint8_be n; let x = a + n; let y = b - n; }";
+    let codec = self::codec(source, "S");
+    let bytes = |n| [&[0xff; 8][..], &[0x80, 0, 0, 0, 0, 0, 0, 0, n]].concat();
+    let value = codec.decode(&bytes(0)).unwrap();
+    assert_eq!(value[3].1, int(u64::MAX.into()));
+    assert_eq!(value[4].1, int(i64::MIN.into()));
+    assert_eq!(codec.encode(&value).unwrap(), bytes(0));
+    error(codec.decode(&bytes(1)), "x", "out of range");
+    let value = fields([("b", int(i64::MIN.into())), ("n", int(1))]);
+    error(codec.encode(&value), "y", "out of range");
+}
+
+#[test]
+fn branches_with_the_same_name() {
+    let source = "enum E : uint8_be { A = 1 } scheme P { uint8_be n; }
+        scheme S { uint8_be k;
+            if (k == 0) { uint8_be v; uint8_be pad; } else if (k == 1) { E v; } else if (k == 2) { let v = k * 50; }
+            else { if (k == 3) { uint16_be v; } }
+            let x = v + 1;
+            if (k == 1) { array<uint8_be, 2> list; P p; } else { P p; array<uint16_be, 2> list; }
+            let y = list[1] + p.n;
+            array<uint8_be, $y> data; }";
+    let codec = codec(source, "S");
+    for (bytes, x, y) in [
+        (&[0, 7, 0, 1, 0, 5, 0, 2, 3, 3, 3][..], 8, 3),
+        (&[1, 1, 9, 1, 1, 4, 4], 2, 2),
+        (&[2, 0, 0, 0, 0, 1, 4], 101, 1),
+        (&[3, 1, 0, 0, 0, 0, 0, 0], 257, 0),
+    ] {
+        let value = codec.decode(bytes).unwrap();
+        let get = |name: &str| value.iter().find(|(n, _)| n == name).unwrap().1.clone();
+        assert_eq!((get("x"), get("y")), (int(x), int(y)));
+        assert_eq!(codec.encode(&value).unwrap(), bytes);
+        assert_eq!(codec.encode(&without(&value, &["x", "y"])).unwrap(), bytes);
+        partial_readers_agree(&codec, bytes);
+    }
+    error(codec.decode(&[4, 0, 0, 0, 0, 0]), "x", "not there");
+}
+
+/// Variables of an inner scheme are found out before the sizes that depend on them.
+#[test]
+fn variables_of_other_schemes_when_writing() {
+    let number = "scheme N { bit2 size; bit6 high; if (size == 1) { uint8_be low; }
+            let value = size == 0 ? high : (high << 8) + low; }";
+    let n = |value: i128| {
+        if value < 64 {
+            scheme([("high", int(value))])
+        } else {
+            scheme([
+                ("size", int(1)),
+                ("high", int(value >> 8)),
+                ("low", int(value & 255)),
+            ])
+        }
+    };
+    // The size `m` is computed, in the branch that the variable chooses.
+    let source = format!(
+        "{number} scheme S {{ N kind; if (kind.value == 300) {{ uint8_be m; sized<N, $m> a; }}
+           else {{ uint16_be l; array<uint8_be, $l> b; }} N count; array<N, $count.value> ns; }}"
+    );
+    let codec = self::codec(&source, "S");
+    let value = fields([
+        ("kind", n(300)),
+        ("a", n(5)),
+        ("count", n(2)),
+        ("ns", Value::Array(vec![n(1), n(64)])),
+    ]);
+    let bytes = [0x41, 44, 1, 5, 2, 1, 0x40, 64];
+    assert_eq!(codec.encode(&value).unwrap(), bytes);
+    let decoded = codec.decode(&bytes).unwrap();
+    assert_eq!(codec.encode(&decoded).unwrap(), bytes);
+    let value = fields([
+        ("kind", n(5)),
+        ("b", ints(&[7, 8])),
+        ("count", n(0)),
+        ("ns", ints(&[])),
+    ]);
+    assert_eq!(codec.encode(&value).unwrap(), [5, 0, 2, 7, 8, 0]);
+    error(
+        codec.encode(&fields([
+            ("kind", n(5)),
+            ("b", ints(&[])),
+            ("count", n(1)),
+            ("ns", ints(&[])),
+        ])),
+        "ns",
+        "has 0 elements, but `count.value` is 1",
+    );
+
+    // Through elements of an array, and a size that is computed from a part of the sum.
+    let source = format!(
+        "{number} scheme S {{ uint8_be c; array<N, $c> sizes; array<array<uint8_be, $sizes[index()].value>, $c> parts;
+           N head; uint8_be total; array<uint8_be, $total - $head.value> rest; }}"
+    );
+    let codec = self::codec(&source, "S");
+    let value = fields([
+        ("sizes", Value::Array(vec![n(1), n(2)])),
+        ("parts", Value::Array(vec![ints(&[1]), ints(&[2, 3])])),
+        ("head", n(4)),
+        ("rest", ints(&[9])),
+    ]);
+    assert_eq!(codec.encode(&value).unwrap(), [2, 1, 2, 1, 2, 3, 4, 5, 9]);
+    // A variable that depends on a size that is computed first.
+    let source = "scheme H { uint8_be n; let twice = n * 2; }
+        scheme S { H h; array<uint8_be, $h.n> a; if (h.twice == 4) { uint8_be m; array<uint8_be, $m> b; } }";
+    let codec = self::codec(source, "S");
+    let value = fields([
+        ("h", scheme([])),
+        ("a", ints(&[1, 1])),
+        ("b", ints(&[3, 3, 3])),
+    ]);
+    assert_eq!(codec.encode(&value).unwrap(), [2, 1, 1, 3, 3, 3, 3]);
+}
+
+#[test]
+fn variables_and_computed_sizes() {
+    let source = "scheme S { uint8_be n; let half = n / 2; array<uint8_be, $n> a;
+        if (half > 1) { uint8_be m; array<uint8_be, $m> b; } uint8_be k = 3; let j = k + n; array<uint8_be, $j> c; }";
+    let codec = codec(source, "S");
+    let value = fields([
+        ("a", ints(&[0; 4])),
+        ("b", ints(&[1])),
+        ("c", ints(&[2; 7])),
+    ]);
+    let bytes = [4, 0, 0, 0, 0, 1, 1, 3, 2, 2, 2, 2, 2, 2, 2];
+    assert_eq!(codec.encode(&value).unwrap(), bytes);
+    // A wrong value is reported where it is given.
+    let mut value = codec.decode(&bytes).unwrap();
+    value[1].1 = int(1);
+    error(codec.encode(&value), "half", "calculated as 2");
+    // Offsets need values, also through a variable.
+    let source = "scheme S { uint8_be o; let p = o + 1; at ($p) uint8_be x; }";
+    let codec = self::codec(source, "S");
+    both_ways(
+        &codec,
+        fields([("o", int(1)), ("p", int(2)), ("x", int(8))]),
+        &[1, 0, 8],
+    );
+    error(codec.encode(&fields([("x", int(8))])), "x", "needs a value");
+}
+
+#[test]
+fn choices_that_depend_on_the_end() {
+    let source =
+        "scheme S { uint8_be a; if (a ? remaining() > 2 : remaining() == 1) { uint8_be b; }
+        array<uint8_be, ...> rest; }";
+    let codec = codec(source, "S");
+    for bytes in [&[0, 1][..], &[1, 2, 3, 4]] {
+        let value = codec.decode(bytes).unwrap();
+        assert!(value.iter().any(|(name, _)| name == "b"));
+        assert_eq!(codec.encode(&value).unwrap(), bytes);
+    }
+    let value = fields([("a", int(1)), ("b", int(2)), ("rest", ints(&[]))]);
+    error(codec.encode(&value), "", "which does not apply");
+}
+
+#[test]
+fn numbers_in_text() {
+    let source = "scheme H { string_utf8<8> octal; sized<string_utf16_le<4>, 4> hex; }
+        scheme S { H h; const string_utf8<2> two = \"12\"; string_utf8<3> d = \"3\"; uint8_be k;
+            if (k) { string_utf8<until 0> z; }
+            let size = number(h.octal, 8); let x = number(h.hex, 16) + number(two) + number(two, 3);
+            let y = k ? number(z) : number(d);
+            array<uint8_be, $size> data; }";
+    let codec = codec(source, "S");
+    let value = fields([
+        (
+            "h",
+            scheme([("octal", text("000002 ")), ("hex", text("fF"))]),
+        ),
+        ("k", int(1)),
+        ("z", text("-77")),
+        ("data", ints(&[1, 2])),
+    ]);
+    let bytes = b"000002 \0f\0F\x00123\0\0\x01-77\0\x01\x02";
+    assert_eq!(codec.encode(&value).unwrap(), bytes);
+    let decoded = codec.decode(bytes).unwrap();
+    for (name, expected) in [("size", 2), ("x", 255 + 12 + 5), ("y", -77)] {
+        assert!(
+            decoded.contains(&(name.to_string(), int(expected))),
+            "{name}"
+        );
+    }
+    assert_eq!(codec.encode(&decoded).unwrap(), bytes);
+    partial_readers_agree(&codec, bytes);
+
+    // Text that is not a number is only a problem when the number is used.
+    let source = "scheme S { uint8_be k; string_utf8<3> t; let n = k ? number(t) : 0; }";
+    let codec = self::codec(source, "S");
+    both_ways(
+        &codec,
+        fields([("k", int(0)), ("t", text("abc")), ("n", int(0))]),
+        b"\0abc",
+    );
+    error(codec.decode(b"\x01abc"), "n", "the text is not a number");
+    error(codec.view(b"\x01abc"), "n", "the text is not a number");
+    let value = fields([("k", int(1)), ("t", text("abc"))]);
+    error(codec.encode(&value), "n", "the text is not a number");
+    assert_eq!(codec.decode(b"\x01\0\0\0").unwrap()[2].1, int(0));
+    error(codec.decode(b"\0\xff12"), "t", "not valid UTF-8");
+}
+
+/// Each level finds out the variable of the next one before it writes it. That must not
+/// double the work at every level.
+#[test]
+fn nested_variables_take_linear_time() {
+    let source = "scheme S { uint8_be n; if (n) { S next; } let depth = n ? next.depth + 1 : 0;
+        if (depth > 3) { uint8_be m; array<uint8_be, $m> data; } }";
+    let codec = codec(source, "S");
+    let mut value = fields([("n", int(0))]);
+    for depth in 1..60 {
+        value = fields([("n", int(1)), ("next", Value::Scheme(value))]);
+        if depth > 3 {
+            value.push(("data".to_string(), ints(&[5])));
+        }
+    }
+    let bytes = codec.encode(&value).unwrap();
+    assert_eq!(bytes.len(), 60 + 56 * 2);
+    let decoded = codec.decode(&bytes).unwrap();
+    assert!(decoded.contains(&("depth".to_string(), int(59))));
+    assert_eq!(codec.encode(&decoded).unwrap(), bytes);
+}
+
+/// What is read can be written again, with and without the variables.
+#[test]
+fn random_input_with_variables() {
+    let sources = [
+        "scheme N { bit1 long; bit7 high; if (long) { uint8_be low; } let value = long ? high * 256 + low : high; }
+         scheme S { N a; N b; let sum = a.value + b.value; if (sum < 3) { uint8_be c; } else if (sum < 5) { let c = sum; }
+                    else { N c; } array<N, $b.value> ns; let _x = b.value ? ns[0].value : sum;
+                    if (_x & 1) { uint8_be m; sized<array<uint8_be, ...>, $m> d; } }",
+        "scheme P(n) { bit2 k; let j = k + n; bit6 l; string_utf8<2> t; let u = k == 1 ? number(t, 2) : 2;
+                       array<uint8_be, $u> v; }
+         scheme S { uint8_be n; array<P($n), $n> ps; let w = n > 1 ? ps[1].u - ps[0].j : 0;
+                    if (w > 0) { uint8_be o; at ($w) uint8_be at_w; } let z = w > 0 ? o : n; array<uint8_be, $z> e; }",
+    ];
+    let variables = ["value", "sum", "j", "u", "w", "z"];
+    let mut random = random_numbers();
+    for source in sources {
+        let codec = codec(source, "S");
+        let mut read = 0;
+        for _ in 0..30_000 {
+            let bytes: Vec<_> = (0..random() % 24)
+                .map(|_| [0, 1, 2, 3, 0x80, b'0', b'1', 0x40][(random() % 8) as usize])
+                .collect();
+            partial_readers_agree(&codec, &bytes);
+            let Ok((value, size)) = codec.decode_prefix(&bytes) else {
+                continue;
+            };
+            partial_readers_agree(&codec, &bytes[..size]);
+            read += 1;
+            let written = match codec.encode(&value) {
+                Ok(written) => written,
+                // Other data lies at the offset.
+                Err(e) => {
+                    assert!(e.message().contains("overlaps"), "{e} {value:?}");
+                    continue;
+                }
+            };
+            assert_eq!(codec.decode(&written).unwrap(), value);
+            let value = without(&value, &variables);
+            assert_eq!(codec.encode(&value).unwrap(), written, "{value:?}");
+        }
+        assert!(read > 1000, "only {read} inputs were valid");
+    }
+}

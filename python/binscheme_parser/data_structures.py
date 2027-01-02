@@ -65,9 +65,12 @@ class ElementReference:
 
 @dataclass
 class FunctionCall:
-    """A value that depends on the place in the data."""
+    """A value that depends on the place in the data, or the number in a text.
 
-    name: str  # "remaining", "end" or "index"
+    The arguments of "number" are a FieldReference and the base. The others have none."""
+
+    name: str  # "remaining", "end", "index" or "number"
+    arguments: List[Union[FieldReference, int]] = field(default_factory=list)
 
 
 @dataclass
@@ -114,15 +117,24 @@ class SizedType(Type):
 
 @dataclass
 class Expression:
-    """A binary operation in a condition, a size, an offset or an argument."""
+    """A binary operation in a condition, a variable, a size, an offset or an argument."""
 
     left: "Operand"
     op: str
     right: "Operand"
 
 
+@dataclass
+class Choice:
+    """condition ? then : otherwise"""
+
+    condition: "Operand"
+    then: "Operand"
+    otherwise: "Operand"
+
+
 Size = Union[int, FieldReference, ElementReference, FunctionCall, Expression]
-Operand = Union[Size, EnumMemberReference]
+Operand = Union[Size, Choice, EnumMemberReference]
 
 
 @dataclass
@@ -134,6 +146,19 @@ class Field:
     offset: Optional[Operand] = None
 
 
+@dataclass
+class Variable:
+    """A calculated variable (let). It is not in the data, so it is not a Field."""
+
+    name: str
+    value: Operand
+
+    @property
+    def hidden(self) -> bool:
+        """Whether codecs leave it out, because its name starts with "_"."""
+        return self.name.startswith("_")
+
+
 class _HasBody:
     body: List["Item"]
 
@@ -142,14 +167,30 @@ class _HasBody:
         """The fields directly in the body, without those inside conditionals."""
         return {item.name: item for item in self.body if isinstance(item, Field)}
 
+    @property
+    def variables(self) -> Dict[str, Variable]:
+        """The calculated variables directly in the body."""
+        return {item.name: item for item in self.body if isinstance(item, Variable)}
+
     def iter_fields(self) -> Iterator[Field]:
-        """Every field in declaration order, including those inside conditionals."""
+        """Every field in declaration order, including those inside conditionals.
+
+        These are the parts of the data. Calculated variables are not included."""
         for item in self.body:
             if isinstance(item, Field):
                 yield item
             elif isinstance(item, Conditional):
                 for branch in item.branches:
                     yield from branch.iter_fields()
+
+    def iter_variables(self) -> Iterator[Variable]:
+        """Every calculated variable, including those inside conditionals."""
+        for item in self.body:
+            if isinstance(item, Variable):
+                yield item
+            elif isinstance(item, Conditional):
+                for branch in item.branches:
+                    yield from branch.iter_variables()
 
 
 @dataclass
@@ -174,7 +215,7 @@ class EndianStatement:
     endian: str  # "be" or "le"
 
 
-Item = Union[Field, Conditional, EndianStatement]
+Item = Union[Field, Variable, Conditional, EndianStatement]
 
 
 @dataclass

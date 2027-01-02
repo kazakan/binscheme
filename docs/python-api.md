@@ -69,6 +69,9 @@ image = images.codec('Image', {'w': 640, 'h': 480})
 | `array<uint8_be, N>`, `array<uint8_le, N>` | `bytes` |
 | other arrays | `list` |
 | scheme | `dict` |
+| calculated variable (`let`) | `int` |
+
+[Calculated variables](spec.md#411-calculated-variables) are in the result like fields, except those whose name starts with `_`. To tell them from the data, look at the [schema](#navigating-the-schema).
 
 `EnumValue` is an `int` that also has a `name`, such as `CHAT_MESSAGE`, and a `path`, such as `PacketType.CHAT_MESSAGE`.
 
@@ -125,6 +128,7 @@ Fields can be left out:
 - A constant has its value. If it is given, it must be that value.
 - The offset of a field at an offset is not computed, so it must be given. So are the elements of an array that other fields refer to, as in `$sizes[0]`.
 - If a condition uses `remaining()` or `end()`, the names that are given [decide which branch applies](spec.md#49-functions).
+- A calculated variable is not written. If it is given, it must be the calculated value. The fields in its calculation are not computed from it.
 - Other fields take their default value. Integers and bit fields without one are `0`; for other types a missing value is an error.
 
 Names that the scheme does not have, and fields of branches that do not apply, are errors.
@@ -221,6 +225,18 @@ print(f"Message size depends on: {size_ref.path}") # Expected output: msg_len
 ```python
 names = [field.name for field in packet.iter_fields()]
 # ['sequence_id', 'type', 'msg_len', 'message', 'player_name', ...]
+```
+
+Calculated variables are not in the data, so they are neither in `fields` nor in `iter_fields()`. They have their own class, `Variable`, and are in `variables` and `iter_variables()`:
+
+```python
+frame = binscheme_parser.loads('''
+    scheme Frame { bit4 words; bit4 flags; let size = words * 4; array<uint8_be, $size> data; }
+''').schemes['Frame']
+
+list(frame.fields)     # ['words', 'flags', 'data']
+list(frame.variables)  # ['size']
+[type(item).__name__ for item in frame.body]  # ['Field', 'Field', 'Variable', 'Field']
 ```
 
 ## Classes

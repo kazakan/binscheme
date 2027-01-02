@@ -5,6 +5,7 @@ use super::plan::{
     active, fixed_levels, min_bits, min_size, Arrays, EnumId, Expr, Extent, FieldPlan, Kept, List,
     NameId, Node, Program, Scope, SizePlan, TypePlan,
 };
+use super::variable::{self, ABSENT};
 use super::varint::{self, Problem};
 use super::{in_element, in_field, Codec, CodecError, Failure, Limits, StackGuard};
 use crate::model::{BaseType, Encoding, Endian, IntegerType, Value, VarintType};
@@ -382,7 +383,7 @@ impl<'a, B: Builder> Decoder<'a, B> {
         self.stack.check().map_err(|e| e.at(self.position))?;
         let plan = &self.program.schemes[id];
         let base = self.slots.len() - plan.parameters;
-        self.slots.resize(base + plan.slots, 0);
+        self.slots.resize(base + plan.slots, ABSENT);
         let endian = self.endian;
         self.body(&plan.body, base, visit)?;
         self.endian = endian;
@@ -406,6 +407,10 @@ impl<'a, B: Builder> Decoder<'a, B> {
                         Some(offset) => self.at_offset(field, offset, base, visit),
                     };
                     result.map_err(|e| in_field(e, &self.program.names()[field.name]))?;
+                }
+                Node::Hidden(field) => {
+                    self.variable(field, base)
+                        .map_err(|e| in_field(e, &self.program.names()[field.name]))?;
                 }
                 Node::Endian(endian) => self.endian = Some(*endian),
                 Node::Conditional(branches) => {
@@ -512,6 +517,10 @@ impl<'a, B: Builder> Decoder<'a, B> {
                 self.position = region_end;
                 return Ok(value);
             }
+            TypePlan::Variable(_) => {
+                let value = self.variable(field, base)?;
+                return self.builder.integer(value);
+            }
             ty if field.kept.is_none() => return self.value(ty, base, depth),
             ty => return self.exporting(field, ty, base, depth),
         };
@@ -530,8 +539,25 @@ impl<'a, B: Builder> Decoder<'a, B> {
         }
     }
 
+    /// Calculates a variable.
+    #[cold]
+    fn variable(&mut self, field: &FieldPlan, base: usize) -> Result<i128, B::Error> {
+        let TypePlan::Variable(e) = &field.ty else {
+            unreachable!("only variables are calculated");
+        };
+        let value = match e.evaluate(&self.scope(base)) {
+            Ok(value) if variable::fits(value) => value,
+            Ok(value) => return self.fail(variable::out_of_range(value)),
+            Err(problem) => return self.fail(format!("cannot be calculated: {problem}")),
+        };
+        if let Some(slot) = field.slot {
+            self.slots[base + slot] = value;
+        }
+        Ok(value)
+    }
+
     /// Reads a value and keeps what expressions need from it: the slots that the field
-    /// exports, or lists of the values in an array.
+    /// exports, lists of the values in an array, or the number in a text.
     fn exporting(
         &mut self,
         field: &'a FieldPlan,
@@ -547,7 +573,19 @@ impl<'a, B: Builder> Decoder<'a, B> {
             TypePlan::Array { element, size } => {
                 return self.collecting(kept, element, size, base, depth);
             }
-            _ => unreachable!("only schemes and arrays have parts"),
+            TypePlan::String { encoding, size } => {
+                let start = self.position;
+                let bytes = self.string_bytes(*encoding, size, base)?;
+                let text = text(bytes, *encoding);
+                for &(number, slot) in &kept.numbers {
+                    self.slots[base + slot] = match &text {
+                        Ok(text) => variable::text_slot(text, number),
+                        Err(_) => variable::invalid_text_slot(),
+                    };
+                }
+                return self.text(text, start);
+            }
+            _ => unreachable!("only schemes, arrays and strings have parts"),
         };
         let inner = self.slots.len();
         let value = self.inner_scheme(*id, arguments, base, depth)?;
@@ -663,6 +701,9 @@ impl<'a, B: Builder> Decoder<'a, B> {
             self.position = start;
             return self.fail(format!("must be {expected:?}"));
         }
+        for &(number, slot) in field.kept.iter().flat_map(|kept| &kept.numbers) {
+            self.slots[base + slot] = variable::text_slot(expected, number);
+        }
         self.builder.string(expected)
     }
 
@@ -716,7 +757,9 @@ impl<'a, B: Builder> Decoder<'a, B> {
                 }
             },
             TypePlan::String { encoding, size } => self.string(*encoding, size, base),
-            TypePlan::Sized { .. } => unreachable!("only fields are regions"),
+            TypePlan::Sized { .. } | TypePlan::Variable(_) => {
+                unreachable!("only fields are regions or variables")
+            }
         }
     }
 
@@ -991,7 +1034,15 @@ impl<'a, B: Builder> Decoder<'a, B> {
         if let Some(value) = self.builder.skipped() {
             return Ok(value);
         }
-        match text(bytes, encoding) {
+        self.text(text(bytes, encoding), start)
+    }
+
+    /// Builds the value for text that starts at `start`.
+    fn text(&self, text: Text<'_>, start: usize) -> Result<B::Value, B::Error> {
+        if let Some(value) = self.builder.skipped() {
+            return Ok(value);
+        }
+        match text {
             Ok(text) => self.builder.string(&text),
             Err((position, what)) => {
                 let error = CodecError::new(format!("the text is not valid {what}"));
@@ -1077,8 +1128,10 @@ pub(super) fn bits_at(bytes: &[u8], position: u64, bits: u8) -> u64 {
     (bytes.iter().fold(0, add) >> after) as u64 & mask
 }
 
-/// Decodes text. Fails with the position of the problem.
-fn text(bytes: &[u8], encoding: Encoding) -> Result<Cow<'_, str>, (usize, &'static str)> {
+/// Text, or the position of a problem and the name of the encoding.
+type Text<'a> = Result<Cow<'a, str>, (usize, &'static str)>;
+
+fn text(bytes: &[u8], encoding: Encoding) -> Text<'_> {
     if encoding == Encoding::Utf8 {
         return match std::str::from_utf8(bytes) {
             Ok(text) => Ok(Cow::Borrowed(text)),
