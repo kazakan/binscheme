@@ -468,3 +468,34 @@ def test_remaining_bytes_and_elements():
     with pytest.raises(CodecError) as e:
         codec.encode({**value, "parts": [b"a", b"b"]})
     assert e.value.path == "parts[1]"
+
+
+def test_calculated_variables():
+    schema = loads(
+        """
+        scheme Frame {
+            bit1 long; bit7 high;
+            if (long) { uint8_be low; }
+            let _base = high << 8;
+            let length = long ? _base | low : high;
+            string_utf8<4> octal;
+            let mode = number(octal, 8);
+            array<uint8_be, $length> payload;
+        }
+        """
+    )
+    codec = schema.codec("Frame")
+    data = b"\x81\x010755" + bytes(257)
+    value = {"long": 1, "high": 1, "low": 1, "octal": "0755", "payload": bytes(257)}
+    decoded = codec.decode(data)
+    assert list(decoded) == ["long", "high", "low", "length", "octal", "mode", "payload"]
+    assert decoded == {**value, "length": 257, "mode": 0o755}
+    assert codec.encode(value) == data
+    assert codec.encode(decoded) == data
+    view = codec.view(data)
+    assert dict(view) == decoded
+    assert "_base" not in view
+    assert codec.decode_columns(data, ["length"]) == {"length": [257]}
+    with pytest.raises(CodecError, match="calculated as 257, but 5 is given") as e:
+        codec.encode({**value, "length": 5})
+    assert e.value.path == "length"

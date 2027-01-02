@@ -125,6 +125,10 @@ impl<'py> Builder<'py> {
                 let ty = self.field_type(&field.ty)?;
                 self.build("Field", (&field.name, ty, default, field.constant, offset))
             }
+            Item::Variable(variable) => {
+                let value = self.operand(&variable.value)?;
+                self.build("Variable", (&variable.name, value))
+            }
             Item::Endian(endian) => self.build("EndianStatement", (endian_name(*endian),)),
             Item::Conditional(conditional) => {
                 let branches = self.list(&conditional.branches, |branch| {
@@ -148,6 +152,16 @@ impl<'py> Builder<'py> {
             Operand::Field(field) => self.build("FieldReference", (field.path(),)),
             Operand::Element(element) => self.element(element),
             Operand::Function(function) => self.build("FunctionCall", (function.as_str(),)),
+            Operand::Number(number) => {
+                let text = self.build("FieldReference", (number.text.path(),))?;
+                let arguments = (text, number.base).into_pyobject(self.py())?;
+                self.build("FunctionCall", ("number", arguments.to_list()))
+            }
+            Operand::Choice(choice) => {
+                let parts = [&choice.condition, &choice.then, &choice.otherwise];
+                let [condition, then, otherwise] = parts.map(|part| self.operand(part));
+                self.build("Choice", (condition?, then?, otherwise?))
+            }
             Operand::EnumMember(member) => self.build("EnumMemberReference", (member.path(),)),
             Operand::Integer(value) => self.integer(*value),
         }

@@ -40,6 +40,7 @@ fn encoder<'a>(program: &'a Program, source: &'a Values<'a>) -> Encoder<'a, Valu
         checks: Vec::new(),
         origin: Expr::Constant(0),
         open: false,
+        trying: false,
     };
     kani::assume(encoder.is_valid());
     encoder

@@ -11,6 +11,7 @@ mod encode;
 mod partial;
 mod plan;
 mod value;
+mod variable;
 mod varint;
 
 use std::fmt;

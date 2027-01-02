@@ -177,6 +177,12 @@ impl Parser {
         }
         if self.eat_word("enum") {
             let definition = self.enumeration()?;
+            if definition.name.text == "let" {
+                return Err(Error::syntax(
+                    definition.name.pos,
+                    "an enum cannot have the name `let`",
+                ));
+            }
             self.eat(";");
             return Ok(Definition::Enum(definition));
         }
@@ -268,6 +274,8 @@ impl Parser {
                 Item::Conditional(self.nested(Self::conditional)?)
             } else if self.at_word("endian") && *self.peek_after(1) == Token::Symbol("=") {
                 Item::Endian(self.endian()?)
+            } else if self.at_variable() {
+                Item::Variable(self.variable()?)
             } else {
                 Item::Field(self.field()?)
             });
@@ -275,6 +283,23 @@ impl Parser {
                 return Ok(items);
             }
         }
+    }
+
+    /// Whether `let name =` follows. `let` is not reserved: this would only mean something
+    /// else if an enum had the name `let`.
+    fn at_variable(&self) -> bool {
+        self.at_word("let")
+            && matches!(self.peek_after(1), Token::Ident(_))
+            && *self.peek_after(2) == Token::Symbol("=")
+    }
+
+    fn variable(&mut self) -> Result<Variable> {
+        self.bump();
+        let name = self.name("the name of a variable")?;
+        self.expect("=")?;
+        let value = self.choice(&mut 0)?;
+        self.expect(";")?;
+        Ok(Variable { name, value })
     }
 
     /// Reads a chain after its first `if`.
@@ -318,13 +343,39 @@ impl Parser {
     }
 
     fn condition(&mut self) -> Result<Expr> {
-        let condition = self.expression(1, Names::Plain, &mut 0)?;
+        let condition = self.choice(&mut 0)?;
         if matches!(condition, Expr::Binary(..)) {
             return Ok(condition);
         }
         // `if (flag)` means `if (flag != 0)`.
         let zero = Box::new(Expr::Integer(0));
         Ok(Expr::Binary(Box::new(condition), Operator::Ne, zero))
+    }
+
+    /// Reads an expression that can use all operators.
+    fn choice(&mut self, operators: &mut usize) -> Result<Expr> {
+        let condition = self.expression(1, Names::Plain, operators)?;
+        if !self.at("?") {
+            return Ok(condition);
+        }
+        self.count_operator(operators)?;
+        self.bump();
+        let then = self.nested(|p| p.choice(operators))?;
+        self.expect(":")?;
+        let otherwise = self.nested(|p| p.choice(operators))?;
+        Ok(Expr::Choice(Box::new([condition, then, otherwise])))
+    }
+
+    /// Checks that an expression may have one more operator.
+    fn count_operator(&self, operators: &mut usize) -> Result<()> {
+        *operators += 1;
+        if *operators > MAX_OPERATORS {
+            return Err(Error::syntax(
+                self.pos(),
+                format!("more than {MAX_OPERATORS} operators in one expression"),
+            ));
+        }
+        Ok(())
     }
 
     /// Reads a size, an offset or an argument.
@@ -347,13 +398,7 @@ impl Parser {
             if precedence < min_precedence {
                 break;
             }
-            *operators += 1;
-            if *operators > MAX_OPERATORS {
-                return Err(Error::syntax(
-                    self.pos(),
-                    format!("more than {MAX_OPERATORS} operators in one expression"),
-                ));
-            }
+            self.count_operator(operators)?;
             self.bump();
             let right = self.expression(precedence + 1, names, operators)?;
             left = Expr::Binary(Box::new(left), op, Box::new(right));
@@ -363,16 +408,15 @@ impl Parser {
 
     fn operand(&mut self, names: Names, operators: &mut usize) -> Result<Expr> {
         if self.eat("(") {
-            let lowest = match names {
-                Names::Plain => 1,
-                Names::Dollar => CALCULATION,
-            };
-            let inner = self.nested(|p| p.expression(lowest, names, operators))?;
+            let inner = self.nested(|p| match names {
+                Names::Plain => p.choice(operators),
+                Names::Dollar => p.expression(CALCULATION, names, operators),
+            })?;
             self.expect(")")?;
             return Ok(inner);
         }
         if self.at_function() {
-            return self.function();
+            return self.function(names);
         }
         match (self.peek(), names) {
             (Token::Integer(_) | Token::Symbol("-"), _) => Ok(Expr::Integer(self.integer()?)),
@@ -396,17 +440,40 @@ impl Parser {
         matches!(self.peek(), Token::Ident(_)) && *self.peek_after(1) == Token::Symbol("(")
     }
 
-    fn function(&mut self) -> Result<Expr> {
+    fn function(&mut self, names: Names) -> Result<Expr> {
+        let pos = self.pos();
+        if self.at_word("number") {
+            self.bump();
+            return self.number(names, pos);
+        }
         const ALL: [Function; 3] = [Function::Remaining, Function::End, Function::Index];
         let found = ALL.into_iter().find(|f| self.at_word(f.as_str()));
         let Some(function) = found else {
-            return self.expected("`remaining()`, `end()` or `index()`");
+            return self.expected("`remaining()`, `end()`, `index()` or `number()`");
         };
-        let pos = self.pos();
         self.bump();
         self.expect("(")?;
         self.expect(")")?;
         Ok(Expr::Function(function, pos))
+    }
+
+    /// Reads what follows `number`.
+    fn number(&mut self, names: Names, pos: Pos) -> Result<Expr> {
+        self.expect("(")?;
+        if let Names::Dollar = names {
+            self.eat("$");
+        }
+        let text = self.path("a string field")?;
+        let mut base = 10;
+        if self.eat(",") {
+            let Token::Integer(value @ 2..=36) = *self.peek() else {
+                return self.expected("a base from 2 to 36");
+            };
+            self.bump();
+            base = value as u32;
+        }
+        self.expect(")")?;
+        Ok(Expr::Number(text, base, pos))
     }
 
     /// Reads what follows a path: the index of an element, and a field of the element.

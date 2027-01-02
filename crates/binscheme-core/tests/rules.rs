@@ -31,7 +31,7 @@ fn only_condition(source: &str) -> Expression {
     let scheme = schema.schemes.iter().next().unwrap();
     let condition = scheme.body.items.iter().find_map(|item| match item {
         Item::Conditional(c) => c.branches[0].condition.clone(),
-        Item::Field(_) | Item::Endian(_) => None,
+        Item::Field(_) | Item::Variable(_) | Item::Endian(_) => None,
     });
     condition.unwrap()
 }
@@ -56,6 +56,13 @@ fn show_operand(operand: &Operand) -> String {
             format!("{}[{index}]{}", e.array.path(), member.unwrap_or_default())
         }
         Operand::Function(f) => format!("{}()", f.as_str()),
+        Operand::Number(n) => format!("number({}, {})", n.text.path(), n.base),
+        Operand::Choice(c) => format!(
+            "({} ? {} : {})",
+            show_operand(&c.condition),
+            show_operand(&c.then),
+            show_operand(&c.otherwise)
+        ),
         Operand::EnumMember(m) => m.path(),
         Operand::Integer(i) => i.to_string(),
     }
@@ -777,4 +784,121 @@ fn parameters() {
         "no unconditional field `a`",
     );
     syntax("scheme B() { uint8_be c; }", 1, 10, "name of a parameter");
+}
+
+#[test]
+fn calculated_variables() {
+    let value = |text: &str| {
+        let schema = ok(&format!(
+            "enum E : uint8_be {{ X = 1 }} scheme A {{ uint8_be a; uint8_be b; string_utf8<4> s; \
+             let x = {text}; }}"
+        ));
+        let value = show_operand(&schema.schemes["A"].body.variables().next().unwrap().value);
+        value
+    };
+    assert_eq!(value("5"), "5");
+    assert_eq!(value("a + b * 2"), "(a + (b * 2))");
+    assert_eq!(value("a == E.X"), "(a == E.X)");
+    assert_eq!(value("a ? 1 : b ? 2 : 3"), "(a ? 1 : (b ? 2 : 3))");
+    assert_eq!(value("a ? b ? 1 : 2 : 3"), "(a ? (b ? 1 : 2) : 3)");
+    assert_eq!(
+        value("a || b ? a + 1 : b - 1"),
+        "((a || b) ? (a + 1) : (b - 1))"
+    );
+    assert_eq!(value("(a ? 1 : 2) + 1"), "((a ? 1 : 2) + 1)");
+    assert_eq!(value("number(s)"), "number(s, 10)");
+    assert_eq!(value("number(s, 0x10) * 2"), "(number(s, 16) * 2)");
+    let condition = "scheme A { uint8_be a; if (a ? 0 : 1) { uint8_be x; } }";
+    assert_eq!(show(&only_condition(condition)), "((a ? 0 : 1) != 0)");
+
+    // Variables are not fields.
+    let schema = ok("scheme A { uint8_be a; let b = a; if (b) { let c = b; uint8_be d; } }");
+    let body = &schema.schemes["A"].body;
+    assert_eq!(body.fields().map(|f| &f.name).collect::<Vec<_>>(), ["a"]);
+    assert!(body.field("b").is_none());
+    assert!(matches!(&body.items[1], Item::Variable(v) if v.name == "b"));
+
+    // Everything after a variable can use it, and it does not get in the way of anything.
+    ok(
+        "scheme H { uint8_be a; let n = a; } scheme P(n) { uint8_be x; }
+        scheme A { H h; let m = h.n; bit4 b; let c = b; bit4 d; array<uint8_be, $h.n + $m> e;
+                   at ($c) P($m) f; array<H, until (n == 0)> g; let k = g[0].n;
+                   if (m) { uint8_be o; } sized<P($k), $k> q; array<uint8_be, ...> r; let s = m; }",
+    );
+    // `let` and `number` are not reserved.
+    ok("scheme let { uint8_be number; } scheme A { let let; let x; let y = let.number; }");
+    syntax(
+        "enum let : uint8_be { X = 1 }",
+        1,
+        6,
+        "an enum cannot have the name `let`",
+    );
+}
+
+#[test]
+fn what_variables_can_refer_to() {
+    let with = |rest: &str| {
+        format!("scheme H {{ if (1) {{ uint8_be q; }} float32 f; }} scheme A {{ uint8_be a; string_utf8<2> s; H h;\n{rest} }}")
+    };
+    let accepts = |rest: &str| {
+        ok(&with(rest));
+    };
+    // Fields of a conditional block before it, also if several branches have them.
+    accepts("if (a) { uint8_be b; } let x = a ? b : 0;");
+    accepts("if (a) { if (a) { uint8_be b; } let x = b; } else { uint16_be b; } let y = b;");
+    accepts("if (a) { array<uint8_be, 2> b; } else { uint8_be c; } let y = a ? b[0] : c;");
+    accepts("if (a) { string_utf8<2> t; } let y = number(t);");
+
+    let fails = |rest: &str, message: &str| {
+        let error = parse_str(&with(rest)).unwrap_err();
+        assert!(error.to_string().contains(message), "{rest}: {error}");
+        assert_eq!(error.line(), Some(2), "{rest}");
+    };
+    fails("let x = x;", "no field `x`");
+    fails("let x = b; uint8_be b;", "no field `b`");
+    fails("if (a) { uint8_be b; } else { let x = b; }", "no field `b`");
+    fails(
+        "if (a) { uint8_be b; } else { float32 b; } let x = b;",
+        "`b` is not",
+    );
+    fails("let x = h.q;", "no unconditional field `q`");
+    fails("let x = h.f;", "`h.f` is not an integer");
+    fails("let x = s;", "`s` is not an integer");
+    fails("let x = number(a);", "`a` is not a string");
+    fails("let x = number(s, 1);", "a base from 2 to 36");
+    fails("let x = number(s, a);", "a base from 2 to 36");
+    fails(
+        "let x = remaining();",
+        "cannot be in the calculation of a variable",
+    );
+    fails("let x = index();", "needs to be in the type");
+    fails("let x = a ? 1;", "expected `:`");
+    fails("let x = a", "expected `;`");
+    fails("let a = 1;", "`a` is already defined");
+    fails("let x = 1; uint8_be x;", "`x` is already defined");
+    fails("if (number(s)) { uint8_be x; }", "(`let`)");
+    fails("array<uint8_be, number($s)> x;", "(`let`)");
+    // Conditions and sizes still need fields that are always there.
+    fails(
+        "if (a) { uint8_be b; } if (b) { uint8_be c; }",
+        "no field `b`",
+    );
+    fails(
+        "if (a) { let b = 1; } array<uint8_be, $b> c;",
+        "no field `b`",
+    );
+    schema(
+        "scheme A { uint8_be a; let b = a; } A x = { b = 1 };",
+        1,
+        45,
+        "`b` is calculated, so it cannot be set",
+    );
+}
+
+#[test]
+fn nesting_of_choices_is_limited() {
+    for text in ["1 ? ".repeat(100_000), "1 ? 2 : ".repeat(100_000)] {
+        let error = parse_str(&format!("scheme A {{ let x = {text}1; }}")).unwrap_err();
+        assert!(error.message().contains("levels deep"), "{error}");
+    }
 }

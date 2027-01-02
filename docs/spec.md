@@ -65,6 +65,8 @@ scheme Player {
 };
 ```
 
+A scheme can also have calculated variables, which start with `let`. They are not part of the data; see 4.11.
+
 ## 4. Field Definitions
 
 A field is a single piece of data within a scheme. It has a type and a name.
@@ -103,7 +105,7 @@ Unsigned integers of 1 to 64 bits, named `bit1` to `bit64`. Consecutive bit fiel
 *   ...
 *   `bit64` (0-18446744073709551615)
 
-A run of consecutive bit fields ends at the next field that is not a bit field, at the start or end of a conditional block, at a field at an offset, at an `endian` statement, and at the end of the scheme. If the run ends partway through a byte, the remaining bits are written as `0` and the next field starts at the next byte. When reading, the padding bits are ignored. Arrays of a bit type are part of such a run; see 4.3.2.
+A run of consecutive bit fields ends at the next field that is not a bit field, at the start or end of a conditional block, at a field at an offset, at an `endian` statement, and at the end of the scheme. If the run ends partway through a byte, the remaining bits are written as `0` and the next field starts at the next byte. When reading, the padding bits are ignored. A calculated variable does not end a run. Arrays of a bit type are part of such a run; see 4.3.2.
 
 ```
 scheme Flags {
@@ -319,7 +321,7 @@ scheme Entry {
 A string with `until 0` ends at the first zero code unit, which is not part of the value. When writing, the zero is added, and a text that contains a zero is an error.
 
 #### 4.3.4. Sizes
-A size is an integer, a field reference, an element of an array (see 4.10), a function (see 4.9), or a calculation with them. `$FIELD_REF` names an integer field that is serialized before the field using it, or a parameter of the scheme (see 4.7). To reach a field of a nested scheme, separate the names with `.`, as in `$header.length`.
+A size is an integer, a field reference, an element of an array (see 4.10), a function (see 4.9), or a calculation with them. `$FIELD_REF` names an integer field that is serialized before the field using it, a calculated variable before it (see 4.11), or a parameter of the scheme (see 4.7). To reach a field of a nested scheme, separate the names with `.`, as in `$header.length`.
 
 Calculations are described in 4.8. A size can use the operators that calculate, but not those that compare, and no enum members. A negative size or offset is an error.
 
@@ -350,6 +352,7 @@ When writing:
 *   If several fields refer to the same size field, they must lead to the same value.
 *   A size that does not fit in the referenced field's type is an error.
 *   Nothing is computed from a size that uses `remaining()` or `end()`, and elements of an array are not computed.
+*   Nothing is computed through a calculated variable: a size that uses one does not tell the fields that the variable is calculated from.
 *   A size is not computed from a `sized` field if the size itself decides, in a condition, whether that field is there.
 
 A size field's default value does not count as a given value: it is only used if the value cannot be computed.
@@ -386,7 +389,7 @@ A condition is an expression, which is described in 4.8. It is true when its val
 
 An `else if` or `else` belongs to the `if` chain immediately before it, with no field in between. An `else` without such an `if` is an error. Each new `if` starts a new, independent chain. Conditional blocks may be nested, and fields may follow a conditional block.
 
-A condition may refer only to fields serialized before it and to parameters of the scheme (see 4.7). Fields of nested schemes and enum members are both written with `.`; the name before the first `.` is looked up as a field first, then as an enum.
+A condition may refer only to fields serialized before it, to calculated variables before it (see 4.11) and to parameters of the scheme (see 4.7). Fields of nested schemes and enum members are both written with `.`; the name before the first `.` is looked up as a field first, then as an enum.
 
 **Example:**
 ```
@@ -491,7 +494,7 @@ When writing, a field is not computed from its use as an argument.
 
 ### 4.8. Expressions and Operator Precedence
 
-Conditions, sizes, offsets and arguments share these operators. The table goes from the operators that bind the tightest to those that bind the loosest. Parentheses come before all of them.
+Conditions, calculated variables, sizes, offsets and arguments share these operators. The table goes from the operators that bind the tightest to those that bind the loosest. Parentheses come before all of them.
 
 | Precedence | Operators | Meaning |
 | --- | --- | --- |
@@ -505,12 +508,13 @@ Conditions, sizes, offsets and arguments share these operators. The table goes f
 | 8 | `==` `!=` | equal, not equal |
 | 9 | `&&` | logical and |
 | 10 | `\|\|` | logical or |
+| 11 | `? :` | choose |
 
-Conditions can use all of them. Sizes, offsets and arguments can use those that calculate, which are 1 to 6.
+Conditions and calculated variables can use all of them. Sizes, offsets and arguments can use those that calculate, which are 1 to 6.
 
 This is the precedence of C, except that `&`, `^` and `|` bind tighter than comparisons, as in Python and Rust. `flags & 4 == 4` means `(flags & 4) == 4`.
 
-Operators of the same precedence group from left to right. For example, `a == 1 || a == 2 && b == 3` means `a == 1 || (a == 2 && b == 3)`.
+Operators of the same precedence group from left to right, except `? :`, which groups from right to left. For example, `a == 1 || a == 2 && b == 3` means `a == 1 || (a == 2 && b == 3)`.
 
 ```
 scheme Options {
@@ -532,6 +536,10 @@ Numbers have no fixed width. A negative number acts as if its two's complement h
 **Comparing:** Integers are compared by their mathematical value, whatever their types. There is no C-style conversion between signed and unsigned: an `int64_be` field holding `-1` is less than every `uint64_be` value.
 
 **Logic:** A value is true when it is not `0`. A condition, and each side of `&&` and `||`, may therefore be a single field: `if (flag)` means `if (flag != 0)`. A comparison gives `1` when it holds and `0` when it does not.
+
+**Choosing:** `a ? b : c` is `b` if `a` is true, and `c` otherwise. `a ? b : c ? d : e` means `a ? b : (c ? d : e)`.
+
+`&&`, `||` and `? :` calculate only what they need. In `a ? b : c`, a problem in `c`, such as a division by zero, is not an error when `a` is true.
 
 ### 4.9. Functions
 
@@ -579,7 +587,7 @@ scheme Options {
 
 The names of the functions are not reserved: `remaining` without parentheses is a field.
 
-`remaining()` and `end()` can be used in conditions, sizes and offsets, but not in arguments, and not in the index of an element. `remaining()` counts from the place of the expression: a condition stands before the fields of its branch, and a size before its field or array element. A byte of which bit fields have used a part does not count. In `sized<TYPE, SIZE>`, `SIZE` stands outside of the region and `TYPE` inside of it. In the offset of a field, `remaining()` counts from the end of the field before it, and in the type of this field from its offset.
+`remaining()` and `end()` can be used in conditions, sizes and offsets, but not in arguments, in calculated variables or in the index of an element. `remaining()` counts from the place of the expression: a condition stands before the fields of its branch, and a size before its field or array element. A byte of which bit fields have used a part does not count. In `sized<TYPE, SIZE>`, `SIZE` stands outside of the region and `TYPE` inside of it. In the offset of a field, `remaining()` counts from the end of the field before it, and in the type of this field from its offset.
 
 `index()` can be used in the sizes and arguments of the element type of an array: in `array<array<uint8_be, index() + 1>, 3>`, the inner arrays have 1, 2 and 3 elements.
 
@@ -622,12 +630,59 @@ The value must be an integer, or an enum where a field with an enum could be use
 
 When writing, the elements are not computed from the data that uses them. They must be given.
 
+### 4.11. Calculated Variables
+
+`let NAME = EXPRESSION;` gives a name to the result of a calculation. What starts with `let` is a calculated variable and takes no bytes. Everything else is a field and is in the data.
+
+```
+scheme WebSocketFrame {
+    bit1 fin;
+    bit3 reserved;
+    bit4 opcode;
+    bit1 mask;
+    bit7 len;
+    if (len == 126) { uint16_be len16; }
+    if (len == 127) { uint64_be len64; }
+
+    let length = len < 126 ? len : len == 126 ? len16 : len64;
+
+    if (mask) { uint32_be key; }
+    array<uint8_be, $length> payload;
+};
+```
+
+A calculated variable may stand wherever a field may. It has no type: its value is an integer from -2^63 to 2^64 - 1, and any other result is an error. What comes after it can use it like an integer field: conditions, sizes, offsets, arguments and other calculated variables, also those of a scheme that contains this one, as in `$header.length`. It shares its name space with the fields and parameters of the scheme.
+
+The expression is written like a condition: names have no `$`, and all operators in 4.8 and enum members can be used. It can use fields, parameters and calculated variables before it, and elements of arrays. Unlike a condition, it can also use fields and calculated variables of a conditional block before it. If several branches have the name, it means the one that is there. Using one that is not there is an error, so an expression should choose with `? :`, as `length` does above.
+
+**Names that start with `_`:** Such a calculated variable is only a step in a calculation. It is not part of the value of the scheme: reading does not return it, and it cannot be given when writing. Fields with such names are like all other fields.
+
+**When reading,** the value of the scheme has the calculated variable at its place among the fields.
+
+**When writing,** the value is calculated from the fields and is not written. It may be omitted. If it is given and differs from the calculated one, it is an error. The fields in the calculation are not computed from it, so they must be given if nothing else computes them. If calculated variables of nested schemes decide, over several levels, which sizes there are, an implementation may also need values for these sizes.
+
+**Numbers in text:** `number(FIELD)` is the number that the text of a string field stands for. `number(FIELD, BASE)` reads it with a base from 2 to 36 instead of 10. It can only be used in calculated variables.
+
+```
+scheme TarHeader {
+    string_utf8<100> name;
+    array<uint8_be, 24> mode_and_owner;
+    string_utf8<12> size_text;      // such as "00000001750"
+    array<uint8_be, 376> rest;
+    let size = number(size_text, 8);
+    array<uint8_be, $size> data;
+    array<uint8_be, (512 - $size % 512) % 512> padding;
+};
+```
+
+Spaces and zero characters at both ends of the text are ignored. Then follow an optional `-` and digits. Digits above 9 are the letters from `a` or `A`. Text that has nothing else than spaces and zero characters is the number 0. Any other text is an error if its number is used.
+
 ## 5. Data Instance Definition
 
 After defining schemas, you can define concrete `instance`s of them using a C-style initialization syntax. This is useful for creating default data, test fixtures, or presets that can be compiled into their binary representation.
 
 ### 5.1. Basic Definition
-You can define an instance by providing values for its fields.
+You can define an instance by providing values for its fields. Calculated variables cannot be set.
 
 ```
 <SCHEME_NAME> <INSTANCE_NAME> = {
@@ -672,8 +727,9 @@ The root of a loaded schema.
 Represents a single `scheme` definition.
 - `name` (text): The name of the scheme (e.g., "Player").
 - `parameters` (ordered list of text): The names of the parameters.
-- `body` (ordered list of Field, Conditional or EndianStatement): Every field and `if` chain, in declaration order. This is the authoritative content of the scheme, and serialization follows it.
-- `fields` (map of name to Field): A lookup by name of the fields in `body` that are outside of any conditional. It is derived from `body`.
+- `body` (ordered list of Field, Variable, Conditional or EndianStatement): Every field, calculated variable and `if` chain, in declaration order. This is the authoritative content of the scheme, and serialization follows it.
+- `fields` (map of name to Field): A lookup by name of the fields in `body` that are outside of any conditional. It is derived from `body`. It has no calculated variables.
+- `variables` (map of name to Variable): The same for the calculated variables.
 
 ### 6.3. `Conditional`
 Represents one whole `if`/`else if`/`else` chain.
@@ -682,14 +738,15 @@ Represents one whole `if`/`else if`/`else` chain.
 ### 6.4. `ConditionalBlock`
 Represents one `if`, `else if`, or `else` branch.
 - `condition` (Expression or none): The condition. A single value is represented as a comparison: `if (flag)` has the condition `flag != 0`. For an `else` block, it is absent.
-- `body` (ordered list of Field, Conditional or EndianStatement): The content of the branch in declaration order, including nested conditionals.
+- `body` (ordered list of Field, Variable, Conditional or EndianStatement): The content of the branch in declaration order, including nested conditionals.
 - `fields` (map of name to Field): A lookup by name of the fields directly in `body`.
+- `variables` (map of name to Variable): The same for the calculated variables.
 
-Field names must be unique within a scheme, except that different branches of the same chain may use the same name.
+The names of fields and calculated variables must be unique within a scheme, except that different branches of the same chain may use the same name.
 
 ### 6.5. `Expression`
-Represents a binary operation in a condition, a size, an offset or an argument.
-- `left`, `right`: An `Expression`, a `FieldReference`, an `ElementReference`, a `FunctionCall`, an `EnumMemberReference`, or an integer.
+Represents a binary operation in a condition, a calculated variable, a size, an offset or an argument.
+- `left`, `right`: An `Expression`, a `Choice`, a `FieldReference`, an `ElementReference`, a `FunctionCall`, an `EnumMemberReference`, or an integer.
 - `op` (text): The operator, such as `==`, `&&`, `+` or `<<`.
 
 ### 6.6. `Field`
@@ -729,13 +786,21 @@ Represents a data `instance` definition.
   - `path` (text): The path to the referenced field (e.g., "list_size" or "header.length").
 - **`ElementReference`**: Represents a reference to an element of an array (e.g., `$entries[0].size`).
   - `array` (text): The path to the array (e.g., "entries").
-  - `index` (Expression, FieldReference, ElementReference, FunctionCall, EnumMemberReference or integer): The index.
+  - `index` (Expression, Choice, FieldReference, ElementReference, FunctionCall, EnumMemberReference or integer): The index.
   - `member` (text or none): The path to a field of the element (e.g., "size"), if the elements are schemes.
 - **`FunctionCall`**: Represents a function (e.g., `remaining()`).
-  - `name` (text): `remaining`, `end` or `index`.
+  - `name` (text): `remaining`, `end`, `index` or `number`.
+  - `arguments` (ordered list): For `number`, the FieldReference and the base, which is 10 if the schema has none. Empty for the others.
+- **`Choice`**: Represents `condition ? then : otherwise`.
+  - `condition`, `then`, `otherwise`: Like the sides of an `Expression`.
 - **`EnumMemberReference`**: Represents a reference to a member of an enum (e.g., `PacketType.CHAT_MESSAGE`).
   - `path` (text): The full path to the enum member.
 
 ### 6.10. `EndianStatement`
 Represents `endian = be;` or `endian = le;`.
 - `endian` (text): `be` or `le`.
+
+### 6.11. `Variable`
+Represents a calculated variable, such as `let size = count * 4;`. It is not a `Field`, because it is not in the data.
+- `name` (text): The name of the variable.
+- `value` (Expression, Choice, FieldReference, ElementReference, FunctionCall, EnumMemberReference or integer): The calculation.

@@ -27,11 +27,19 @@ pub fn resolve(sources: &[Source]) -> Result<SchemaCollection> {
     Ok(schema)
 }
 
-/// The fields that are always serialized before the current position.
-type Scope<'a> = HashMap<&'a str, &'a ast::Type>;
+/// What an expression can refer to.
+#[derive(Default)]
+struct Scope<'a> {
+    /// The fields that are always serialized before the current position, the calculated
+    /// variables and the parameters.
+    always: HashMap<&'a str, &'a ast::Type>,
+    /// The fields and variables of the conditional blocks before the current position. Only
+    /// variables can refer to them. Several branches can have the same name.
+    sometimes: HashMap<&'a str, Vec<&'a ast::Type>>,
+}
 
-/// What parameters look like to the expressions that use them.
-static PARAMETER: ast::Type = ast::Type {
+/// What parameters and variables look like to the expressions that use them.
+static NUMBER: ast::Type = ast::Type {
     kind: TypeKind::Integer(IntegerType {
         bits: 64,
         signed: true,
@@ -44,6 +52,8 @@ static PARAMETER: ast::Type = ast::Type {
 #[derive(Clone, Copy, PartialEq)]
 enum Place {
     Condition,
+    /// The calculation of a variable.
+    Variable,
     /// Whether it belongs to the type of an array element.
     Size(Element),
     Argument(Element),
@@ -61,8 +71,8 @@ struct Symbols<'a> {
 
 struct SchemeSymbol<'a> {
     definition: &'a ast::Scheme,
-    /// The fields outside of any conditional.
-    fields: HashMap<&'a str, &'a ast::Type>,
+    /// The fields and variables outside of any conditional.
+    fields: Scope<'a>,
 }
 
 impl<'a> Symbols<'a> {
@@ -88,11 +98,15 @@ impl<'a> Symbols<'a> {
                     Definition::Scheme(scheme) => {
                         let fields = scheme.body.iter().filter_map(|item| match item {
                             ast::Item::Field(f) => Some((f.name.text.as_str(), &f.ty)),
+                            ast::Item::Variable(v) => Some((v.name.text.as_str(), &NUMBER)),
                             ast::Item::Conditional(_) | ast::Item::Endian(_) => None,
                         });
                         let symbol = SchemeSymbol {
                             definition: scheme,
-                            fields: fields.collect(),
+                            fields: Scope {
+                                always: fields.collect(),
+                                sometimes: HashMap::new(),
+                            },
                         };
                         symbols.schemes.insert(&name.text, symbol);
                     }
@@ -122,7 +136,7 @@ impl<'a> Symbols<'a> {
                                 found.push(*name);
                             }
                         }
-                        ast::Item::Field(_) | ast::Item::Endian(_) => {}
+                        ast::Item::Field(_) | ast::Item::Variable(_) | ast::Item::Endian(_) => {}
                         ast::Item::Conditional(branches) => {
                             bodies.extend(branches.iter().map(|b| &b.body));
                         }
@@ -152,20 +166,20 @@ impl<'a> Symbols<'a> {
         match definition {
             Definition::Scheme(scheme) => {
                 let mut used = HashSet::new();
-                let mut scope = Scope::new();
+                let mut scope = Scope::default();
                 for parameter in &scheme.parameters {
                     if !used.insert(parameter.text.as_str()) {
                         let message = format!("parameter `{}` is already defined", parameter.text);
                         return Err(Error::schema(parameter.pos, message));
                     }
-                    scope.insert(&parameter.text, &PARAMETER);
+                    scope.always.insert(&parameter.text, &NUMBER);
                 }
                 check_field_names(&scheme.body, &mut used, &mut Vec::new())?;
                 let parameters = scheme.parameters.iter().map(|p| p.text.clone());
                 schema.schemes.push(Scheme {
                     name: scheme.name.text.clone(),
                     parameters: parameters.collect(),
-                    body: self.body(&scheme.body, &mut scope, &mut false)?,
+                    body: self.body(&scheme.body, &mut scope, &mut false, &mut Vec::new())?,
                 });
             }
             Definition::Enum(definition) => schema.enums.push(enumeration(definition)?),
@@ -178,16 +192,28 @@ impl<'a> Symbols<'a> {
     }
 
     /// `at_end` tells whether something before this point reaches to the end of the data.
+    /// Adds the names of all fields and variables to `declared`.
     fn body(
         &self,
         items: &'a [ast::Item],
         scope: &mut Scope<'a>,
         at_end: &mut bool,
+        declared: &mut Vec<(&'a str, &'a ast::Type)>,
     ) -> Result<Body> {
         let mut body = Body::default();
         let mut added = Vec::new();
+        let mut in_branches = Vec::new();
         for item in items {
             match item {
+                ast::Item::Variable(variable) => {
+                    let name = &variable.name.text;
+                    body.items.push(Item::Variable(Variable {
+                        name: name.clone(),
+                        value: self.operand(&variable.value, scope, Place::Variable)?,
+                    }));
+                    scope.always.insert(name, &NUMBER);
+                    added.push((name.as_str(), &NUMBER));
+                }
                 ast::Item::Field(field) => {
                     let name = &field.name.text;
                     let offset = match &field.offset {
@@ -213,8 +239,8 @@ impl<'a> Symbols<'a> {
                         Some(value) => Some(self.default(&ty, value)?),
                         None => None,
                     };
-                    scope.insert(name, &field.ty);
-                    added.push(name.as_str());
+                    scope.always.insert(name, &field.ty);
+                    added.push((name.as_str(), &field.ty));
                     let name = name.clone();
                     body.items.push(Item::Field(Field {
                         name,
@@ -227,6 +253,7 @@ impl<'a> Symbols<'a> {
                 ast::Item::Endian(endian) => body.items.push(Item::Endian(*endian)),
                 ast::Item::Conditional(branches) => {
                     let before = *at_end;
+                    let mut in_chain = Vec::new();
                     let mut conditional = Conditional {
                         branches: Vec::new(),
                     };
@@ -236,20 +263,32 @@ impl<'a> Symbols<'a> {
                             None => None,
                         };
                         let mut branch_at_end = before;
-                        let body = self.body(&branch.body, scope, &mut branch_at_end)?;
+                        let body =
+                            self.body(&branch.body, scope, &mut branch_at_end, &mut in_chain)?;
                         *at_end |= branch_at_end;
                         conditional
                             .branches
                             .push(ConditionalBlock { condition, body });
                     }
+                    // What one branch declares cannot be there in another one, so this is only
+                    // added now.
+                    for &(name, ty) in &in_chain {
+                        scope.sometimes.entry(name).or_default().push(ty);
+                    }
+                    in_branches.extend(in_chain);
                     body.items.push(Item::Conditional(conditional));
                 }
             }
         }
-        // What a branch declares may be absent, so it is not visible after the branch.
-        for name in added {
-            scope.remove(name);
+        // What a branch declares may be absent, so only variables can use it after the branch.
+        for (name, _) in &added {
+            scope.always.remove(name);
         }
+        for (name, _) in &in_branches {
+            scope.sometimes.remove(name);
+        }
+        declared.extend(added);
+        declared.extend(in_branches);
         Ok(body)
     }
 
@@ -359,8 +398,11 @@ impl<'a> Symbols<'a> {
             Operand::Element(element) => Size::Element(element),
             Operand::Function(function) => Size::Function(function),
             Operand::Expression(e) => Size::Expression(e),
-            Operand::Integer(_) | Operand::EnumMember(_) => {
-                unreachable!("sizes without references are fixed")
+            Operand::Integer(_)
+            | Operand::EnumMember(_)
+            | Operand::Number(_)
+            | Operand::Choice(_) => {
+                unreachable!("sizes without references are fixed, and have no choices")
             }
         })
     }
@@ -372,11 +414,27 @@ impl<'a> Symbols<'a> {
         }
     }
 
-    /// Follows a path from the scope. `None` when its first name is not a field there.
-    fn lookup(&self, path: &ast::Path, scope: &Scope<'a>) -> Result<Option<&'a ast::Type>> {
-        let Some(mut ty) = scope.get(path.segments[0].as_str()).copied() else {
-            return Ok(None);
+    /// Follows a path from the scope. Returns the types that the field can have, which are
+    /// several if branches have the same name. There are none when the first name is not
+    /// there.
+    fn lookup(
+        &self,
+        path: &ast::Path,
+        scope: &Scope<'a>,
+        place: Place,
+    ) -> Result<Vec<&'a ast::Type>> {
+        let name = path.segments[0].as_str();
+        let first = match (scope.always.get(name), scope.sometimes.get(name)) {
+            (Some(ty), _) => std::slice::from_ref(ty),
+            (None, Some(types)) if place == Place::Variable => types,
+            _ => &[],
         };
+        let types = first.iter().map(|ty| self.follow(path, ty));
+        types.collect()
+    }
+
+    /// Follows a path after its first name, whose type is `ty`.
+    fn follow(&self, path: &ast::Path, mut ty: &'a ast::Type) -> Result<&'a ast::Type> {
         for (i, segment) in path.segments.iter().enumerate().skip(1) {
             let scheme = match &unwrap_sized(ty).kind {
                 TypeKind::Named(name, _) => self.schemes.get(name.as_str()),
@@ -387,13 +445,13 @@ impl<'a> Symbols<'a> {
                 let message = format!("`{parent}` is not a scheme, so it has no `{segment}`");
                 return Err(Error::schema(path.pos, message));
             };
-            let Some(field) = scheme.fields.get(segment.as_str()) else {
+            let Some(field) = scheme.fields.always.get(segment.as_str()) else {
                 let message = format!("`{parent}` has no unconditional field `{segment}`");
                 return Err(Error::schema(path.pos, message));
             };
             ty = field;
         }
-        Ok(Some(ty))
+        Ok(ty)
     }
 
     fn operand(&self, e: &ast::Expr, scope: &Scope<'a>, place: Place) -> Result<Operand> {
@@ -409,6 +467,9 @@ impl<'a> Symbols<'a> {
             ast::Expr::Function(function, pos) => {
                 let fail = |message: &str| Err(Error::schema(*pos, message));
                 return match (function, place) {
+                    (Function::Remaining | Function::End, Place::Variable) => {
+                        fail("`remaining()` and `end()` cannot be in the calculation of a variable")
+                    }
                     (Function::Index, Place::Size(true) | Place::Argument(true)) => {
                         Ok(Operand::Function(*function))
                     }
@@ -422,6 +483,36 @@ impl<'a> Symbols<'a> {
                     _ => Ok(Operand::Function(*function)),
                 };
             }
+            ast::Expr::Number(text, base, pos) => {
+                if place != Place::Variable {
+                    let message = "`number()` can only be in the calculation of a variable (`let`)";
+                    return Err(Error::schema(*pos, message));
+                }
+                let types = self.lookup(text, scope, place)?;
+                if types.is_empty() {
+                    return Err(unknown_field(text, place));
+                }
+                let is_text =
+                    |ty: &&ast::Type| matches!(unwrap_sized(ty).kind, TypeKind::String { .. });
+                if !types.iter().all(is_text) {
+                    let message = format!("`{}` is not a string", text.segments.join("."));
+                    return Err(Error::schema(text.pos, message));
+                }
+                return Ok(Operand::Number(TextNumber {
+                    text: FieldReference {
+                        segments: text.segments.clone(),
+                    },
+                    base: *base,
+                }));
+            }
+            ast::Expr::Choice(parts) => {
+                let [condition, then, otherwise] = &**parts;
+                return Ok(Operand::Choice(Box::new(Choice {
+                    condition: self.operand(condition, scope, place)?,
+                    then: self.operand(then, scope, place)?,
+                    otherwise: self.operand(otherwise, scope, place)?,
+                })));
+            }
             ast::Expr::Element(element) => {
                 return self
                     .element(element, scope, place)
@@ -429,14 +520,19 @@ impl<'a> Symbols<'a> {
             }
             ast::Expr::Path(path) => path,
         };
-        if let Some(ty) = self.lookup(path, scope)? {
-            self.check_usable(ty, path, &path.segments.join("."), place)?;
+        let types = self.lookup(path, scope, place)?;
+        if !types.is_empty() {
+            for ty in types {
+                self.check_usable(ty, path, &path.segments.join("."), place)?;
+            }
             return Ok(Operand::Field(FieldReference {
                 segments: path.segments.clone(),
             }));
         }
-        if place != Place::Condition || !self.enums.contains_key(path.segments[0].as_str()) {
-            return Err(unknown_field(path));
+        if !matches!(place, Place::Condition | Place::Variable)
+            || !self.enums.contains_key(path.segments[0].as_str())
+        {
+            return Err(unknown_field(path, place));
         }
         self.enum_member(path).map(Operand::EnumMember)
     }
@@ -447,10 +543,30 @@ impl<'a> Symbols<'a> {
         scope: &Scope<'a>,
         place: Place,
     ) -> Result<ElementReference> {
-        let fail = |message: String| Err(Error::schema(e.array.pos, message));
-        let Some(ty) = self.lookup(&e.array, scope)? else {
-            return Err(unknown_field(&e.array));
+        let types = self.lookup(&e.array, scope, place)?;
+        if types.is_empty() {
+            return Err(unknown_field(&e.array, place));
+        }
+        for ty in types {
+            self.check_element(e, ty, place)?;
+        }
+        if let Some(pos) = measured(&e.index) {
+            let message = "`remaining()` and `end()` cannot be in the index of an element";
+            return Err(Error::schema(pos, message));
+        }
+        let reference = |path: &ast::Path| FieldReference {
+            segments: path.segments.clone(),
         };
+        Ok(ElementReference {
+            array: reference(&e.array),
+            index: self.operand(&e.index, scope, place)?,
+            member: e.member.as_ref().map(reference),
+        })
+    }
+
+    /// Checks that `ty` is an array with elements that `e` can refer to.
+    fn check_element(&self, e: &ast::Element, ty: &'a ast::Type, place: Place) -> Result<()> {
+        let fail = |message: String| Err(Error::schema(e.array.pos, message));
         let name = e.array.segments.join(".");
         let TypeKind::Array { element, .. } = &unwrap_sized(ty).kind else {
             return fail(format!("`{name}` is not an array"));
@@ -465,7 +581,7 @@ impl<'a> Symbols<'a> {
             let Some(scheme) = scheme else {
                 return fail(format!("the elements of `{name}` are not schemes"));
             };
-            let Some(field) = self.lookup(member, &scheme.fields)? else {
+            let Some(field) = self.lookup(member, &scheme.fields, place)?.pop() else {
                 let member = &member.segments[0];
                 return fail(format!(
                     "the elements of `{name}` have no unconditional field `{member}`"
@@ -474,19 +590,7 @@ impl<'a> Symbols<'a> {
             ty = field;
             text = format!("{text}.{}", member.segments.join("."));
         }
-        self.check_usable(ty, &e.array, &text, place)?;
-        if let Some(pos) = measured(&e.index) {
-            let message = "`remaining()` and `end()` cannot be in the index of an element";
-            return Err(Error::schema(pos, message));
-        }
-        let reference = |path: &ast::Path| FieldReference {
-            segments: path.segments.clone(),
-        };
-        Ok(ElementReference {
-            array: reference(&e.array),
-            index: self.operand(&e.index, scope, place)?,
-            member: e.member.as_ref().map(reference),
-        })
+        self.check_usable(ty, &e.array, &text, place)
     }
 
     /// Checks that an expression can calculate with a field. `name` is how messages call it.
@@ -512,7 +616,9 @@ impl<'a> Symbols<'a> {
                 format!("`{name}` is not an integer or an enum, so a condition cannot use it")
             }
             Place::Size(_) => format!("`{name}` is not an integer field"),
-            Place::Argument(_) => format!("`{name}` is not an integer or an enum"),
+            Place::Variable | Place::Argument(_) => {
+                format!("`{name}` is not an integer or an enum")
+            }
         };
         Err(Error::schema(path.pos, message))
     }
@@ -649,6 +755,10 @@ impl<'a> Symbols<'a> {
                 return Err(Error::schema(name.pos, message));
             }
             let Some(candidates) = fields.get(name.text.as_str()) else {
+                if has_variable(&self.schemes[scheme].definition.body, &name.text) {
+                    let message = format!("`{}` is calculated, so it cannot be set", name.text);
+                    return Err(Error::schema(name.pos, message));
+                }
                 let message = format!("scheme `{scheme}` has no field `{}`", name.text);
                 return Err(Error::schema(name.pos, message));
             };
@@ -794,7 +904,7 @@ impl<'a> Symbols<'a> {
 fn always_contained(scheme: &ast::Scheme) -> Vec<&ast::Type> {
     let fields = scheme.body.iter().filter_map(|item| match item {
         ast::Item::Field(field) => Some(unwrap_sized(&field.ty)),
-        ast::Item::Conditional(_) | ast::Item::Endian(_) => None,
+        ast::Item::Variable(_) | ast::Item::Conditional(_) | ast::Item::Endian(_) => None,
     });
     let unwrapped = fields.filter_map(|mut ty| {
         while let TypeKind::Array { element, size } = &ty.kind {
@@ -815,7 +925,7 @@ fn all_fields<'a>(items: &'a [ast::Item], fields: &mut HashMap<&'a str, Vec<&'a 
             ast::Item::Field(field) => {
                 fields.entry(&field.name.text).or_default().push(&field.ty);
             }
-            ast::Item::Endian(_) => {}
+            ast::Item::Variable(_) | ast::Item::Endian(_) => {}
             ast::Item::Conditional(branches) => {
                 for branch in branches {
                     all_fields(&branch.body, fields);
@@ -823,6 +933,15 @@ fn all_fields<'a>(items: &'a [ast::Item], fields: &mut HashMap<&'a str, Vec<&'a 
             }
         }
     }
+}
+
+/// Whether a calculated variable has this name, also in conditional blocks.
+fn has_variable(items: &[ast::Item], name: &str) -> bool {
+    items.iter().any(|item| match item {
+        ast::Item::Variable(variable) => variable.name.text == name,
+        ast::Item::Field(_) | ast::Item::Endian(_) => false,
+        ast::Item::Conditional(branches) => branches.iter().any(|b| has_variable(&b.body, name)),
+    })
 }
 
 /// Checks that names are unique, except between branches of one chain. Adds the
@@ -834,8 +953,8 @@ fn check_field_names<'a>(
 ) -> Result<()> {
     for item in items {
         match item {
-            ast::Item::Field(field) => {
-                let name = &field.name;
+            ast::Item::Field(ast::Field { name, .. })
+            | ast::Item::Variable(ast::Variable { name, .. }) => {
                 if !used.insert(&name.text) {
                     let message = format!("field `{}` is already defined", name.text);
                     return Err(Error::schema(name.pos, message));
@@ -901,6 +1020,7 @@ fn measured(e: &ast::Expr) -> Option<Pos> {
         ast::Expr::Function(Function::Remaining | Function::End, pos) => Some(*pos),
         ast::Expr::Binary(left, _, right) => measured(left).or_else(|| measured(right)),
         ast::Expr::Element(element) => measured(&element.index),
+        ast::Expr::Choice(parts) => parts.iter().find_map(measured),
         _ => None,
     }
 }
@@ -909,7 +1029,12 @@ fn measured(e: &ast::Expr) -> Option<Pos> {
 fn constant(e: &ast::Expr) -> Option<std::result::Result<i128, &'static str>> {
     match e {
         ast::Expr::Integer(value) => Some(Ok(*value)),
-        ast::Expr::Path(_) | ast::Expr::Element(_) | ast::Expr::Function(..) => None,
+        ast::Expr::Path(_)
+        | ast::Expr::Element(_)
+        | ast::Expr::Function(..)
+        | ast::Expr::Number(..)
+        // Only conditions and variables have choices, and those are not calculated here.
+        | ast::Expr::Choice(_) => None,
         ast::Expr::Binary(left, op, right) => {
             let (left, right) = (constant(left)?, constant(right)?);
             Some(left.and_then(|left| right.and_then(|right| op.apply(left, right))))
@@ -942,11 +1067,12 @@ fn unwrap_sized(ty: &ast::Type) -> &ast::Type {
     }
 }
 
-fn unknown_field(path: &ast::Path) -> Error {
-    let message = format!(
-        "no field `{}` is always serialized before this point",
-        path.segments[0]
-    );
+fn unknown_field(path: &ast::Path, place: Place) -> Error {
+    let name = &path.segments[0];
+    let message = match place {
+        Place::Variable => format!("there is no field `{name}` before this point"),
+        _ => format!("no field `{name}` is always serialized before this point"),
+    };
     Error::schema(path.pos, message)
 }
 

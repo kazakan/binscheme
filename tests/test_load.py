@@ -223,3 +223,28 @@ def test_elements_and_functions():
     branch = conditional.branches[0]
     assert branch.condition.left == ds.ElementReference("es", 0, "size")
     assert branch.fields["rest"].type.size == ds.FunctionCall("remaining")
+
+
+def test_calculated_variables_are_not_fields():
+    schema = loads(
+        """
+        scheme S {
+            uint8_be a;
+            string_utf8<3> t;
+            let _b = a ? number(t) : 2;
+            if (_b > 1) { let c = a + 1; uint8_be d; }
+            let e = number(t, 8);
+        }
+        """
+    )
+    scheme = schema.schemes["S"]
+    a, t = ds.FieldReference("a"), ds.FieldReference("t")
+    hidden = ds.Variable("_b", ds.Choice(a, ds.FunctionCall("number", [t, 10]), 2))
+    assert scheme.body[2] == hidden
+    assert hidden.hidden and not scheme.variables["e"].hidden
+    assert list(scheme.fields) == ["a", "t"]
+    assert list(scheme.variables) == ["_b", "e"]
+    assert [f.name for f in scheme.iter_fields()] == ["a", "t", "d"]
+    assert [v.name for v in scheme.iter_variables()] == ["_b", "c", "e"]
+    assert scheme.variables["e"].value == ds.FunctionCall("number", [t, 8])
+    assert scheme.body[3].branches[0].variables["c"].value == ds.Expression(a, "+", 1)

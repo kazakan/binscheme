@@ -9,10 +9,11 @@ use std::collections::{HashMap, HashSet};
 
 use std::sync::Arc;
 
+use super::variable::{self, ABSENT};
 use crate::model::{
-    BaseType, Body, Conditional, ElementReference, Encoding, Endian, Expression, FieldReference,
-    Function, IntegerType, Item, Operand, Operator, SchemaCollection, Size, Type, Value,
-    VarintType,
+    BaseType, Body, Choice, Conditional, ElementReference, Encoding, Endian, Expression,
+    FieldReference, Function, IntegerType, Item, Operand, Operator, SchemaCollection, Size,
+    TextNumber, Type, Value, VarintType,
 };
 
 /// An index into [`Program::names`].
@@ -77,7 +78,10 @@ impl EnumPlan {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub(super) enum Node {
+    /// A field or a calculated variable.
     Field(FieldPlan),
+    /// A calculated variable that is not part of the value.
+    Hidden(FieldPlan),
     Conditional(Vec<Branch>),
     Endian(Endian),
 }
@@ -88,6 +92,8 @@ pub(super) struct Branch {
     /// How the schema writes the condition, if it depends on the end of the region. Then
     /// it cannot be evaluated while writing.
     pub measured: Option<String>,
+    /// The slots of what is in `body`, if variables after it refer to them.
+    pub optional: Vec<usize>,
     pub body: Vec<Node>,
 }
 
@@ -162,7 +168,7 @@ impl<'a> Scope<'a> {
     }
 }
 
-/// A condition, a size, an offset or an argument.
+/// A condition, a size, an offset, an argument or the calculation of a variable.
 #[derive(Debug, Clone)]
 pub(super) enum Expr {
     Constant(i128),
@@ -171,6 +177,13 @@ pub(super) enum Expr {
     Element(usize, Box<Expr>),
     Function(Function),
     Binary(Box<Expr>, Operator, Box<Expr>),
+    /// The first expression if the slot is not [`ABSENT`], otherwise the second one. The
+    /// first one refers to a field of a conditional block.
+    Optional(usize, Box<[Expr; 2]>),
+    /// The number in a text, which a slot holds as described in [`variable`].
+    Number(usize),
+    /// A condition and the values if it is true and if it is not.
+    Choice(Box<[Expr; 3]>),
     /// A calculation that has failed.
     Problem(&'static str),
 }
@@ -198,7 +211,32 @@ impl Expr {
             Self::Function(Function::End) => Ok(scope.extent.end()),
             Self::Function(Function::Index) => Ok(scope.arrays.index as i128),
             Self::Problem(problem) => Err(problem),
+            Self::Number(slot) => variable::number(scope.slots[*slot]),
+            Self::Optional(..) | Self::Choice(_) => self.choose(scope)?.evaluate(scope),
             Self::Constant(_) | Self::Slot(_) | Self::Binary(..) => self.evaluate(scope),
+        }
+    }
+
+    /// The part of a choice that applies.
+    fn choose(&self, scope: &Scope) -> Result<&Self, &'static str> {
+        match self {
+            Self::Optional(slot, parts) => {
+                let [field, otherwise] = &**parts;
+                Ok(if scope.slots[*slot] != ABSENT {
+                    field
+                } else {
+                    otherwise
+                })
+            }
+            Self::Choice(parts) => {
+                let [condition, then, otherwise] = &**parts;
+                Ok(if condition.evaluate(scope)? != 0 {
+                    then
+                } else {
+                    otherwise
+                })
+            }
+            _ => unreachable!("only these are choices"),
         }
     }
 
@@ -221,8 +259,14 @@ impl Expr {
         match self {
             Self::Function(function) => *function != Function::Index,
             // The loader checks that an index does not depend on it.
-            Self::Constant(_) | Self::Slot(_) | Self::Element(..) | Self::Problem(_) => false,
+            Self::Constant(_)
+            | Self::Slot(_)
+            | Self::Element(..)
+            | Self::Optional(..)
+            | Self::Number(_)
+            | Self::Problem(_) => false,
             Self::Binary(left, _, right) => left.is_measured() || right.is_measured(),
+            Self::Choice(parts) => parts.iter().any(Self::is_measured),
         }
     }
 
@@ -245,6 +289,19 @@ impl Expr {
                     _ => Self::Binary(Box::new(left), *op, Box::new(right)),
                 }
             }
+            Self::Choice(parts) if self.is_measured() => {
+                let [condition, then, otherwise] = &**parts;
+                match condition.fold(scope, position) {
+                    Self::Constant(0) => otherwise.fold(scope, position),
+                    Self::Constant(_) => then.fold(scope, position),
+                    Self::Problem(problem) => Self::Problem(problem),
+                    condition => Self::Choice(Box::new([
+                        condition,
+                        then.fold(scope, position),
+                        otherwise.fold(scope, position),
+                    ])),
+                }
+            }
             _ => match self.evaluate(scope) {
                 Ok(value) => Self::Constant(value),
                 Err(problem) => Self::Problem(problem),
@@ -256,15 +313,46 @@ impl Expr {
     pub fn each_slot(&self, visit: &mut impl FnMut(usize)) {
         match self {
             Self::Constant(_) | Self::Function(_) | Self::Problem(_) => {}
-            Self::Slot(slot) => visit(*slot),
+            Self::Slot(slot) | Self::Number(slot) => visit(*slot),
             Self::Element(slot, index) => {
                 visit(*slot);
                 index.each_slot(visit);
             }
+            Self::Optional(..) | Self::Choice(_) => self.each_slot_in_parts(visit),
             Self::Binary(left, _, right) => {
                 left.each_slot(visit);
                 right.each_slot(visit);
             }
+        }
+    }
+
+    fn each_slot_in_parts(&self, visit: &mut impl FnMut(usize)) {
+        let parts = match self {
+            Self::Optional(_, parts) => &parts[..],
+            Self::Choice(parts) => &parts[..],
+            _ => &[],
+        };
+        parts.iter().for_each(|e| e.each_slot(visit));
+    }
+
+    /// Calls `visit` with the slots that may be [`ABSENT`].
+    fn each_optional(&self, visit: &mut impl FnMut(usize)) {
+        match self {
+            Self::Constant(_)
+            | Self::Slot(_)
+            | Self::Number(_)
+            | Self::Function(_)
+            | Self::Problem(_) => {}
+            Self::Element(_, index) => index.each_optional(visit),
+            Self::Optional(slot, parts) => {
+                visit(*slot);
+                parts.iter().for_each(|e| e.each_optional(visit));
+            }
+            Self::Binary(left, _, right) => {
+                left.each_optional(visit);
+                right.each_optional(visit);
+            }
+            Self::Choice(parts) => parts.iter().for_each(|e| e.each_optional(visit)),
         }
     }
 
@@ -280,9 +368,13 @@ impl Expr {
     /// results lead to the same target, and only some of them may be possible.
     fn solve_range(&self, slot: usize, target: Range, scope: &Scope) -> Option<Solution> {
         let (left, op, right) = match self {
-            Self::Constant(_) | Self::Element(..) | Self::Function(_) | Self::Problem(_) => {
-                return None;
-            }
+            Self::Constant(_)
+            | Self::Element(..)
+            | Self::Function(_)
+            | Self::Optional(..)
+            | Self::Number(_)
+            | Self::Choice(_)
+            | Self::Problem(_) => return None,
             Self::Slot(_) => {
                 return Some(Solution {
                     exact: true,
@@ -535,8 +627,10 @@ pub(super) struct FieldPlan {
     pub new_run: bool,
     /// The slot for the value of an integer, bit or enum field.
     pub slot: Option<usize>,
-    /// What expressions need from a scheme or an array, if they need something.
+    /// What expressions need from a scheme, an array or a string, if they need something.
     pub kept: Option<Box<Kept>>,
+    /// Whether `kept` has calculated variables, which the caller does not have to give.
+    pub has_variables: bool,
 }
 
 #[derive(Debug, Default)]
@@ -546,6 +640,8 @@ pub(super) struct Kept {
     /// For an array, also in a region: the slots for lists of its values. If the elements
     /// are schemes, also the slot there that has the value.
     pub collects: Vec<(Option<usize>, usize)>,
+    /// For a string, also in a region: pairs of a base and a slot for the number in the text.
+    pub numbers: Vec<(u32, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -574,6 +670,8 @@ pub(super) enum TypePlan {
         inner: Box<TypePlan>,
         size: SizePlan,
     },
+    /// A calculated variable, which takes no bytes. Only the type of a field.
+    Variable(Expr),
 }
 
 #[derive(Debug, Clone)]
@@ -610,6 +708,10 @@ pub(super) struct SlotPlan {
     pub default: Option<i128>,
     /// Whether a size depends on it, so that it may have to be computed when writing.
     pub in_size: bool,
+    /// The base, if this is the number in the text of a string.
+    pub number: Option<u32>,
+    /// Whether this is a calculated variable.
+    pub calculated: bool,
 }
 
 impl Program {
@@ -648,6 +750,21 @@ impl Program {
         }
         let slot_plans = slot_plans(&schemes, &origins);
         for (scheme, plans) in schemes.iter_mut().zip(slot_plans) {
+            each_field_mut(&mut scheme.body, &mut |field| {
+                field.has_variables = field.kept.as_ref().is_some_and(|kept| {
+                    let mut slots = kept.slots();
+                    slots.any(|slot| plans[slot].calculated)
+                });
+            });
+            let mut optional = HashSet::new();
+            each_field_mut(&mut scheme.body, &mut |field| {
+                if let TypePlan::Variable(e) = &field.ty {
+                    e.each_optional(&mut |slot| {
+                        optional.insert(slot);
+                    });
+                }
+            });
+            set_optional(&mut scheme.body, &optional, &mut Vec::new());
             scheme.slot_plans = plans;
         }
         set_plain_sizes(&mut schemes);
@@ -716,18 +833,21 @@ impl Program {
 }
 
 /// A value that is needed later: a field of the scheme, by its number, and for a
-/// scheme field the slot in that scheme.
+/// scheme field the slot in that scheme. For the number in a string, the base.
 type Need = (usize, Option<usize>);
 
-/// What parameters look like to the expressions that use them.
-static PARAMETER: Type = Type::Bit { bits: 64 };
+/// A name, and the number and the type of its field.
+type Declared<'a> = (&'a str, (usize, &'a Type));
+
+/// What parameters and variables look like to the expressions that use them.
+static NUMBER: Type = Type::Bit { bits: 64 };
 
 struct Compiler<'a> {
     schema: &'a SchemaCollection,
     scheme_ids: HashMap<&'a str, usize>,
     scheme_names: Vec<&'a str>,
     enum_ids: HashMap<&'a str, EnumId>,
-    /// For each scheme, its unconditional fields with their numbers and types.
+    /// For each scheme, its unconditional fields and variables with their numbers and types.
     fields: Vec<HashMap<&'a str, (usize, &'a Type)>>,
     /// For each scheme, the slot of each need.
     slots: Vec<HashMap<Need, usize>>,
@@ -735,7 +855,14 @@ struct Compiler<'a> {
     name_ids: HashMap<&'a str, NameId>,
 }
 
-type Names<'a> = HashMap<&'a str, (usize, &'a Type)>;
+/// The fields that an expression can refer to, with their numbers and types.
+#[derive(Default)]
+struct Names<'a> {
+    always: HashMap<&'a str, (usize, &'a Type)>,
+    /// Those of the conditional blocks before the expression, which may not be there.
+    /// Several branches can have the same name.
+    sometimes: HashMap<&'a str, Vec<(usize, &'a Type)>>,
+}
 
 impl<'a> Compiler<'a> {
     fn new(schema: &'a SchemaCollection) -> Self {
@@ -747,6 +874,10 @@ impl<'a> Compiler<'a> {
                 match item {
                     Item::Field(field) => {
                         fields.insert(field.name.as_str(), (number, &field.ty));
+                        number += 1;
+                    }
+                    Item::Variable(variable) => {
+                        fields.insert(variable.name.as_str(), (number, &NUMBER));
                         number += 1;
                     }
                     Item::Conditional(conditional) => number += count_fields(conditional),
@@ -786,25 +917,30 @@ impl<'a> Compiler<'a> {
 
     fn scheme_body(&mut self, scheme: usize, body: &'a Body) -> Vec<Node> {
         let parameters = self.parameters(scheme).iter().enumerate();
-        let mut scope = parameters
-            .map(|(i, name)| (name.as_str(), (usize::MAX - i, &PARAMETER)))
-            .collect();
-        self.body(scheme, body, &mut scope, &mut 0)
+        let parameters = parameters.map(|(i, name)| (name.as_str(), (usize::MAX - i, &NUMBER)));
+        let mut scope = Names {
+            always: parameters.collect(),
+            ..Names::default()
+        };
+        self.body(scheme, body, &mut scope, &mut 0, &mut Vec::new())
     }
 
     fn parameters(&self, scheme: usize) -> &'a [String] {
         &self.schema.schemes[self.scheme_names[scheme]].parameters
     }
 
+    /// Adds the names of all fields and variables to `declared`.
     fn body(
         &mut self,
         scheme: usize,
         body: &'a Body,
         scope: &mut Names<'a>,
         number: &mut usize,
+        declared: &mut Vec<Declared<'a>>,
     ) -> Vec<Node> {
         let mut nodes = Vec::new();
-        let mut added = Vec::new();
+        let mut added: Vec<Declared> = Vec::new();
+        let mut in_branches: Vec<Declared> = Vec::new();
         // Whether the last item was a bit field or an array of a bit type.
         let mut in_run = false;
         for item in &body.items {
@@ -816,8 +952,8 @@ impl<'a> Compiler<'a> {
                     let offset = offset.map(|e| self.operand(scheme, e, scope));
                     let new_run = is_bits && (!in_run || offset.is_some());
                     in_run = is_bits && offset.is_none();
-                    scope.insert(&field.name, (*number, &field.ty));
-                    added.push(field.name.as_str());
+                    scope.always.insert(&field.name, (*number, &field.ty));
+                    added.push((&field.name, (*number, &field.ty)));
                     *number += 1;
                     nodes.push(Node::Field(FieldPlan {
                         name: self.name(&field.name),
@@ -837,7 +973,34 @@ impl<'a> Compiler<'a> {
                         new_run,
                         slot: None,
                         kept: None,
+                        has_variables: false,
                     }));
+                }
+                // This does not end a run of bits.
+                Item::Variable(variable) => {
+                    let e = self.operand(scheme, &variable.value, scope);
+                    scope.always.insert(&variable.name, (*number, &NUMBER));
+                    added.push((&variable.name, (*number, &NUMBER)));
+                    *number += 1;
+                    let plan = FieldPlan {
+                        name: self.name(&variable.name),
+                        number: 0,
+                        ty: TypePlan::Variable(e),
+                        default: None,
+                        default_integer: None,
+                        constant: false,
+                        offset: None,
+                        dynamic: false,
+                        new_run: false,
+                        slot: None,
+                        kept: None,
+                        has_variables: false,
+                    };
+                    nodes.push(if variable.is_hidden() {
+                        Node::Hidden(plan)
+                    } else {
+                        Node::Field(plan)
+                    });
                 }
                 Item::Endian(endian) => {
                     in_run = false;
@@ -846,25 +1009,36 @@ impl<'a> Compiler<'a> {
                 Item::Conditional(conditional) => {
                     in_run = false;
                     let mut branches = Vec::new();
+                    let mut in_chain = Vec::new();
                     for block in &conditional.branches {
                         let condition = block.condition.as_ref();
                         let condition = condition.map(|c| self.condition(scheme, c, scope));
-                        let body = self.body(scheme, &block.body, scope, number);
+                        let body = self.body(scheme, &block.body, scope, number, &mut in_chain);
                         let measured = condition.as_ref().is_some_and(Expr::is_measured);
                         let text = |c: &Expression| show_condition(c);
                         branches.push(Branch {
                             condition,
                             measured: block.condition.as_ref().filter(|_| measured).map(text),
+                            optional: Vec::new(),
                             body,
                         });
                     }
+                    for &(name, field) in &in_chain {
+                        scope.sometimes.entry(name).or_default().push(field);
+                    }
+                    in_branches.extend(in_chain);
                     nodes.push(Node::Conditional(branches));
                 }
             }
         }
-        for name in added {
-            scope.remove(name);
+        for (name, _) in &added {
+            scope.always.remove(name);
         }
+        for (name, _) in &in_branches {
+            scope.sometimes.remove(name);
+        }
+        declared.extend(added);
+        declared.extend(in_branches);
         nodes
     }
 
@@ -890,7 +1064,10 @@ impl<'a> Compiler<'a> {
                 let size = match (size, &*element) {
                     (Size::Until(condition), &TypePlan::Scheme(id, _)) => {
                         // The condition refers to the fields of the element.
-                        let fields = self.fields[id].clone();
+                        let fields = Names {
+                            always: self.fields[id].clone(),
+                            ..Names::default()
+                        };
                         let text = show_condition(condition);
                         let condition = self.condition(id, condition, &fields);
                         let measured = condition.is_measured();
@@ -915,7 +1092,9 @@ impl<'a> Compiler<'a> {
         let operand = match size {
             Size::Fixed(size) => return SizePlan::Fixed(*size),
             Size::Field(field) => {
-                return SizePlan::Slot(self.slot(scheme, field, None, scope), field.path());
+                let first = scope.always[field.segments[0].as_str()];
+                let slot = self.slot(scheme, first, &field.segments[1..], None);
+                return SizePlan::Slot(slot, field.path());
             }
             Size::Expression(e) => Operand::Expression(e.clone()),
             Size::Element(element) => Operand::Element(element.clone()),
@@ -941,15 +1120,38 @@ impl<'a> Compiler<'a> {
     fn operand(&mut self, scheme: usize, operand: &Operand, scope: &Names<'a>) -> Expr {
         match operand {
             Operand::Expression(e) => self.condition(scheme, e, scope),
-            Operand::Field(field) => Expr::Slot(self.slot(scheme, field, None, scope)),
+            Operand::Field(field) => self.reference(field, scope, |compiler, first| {
+                let slot = compiler.slot(scheme, first, &field.segments[1..], None);
+                (slot, Expr::Slot(slot))
+            }),
+            Operand::Number(TextNumber { text, base }) => {
+                self.reference(text, scope, |compiler, first| {
+                    let slot = compiler.slot(scheme, first, &text.segments[1..], Some(*base));
+                    (slot, Expr::Number(slot))
+                })
+            }
+            Operand::Choice(choice) => {
+                let Choice {
+                    condition,
+                    then,
+                    otherwise,
+                } = &**choice;
+                let parts = [condition, then, otherwise];
+                Expr::Choice(Box::new(parts.map(|e| self.operand(scheme, e, scope))))
+            }
             Operand::Element(element) => {
                 let ElementReference {
                     array,
                     index,
                     member,
                 } = &**element;
-                let index = Box::new(self.operand(scheme, index, scope));
-                Expr::Element(self.slot(scheme, array, member.as_ref(), scope), index)
+                let index = self.operand(scheme, index, scope);
+                let member = member.iter().flat_map(|m| &m.segments);
+                let rest: Vec<_> = array.segments[1..].iter().chain(member).cloned().collect();
+                self.reference(array, scope, |compiler, first| {
+                    let slot = compiler.slot(scheme, first, &rest, None);
+                    (slot, Expr::Element(slot, Box::new(index.clone())))
+                })
             }
             Operand::Function(function) => Expr::Function(*function),
             Operand::EnumMember(m) => {
@@ -959,35 +1161,51 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// The slot in `scheme` for the field that a path refers to. `member` is a field of the
-    /// elements of an array.
+    /// An expression for the field that the first name on a path refers to. `compile` makes
+    /// it for a field with this number and type, and returns it with its slot.
+    fn reference(
+        &mut self,
+        field: &FieldReference,
+        scope: &Names<'a>,
+        mut compile: impl FnMut(&mut Self, (usize, &'a Type)) -> (usize, Expr),
+    ) -> Expr {
+        let name = field.segments[0].as_str();
+        if let Some(first) = scope.always.get(name) {
+            return compile(self, *first).1;
+        }
+        let none = Expr::Problem("it uses a field that is not there");
+        let fields = scope.sometimes[name].iter();
+        fields.rfold(none, |otherwise, first| {
+            let (slot, field) = compile(self, *first);
+            Expr::Optional(slot, Box::new([field, otherwise]))
+        })
+    }
+
+    /// The slot in `scheme` for the field at the end of a path. `first` is the number and
+    /// the type of the first field, and `rest` the names after it. `base` is for the number
+    /// in a string.
     fn slot(
         &mut self,
         scheme: usize,
-        field: &FieldReference,
-        member: Option<&FieldReference>,
-        scope: &Names<'a>,
+        (number, mut ty): (usize, &'a Type),
+        rest: &[String],
+        base: Option<u32>,
     ) -> usize {
         // The scheme and the field number of every step on the path.
-        let (number, mut ty) = scope[field.segments[0].as_str()];
         let mut steps = vec![(scheme, number)];
-        let member = member.iter().flat_map(|m| &m.segments);
-        for segment in field.segments[1..].iter().chain(member) {
+        for segment in rest {
             while let Type::Sized { inner, .. } | Type::Array { element: inner, .. } = ty {
                 ty = inner;
             }
             let Type::Scheme { name, .. } = ty else {
-                unreachable!(
-                    "the loader checks that `{name}` is a scheme",
-                    name = field.path()
-                );
+                unreachable!("the loader checks that only schemes have `{segment}`");
             };
             let id = self.scheme_ids[name.as_str()];
             let (number, next) = self.fields[id][segment.as_str()];
             steps.push((id, number));
             ty = next;
         }
-        let mut inner = None;
+        let mut inner = base.map(|base| base as usize);
         for (scheme, number) in steps.into_iter().rev() {
             let slots = &mut self.slots[scheme];
             let next = slots.len();
@@ -1000,7 +1218,7 @@ impl<'a> Compiler<'a> {
 fn count_fields(conditional: &Conditional) -> usize {
     let items = conditional.branches.iter().flat_map(|b| &b.body.items);
     let counts = items.map(|item| match item {
-        Item::Field(_) => 1,
+        Item::Field(_) | Item::Variable(_) => 1,
         Item::Endian(_) => 0,
         Item::Conditional(inner) => count_fields(inner),
     });
@@ -1053,7 +1271,29 @@ fn set_slots(
                     };
                     Origin::List(field.name, *number, scheme.zip(inner), enumeration)
                 }
+                (Some(base), TypePlan::String { .. }) => {
+                    let base = base as u32;
+                    field
+                        .kept
+                        .get_or_insert_default()
+                        .numbers
+                        .push((base, slot));
+                    Origin::Field(SlotPlan {
+                        path: vec![field.name],
+                        element: None,
+                        numbers: vec![*number],
+                        enumeration: None,
+                        default: match &field.default {
+                            Some(Value::String(text)) => Some(variable::text_slot(text, base)),
+                            _ => None,
+                        },
+                        in_size: false,
+                        number: Some(base),
+                        calculated: false,
+                    })
+                }
                 (_, ty) => {
+                    let calculated = matches!(ty, TypePlan::Variable(_));
                     field.slot = Some(slot);
                     let enumeration = match ty {
                         TypePlan::Enum(id, _) => Some(*id),
@@ -1066,6 +1306,8 @@ fn set_slots(
                         enumeration,
                         default: field.default_integer,
                         in_size: false,
+                        number: None,
+                        calculated,
                     })
                 }
             };
@@ -1076,10 +1318,11 @@ fn set_slots(
     each_field_mut(body, &mut visit);
 }
 
+/// Also visits the variables that are not part of the value.
 fn each_field_mut(body: &mut [Node], visit: &mut impl FnMut(&mut FieldPlan)) {
     for node in body {
         match node {
-            Node::Field(field) => visit(field),
+            Node::Field(field) | Node::Hidden(field) => visit(field),
             Node::Endian(_) => {}
             Node::Conditional(branches) => {
                 for branch in branches {
@@ -1094,10 +1337,36 @@ pub(super) fn each_field<'a>(body: &'a [Node], visit: &mut impl FnMut(&'a FieldP
     for node in body {
         match node {
             Node::Field(field) => visit(field),
-            Node::Endian(_) => {}
+            Node::Hidden(_) | Node::Endian(_) => {}
             Node::Conditional(branches) => {
                 for branch in branches {
                     each_field(&branch.body, visit);
+                }
+            }
+        }
+    }
+}
+
+/// Sets [`Branch::optional`]. Adds the slots of everything in the body that are in
+/// `optional` to `found`.
+fn set_optional(body: &mut [Node], optional: &HashSet<usize>, found: &mut Vec<usize>) {
+    for node in body {
+        match node {
+            Node::Field(field) | Node::Hidden(field) => {
+                let kept = field.kept.iter().flat_map(|kept| kept.slots());
+                found.extend(
+                    field
+                        .slot
+                        .into_iter()
+                        .chain(kept)
+                        .filter(|s| optional.contains(s)),
+                );
+            }
+            Node::Endian(_) => {}
+            Node::Conditional(branches) => {
+                for branch in branches {
+                    set_optional(&mut branch.body, optional, &mut branch.optional);
+                    found.extend(&branch.optional);
                 }
             }
         }
@@ -1120,7 +1389,10 @@ fn set_plain_sizes(schemes: &mut [SchemePlan]) {
                 fields.push((field.name, field.ty.clone()));
             }
             field.ty.each_size(&mut |size| {
-                plain &= matches!(size, SizePlan::Slot(..));
+                plain &= match size {
+                    SizePlan::Slot(slot, _) => !scheme.slot_plans[*slot].calculated,
+                    _ => false,
+                };
             });
         });
         plain.then_some(fields)
@@ -1190,6 +1462,8 @@ fn slot_plans(schemes: &[SchemePlan], origins: &[HashMap<usize, Origin>]) -> Vec
                             enumeration: *enumeration,
                             default: None,
                             in_size,
+                            number: None,
+                            calculated: false,
                         };
                     };
                     (scheme, slot) = *inner;
@@ -1215,6 +1489,8 @@ fn slot_plans(schemes: &[SchemePlan], origins: &[HashMap<usize, Origin>]) -> Vec
                         enumeration: None,
                         default: None,
                         in_size,
+                        number: None,
+                        calculated: false,
                     };
                 }
             }
@@ -1229,9 +1505,19 @@ fn slot_plans(schemes: &[SchemePlan], origins: &[HashMap<usize, Origin>]) -> Vec
 pub(super) fn sets_endian(body: &[Node]) -> bool {
     body.iter().any(|node| match node {
         Node::Endian(_) => true,
-        Node::Field(_) => false,
+        Node::Field(_) | Node::Hidden(_) => false,
         Node::Conditional(branches) => branches.iter().any(|b| sets_endian(&b.body)),
     })
+}
+
+impl Kept {
+    /// The slots that this sets.
+    pub fn slots(&self) -> impl Iterator<Item = usize> + '_ {
+        let exports = self.exports.iter().map(|e| e.1);
+        let collects = self.collects.iter().map(|c| c.1);
+        let numbers = self.numbers.iter().map(|n| n.1);
+        exports.chain(collects).chain(numbers)
+    }
 }
 
 impl TypePlan {
@@ -1327,10 +1613,23 @@ fn show(operand: &Operand) -> String {
             )
         }
         Operand::Function(function) => format!("{}()", function.as_str()),
+        Operand::Number(number) => format!("number({}, {})", number.text.path(), number.base),
+        Operand::Choice(choice) => {
+            let part = |part: &Operand| match part {
+                Operand::Choice(_) => format!("({})", show(part)),
+                _ => show(part),
+            };
+            format!(
+                "{} ? {} : {}",
+                part(&choice.condition),
+                part(&choice.then),
+                part(&choice.otherwise)
+            )
+        }
         Operand::EnumMember(member) => member.path(),
         Operand::Expression(e) => {
             let side = |side: &Operand| match side {
-                Operand::Expression(_) => format!("({})", show(side)),
+                Operand::Expression(_) | Operand::Choice(_) => format!("({})", show(side)),
                 _ => show(side),
             };
             format!("{} {} {}", side(&e.left), e.op, side(&e.right))
@@ -1380,6 +1679,7 @@ pub(super) fn fixed_levels(ty: &TypePlan, schemes: &[SchemePlan]) -> Option<usiz
         TypePlan::Scheme(id, arguments) if arguments.is_empty() => schemes[*id].fixed_levels,
         TypePlan::Scheme(..)
         | TypePlan::Sized { .. }
+        | TypePlan::Variable(_)
         | TypePlan::Varint(_)
         | TypePlan::Enum(_, BaseType::Varint(_)) => None,
         // Without a byte order, these cannot be read.
@@ -1418,7 +1718,7 @@ fn inner_first(schemes: &[SchemePlan]) -> Vec<usize> {
                         found.push(*id);
                     }
                 }
-                Node::Endian(_) => {}
+                Node::Hidden(_) | Node::Endian(_) => {}
                 Node::Conditional(branches) => {
                     for branch in branches {
                         contained(&branch.body, found);
@@ -1463,7 +1763,7 @@ fn body_min_size(body: &[Node], schemes: &[SchemePlan]) -> u64 {
     for node in body {
         size = size.saturating_add(match node {
             Node::Field(field) if field.offset.is_some() => 0,
-            Node::Endian(_) => 0,
+            Node::Hidden(_) | Node::Endian(_) => 0,
             Node::Field(field) => match min_bits(&field.ty) {
                 Some(bits) => {
                     let before = if field.new_run { 0 } else { run };
@@ -1505,6 +1805,7 @@ pub(super) fn min_size(ty: &TypePlan, schemes: &[SchemePlan]) -> u64 {
         TypePlan::Varint(_) | TypePlan::Enum(_, BaseType::Varint(_)) => 1,
         TypePlan::Float { bits, .. } => u64::from(bits / 8),
         TypePlan::Bit(_) => 1,
+        TypePlan::Variable(_) => 0,
         TypePlan::Scheme(id, _) => schemes[*id].min_size,
         TypePlan::Array { element, size } => match size {
             SizePlan::Fixed(size) => size.saturating_mul(min_size(element, schemes)),
