@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+The `Spec:` entries change the language. They work in every function that reads or writes
+data, from Python and from Rust.
+
 ### Added
 
 - `view()` finds the fields of a packet and converts each one only when it is read.
@@ -15,45 +18,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sequence_id` or `position.x`, into one list per field.
 - `Codec::view()`, `Codec::decode_many()` and `Codec::decode_columns()`, the same for
   Rust programs.
-- Everything in the `Spec:` entries below works in `decode()`, `encode()`, `view()`,
-  `decode_many()` and `decode_columns()`, from Python and from Rust.
-- `SchemaCollection.codec()` takes values for the parameters of a scheme, and the limit
-  `max_overlap` for data that is read more than once through offsets. In Rust these are
-  `Codec::with_parameters()` and `Limits::max_overlap`.
-- `Rest`, `Until`, `UntilZero`, `SizedType` and `EndianStatement` in the Python model,
-  with `Field.constant`, `Field.offset`, `Scheme.parameters` and `SchemeType.arguments`.
-- Spec: calculated sizes, such as `array<uint8_be, $length - 8>`, with `+ - * / %` and
-  parentheses. Conditions can calculate too. Omitted size fields are still computed.
-- Spec: `...` as a size takes the rest of the data.
-- Spec: `sized<Body, $length>` limits a field to a number of bytes.
-- Spec: `const` fields, such as `const uint16_be magic = 0xCAFE;`, which are written
-  by themselves and checked when read.
-- Spec: hexadecimal integers, such as `0xFF`.
-- Spec: `array<Chunk, until (type == 0)>` repeats until a condition is true, and
-  `string_utf8<until 0>` ends at a zero byte.
-- Spec: bit fields of up to 64 bits (`bit64`), and `uint24` and `int24`.
+- Spec: integers of variable length, such as `uint32_leb128` and `int64_zigzag`, as in
+  Protocol Buffers, DWARF and WebAssembly.
+- Spec: integers of 24 bits, such as `uint24_be`, and bit fields of up to 64 bits
+  (`bit64`).
 - Spec: types ending in `_dyn`, such as `uint32_dyn`, use the byte order that
   `endian = le;` or `endian = be;` sets while the data is read.
-- Spec: `at ($offset) Header header;` reads a field at a position.
-- Spec: integers of variable length, such as `uint32_leb128` and `int64_zigzag`, as in
-  Protocol Buffers, DWARF and WebAssembly. In Python their type is `VarintType`.
-- Spec: the bit operators `&`, `|`, `^`, `<<` and `>>` in sizes and conditions, such as
-  `array<uint8_be, $header & 0x0FFF>` and `if (flags & 0x80)`. Next to a comparison,
+- Spec: calculations in sizes and conditions, such as `array<uint8_be, $length - 8>` and
+  `if (flags & 0x80)`, with `+ - * / %`, `& | ^ << >>` and parentheses. Omitted size
+  fields are still computed where the calculation can be undone. Next to a comparison,
   `&`, `|` and `^` need parentheses, because languages disagree on what comes first.
-- Spec: parameters, such as `scheme Body(type) { ... }`, used as `Body($type)`.
+- Spec: hexadecimal integers, such as `0xFF`.
+- Spec: `...` as a size takes the rest of the data.
+- Spec: `sized<Body, $length>` limits a field to a number of bytes.
+- Spec: `array<Chunk, until (type == 0)>` repeats until a condition is true, and
+  `string_utf8<until 0>` ends at a zero byte.
+- Spec: `const` fields, such as `const uint16_be magic = 0xCAFE;`, which are written
+  by themselves and checked when read.
+- Spec: `at ($offset) Header header;` reads a field at a position. The limit
+  `max_overlap` of `SchemaCollection.codec()`, in Rust `Limits::max_overlap`, is for data
+  that is read more than once this way.
+- Spec: parameters, such as `scheme Body(type) { ... }`, used as `Body($type)`. When such
+  a scheme is read on its own, `SchemaCollection.codec()`, in Rust
+  `Codec::with_parameters()`, takes their values.
+- The Python model describes the new syntax with `VarintType`, `SizedType`, `Rest`,
+  `Until`, `UntilZero`, `EndianStatement`, `Field.constant`, `Field.offset`,
+  `Scheme.parameters` and `SchemeType.arguments`.
 
 ### Changed
 
+- Spec: a scheme or enum of your own that has the same name as one of the new types above,
+  such as `scheme bit13 { ... }`, no longer loads. Give it another name.
+- Spec: bit fields that follow each other may cross byte boundaries, as elements of
+  bit arrays already did. A schema such as `bit5 a; bit4 b;` used to be rejected.
 - `encode()` writes arrays of integers and floats about twice as fast.
-- `binscheme_core::codec::Source` needs a method `list_len()`.
+- Rust: `binscheme_core::model` has new variants and fields for the new syntax, and
+  `Enum::base_type` is a `BaseType`. Programs that use them need an update.
+- Rust: implementations of `binscheme_core::codec::Source` need a method `list_len()`.
 - The low-level functions of the codec have contracts, which Kani proves for every
   change. They are not part of the built package.
-- Spec: bit fields that follow each other may cross byte boundaries, as elements of
-  bit arrays already did. A schema such as `bit5 a; bit4 b;` is no longer rejected.
-- Spec: the new built-in types, such as `bit13`, `uint24_be`, `uint32_dyn` and
-  `uint32_leb128`, can no longer be used as names of schemes and enums.
-- `binscheme_core::model` has new variants and fields for the additions above, so
-  exhaustive matches in Rust programs need an update.
 
 ## [0.1.0] - 2027-01-01
 
