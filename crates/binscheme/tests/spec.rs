@@ -3,8 +3,8 @@
 use std::fs;
 use std::path::PathBuf;
 
-use binscheme_core::model::*;
-use binscheme_core::{load, parse_str};
+use binscheme::model::*;
+use binscheme::{load, parse_str};
 
 fn repository() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")

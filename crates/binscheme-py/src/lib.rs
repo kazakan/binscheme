@@ -1,4 +1,4 @@
-//! Python binding of `binscheme-core`.
+//! Python binding of `binscheme`.
 //!
 //! The model classes are the dataclasses in `binscheme_parser.data_structures`; this
 //! module only builds them from the Rust model. Codecs work on Python objects directly.
@@ -7,8 +7,8 @@ mod codec;
 
 use std::path::PathBuf;
 
-use binscheme_core::model::*;
-use binscheme_core::{Error, ErrorKind, SchemaCollection};
+use binscheme::model::*;
+use binscheme::{Error, ErrorKind, SchemaCollection};
 use pyo3::exceptions::PyOSError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
@@ -25,13 +25,13 @@ mod _core {
     /// Loads a schema file and everything it imports.
     #[pyfunction]
     fn load(py: Python<'_>, path: PathBuf) -> PyResult<Object<'_>> {
-        convert(py, py.detach(|| binscheme_core::load(path)))
+        convert(py, py.detach(|| binscheme::load(path)))
     }
 
     /// Parses a schema from a string.
     #[pyfunction]
     fn loads<'py>(py: Python<'py>, text: &str) -> PyResult<Object<'py>> {
-        convert(py, py.detach(|| binscheme_core::parse_str(text)))
+        convert(py, py.detach(|| binscheme::parse_str(text)))
     }
 }
 

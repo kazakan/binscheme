@@ -3,8 +3,8 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use binscheme_core::codec::{each, Builder, EnumId, Failure, NameId, Source, View};
-use binscheme_core::{Codec, CodecError, Limits, Program, SchemaCollection};
+use binscheme::codec::{each, Builder, EnumId, Failure, NameId, Source, View};
+use binscheme::{Codec, CodecError, Limits, Program, SchemaCollection};
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::{PyBackedBytes, PyBackedStr};

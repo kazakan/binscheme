@@ -1,6 +1,6 @@
 # Python API
 
-`binscheme_parser` is a Python library that parses `.binscheme` files into a structured, in-memory representation. The work is done by the Rust crate `binscheme-core`. Use it to inspect or analyze schemas, to read and write binary data, or to build tools such as code generators or data validators.
+`binscheme_parser` is a Python library that parses `.binscheme` files into a structured, in-memory representation. The work is done by the Rust crate `binscheme`. Use it to inspect or analyze schemas, to read and write binary data, or to build tools such as code generators or data validators.
 
 The language itself is described in [spec.md](spec.md).
 

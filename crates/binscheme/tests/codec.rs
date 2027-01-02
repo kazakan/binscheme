@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use binscheme_core::model::{EnumMemberReference, Value};
-use binscheme_core::{parse_str, Codec, CodecError, Limits, Program};
+use binscheme::model::{EnumMemberReference, Value};
+use binscheme::{parse_str, Codec, CodecError, Limits, Program};
 
 fn codec(source: &str, scheme: &str) -> Codec {
     let schema = parse_str(source).unwrap_or_else(|e| panic!("{e}\n{source}"));

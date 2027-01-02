@@ -160,7 +160,7 @@ impl Codec {
     /// fields is not checked.
     ///
     /// ```
-    /// use binscheme_core::{model::Value, parse_str, Codec, Program};
+    /// use binscheme::{model::Value, parse_str, Codec, Program};
     ///
     /// let schema = parse_str("scheme P { uint8_be id; uint8_be n; string_utf8<$n> text; }")?;
     /// let codec = Codec::new(Program::new(&schema).into(), "P").unwrap();
@@ -221,7 +221,7 @@ impl Codec {
     /// when it is asked for.
     ///
     /// ```
-    /// use binscheme_core::{model::Value, parse_str, Codec, Program};
+    /// use binscheme::{model::Value, parse_str, Codec, Program};
     ///
     /// let schema = parse_str("scheme P { uint8_be id; uint8_be n; string_utf8<$n> text; }")?;
     /// let codec = Codec::new(Program::new(&schema).into(), "P").unwrap();

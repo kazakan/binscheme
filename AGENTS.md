@@ -1,13 +1,13 @@
 # Working on binscheme
 
 - `docs/spec.md` defines the language and the binary format. Change the format only when that is the task, and change the specification, the code and the tests together.
-- `crates/binscheme-core` is the parser and the codec, `crates/binscheme-py` connects it to the Python package in `python/binscheme_parser`.
+- `crates/binscheme` is the parser and the codec, `crates/binscheme-py` connects it to the Python package in `python/binscheme_parser`.
 - Before a pull request, run:
 
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test -p binscheme-core
+cargo test -p binscheme
 pip install . pytest && pytest
 ```
 
@@ -32,6 +32,6 @@ Run the proofs on Linux or macOS (on Windows, in WSL). All of them take a few mi
 ```bash
 cargo install --locked kani-verifier --version 0.69.0
 cargo kani setup
-cargo kani -p binscheme-core
-cargo kani -p binscheme-core --harness take_bits  # only some
+cargo kani -p binscheme
+cargo kani -p binscheme --harness take_bits  # only some
 ```

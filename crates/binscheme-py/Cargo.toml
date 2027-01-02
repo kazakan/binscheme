@@ -1,8 +1,8 @@
 [package]
 name = "binscheme-py"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
-description = "Python binding of binscheme-core."
+description = "Python binding of binscheme."
 license = "Apache-2.0"
 repository = "https://github.com/kazakan/binscheme"
 publish = false
@@ -14,5 +14,5 @@ test = false
 doctest = false
 
 [dependencies]
-binscheme-core = { path = "../binscheme-core" }
+binscheme = { path = "../binscheme" }
 pyo3 = { version = "0.30.1", features = ["abi3-py310"] }

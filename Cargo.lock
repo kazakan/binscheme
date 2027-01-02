@@ -3,14 +3,14 @@
 version = 4
 
 [[package]]
-name = "binscheme-core"
+name = "binscheme"
 version = "0.1.0"
 
 [[package]]
 name = "binscheme-py"
 version = "0.1.0"
 dependencies = [
- "binscheme-core",
+ "binscheme",
  "pyo3",
 ]
 

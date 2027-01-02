@@ -18,6 +18,8 @@ data, from Python and from Rust.
   `sequence_id` or `position.x`, into one list per field.
 - `Codec::view()`, `Codec::decode_many()` and `Codec::decode_columns()`, the same for
   Rust programs.
+- The Rust crate `binscheme` on [crates.io](https://crates.io/crates/binscheme), with a guide
+  and an example that turns binary data into JSON.
 - Spec: integers of variable length, such as `uint32_leb128` and `int64_zigzag`, as in
   Protocol Buffers, DWARF and WebAssembly.
 - Spec: integers of 24 bits, such as `uint24_be`, and bit fields of up to 64 bits
@@ -67,10 +69,12 @@ data, from Python and from Rust.
 - Spec: an enum can no longer have the name `let`.
 - Spec: bit fields that follow each other may cross byte boundaries, as elements of
   bit arrays already did. A schema such as `bit5 a; bit4 b;` used to be rejected.
+- Rust: the crate `binscheme-core` is now called `binscheme`, and `binscheme_core` in paths
+  is `binscheme`. It needs Rust 1.88 or newer.
 - `encode()` writes arrays of integers and floats about twice as fast.
-- Rust: `binscheme_core::model` has new variants and fields for the new syntax, and
+- Rust: `binscheme::model` has new variants and fields for the new syntax, and
   `Enum::base_type` is a `BaseType`. Programs that use them need an update.
-- Rust: implementations of `binscheme_core::codec::Source` need a method `list_len()`.
+- Rust: implementations of `binscheme::codec::Source` need a method `list_len()`.
 - The low-level functions of the codec have contracts, which Kani proves for every
   change. They are not part of the built package.
 
