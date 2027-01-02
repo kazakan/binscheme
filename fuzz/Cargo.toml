@@ -1,0 +1,29 @@
+[package]
+name = "binscheme-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+binscheme = { path = "../crates/binscheme" }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "formats"
+path = "fuzz_targets/formats.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "schemas"
+path = "fuzz_targets/schemas.rs"
+test = false
+doc = false
+bench = false
+
+# Not a part of the workspace: this needs a nightly compiler.
+[workspace]
