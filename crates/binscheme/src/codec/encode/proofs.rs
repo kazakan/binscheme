@@ -42,6 +42,7 @@ fn encoder<'a>(program: &'a Program, source: &'a Values<'a>) -> Encoder<'a, Valu
         open: false,
         gaps: 0,
         trying: false,
+        guessed: false,
     };
     kani::assume(encoder.is_valid());
     encoder

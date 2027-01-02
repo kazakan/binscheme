@@ -11,6 +11,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use super::variable::{self, ABSENT};
+use super::varint;
 use crate::model::{
     BaseType, Body, Choice, Conditional, ElementReference, Encoding, Endian, Expression,
     FieldReference, Function, IntegerType, Item, Operand, Operator, SchemaCollection, Size,
@@ -49,6 +50,13 @@ pub(super) struct SchemePlan {
     /// The fields with dynamic sizes, if every such size is just a field and the sizes can
     /// be found without looking at the conditions. This is faster than the general way.
     pub plain_sizes: Option<Vec<(NameId, TypePlan)>>,
+    /// The calculated variables that the caller can give, with their slots.
+    pub variables: Vec<(NameId, Option<usize>)>,
+    /// Whether it has such variables, no other schemes and no offsets, and `plain_sizes` if
+    /// there are dynamic sizes.
+    pub is_flat: bool,
+    /// The slots of the fields that can be computed from variables.
+    pub parts: Vec<usize>,
     /// A lower bound of the bytes the scheme takes.
     pub min_size: u64,
     /// When the scheme always takes `min_size` bytes: how many levels of schemes it
@@ -337,7 +345,7 @@ impl Expr {
     }
 
     /// Calls `visit` with the slots that may be [`ABSENT`].
-    fn each_optional(&self, visit: &mut impl FnMut(usize)) {
+    pub fn each_optional(&self, visit: &mut impl FnMut(usize)) {
         match self {
             Self::Constant(_)
             | Self::Slot(_)
@@ -467,16 +475,16 @@ struct Solution {
 
 /// The integers from `min` to `max`. Empty if `min` is larger.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Range {
-    min: i128,
-    max: i128,
+pub(super) struct Range {
+    pub min: i128,
+    pub max: i128,
 }
 
 impl Range {
     const EMPTY: Self = Self { min: 1, max: 0 };
 
     /// Leaves out `i128::MIN`, so that every bound can be negated.
-    fn new(min: i128, max: i128) -> Self {
+    pub fn new(min: i128, max: i128) -> Self {
         if max == i128::MIN {
             return Self::EMPTY;
         }
@@ -484,7 +492,7 @@ impl Range {
         Self { min, max }
     }
 
-    fn is_empty(self) -> bool {
+    pub fn is_empty(self) -> bool {
         self.min > self.max
     }
 
@@ -510,7 +518,7 @@ impl Range {
     #[cfg_attr(kani, kani::requires(self.is_valid()))]
     #[cfg_attr(kani, kani::ensures(|ranges| ranges.iter().flatten().all(|range| range.is_valid())))]
     #[cfg_attr(kani, kani::ensures(|ranges| ranges.map_or(true, |ranges| proofs::undoes(ranges, self, op, in_left, other))))]
-    fn before(self, op: Operator, in_left: bool, other: i128) -> Option<[Self; 2]> {
+    pub fn before(self, op: Operator, in_left: bool, other: i128) -> Option<[Self; 2]> {
         if other == i128::MIN {
             return None;
         }
@@ -676,7 +684,7 @@ pub(super) struct FieldPlan {
     pub slot: Option<usize>,
     /// What expressions need from a scheme, an array or a string, if they need something.
     pub kept: Option<Box<Kept>>,
-    /// Whether `kept` has calculated variables, which the caller does not have to give.
+    /// Whether `kept` has calculated variables, also those of the elements of an array.
     pub has_variables: bool,
 }
 
@@ -689,6 +697,9 @@ pub(super) struct Kept {
     pub collects: Vec<(Option<usize>, usize)>,
     /// For a string, also in a region: pairs of a base and a slot for the number in the text.
     pub numbers: Vec<(u32, usize)>,
+    /// Those of the slots that are for calculated variables of a scheme. The caller does not
+    /// have to give them.
+    pub variables: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -740,6 +751,52 @@ pub(super) enum SizePlan {
     UntilZero,
 }
 
+/// The type of something that can be computed from a calculated variable.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Part {
+    Bits(u8),
+    Number(BaseType),
+    Member(EnumId, BaseType),
+    Variable,
+}
+
+impl Part {
+    fn of(ty: &TypePlan) -> Option<Self> {
+        match ty {
+            TypePlan::Bit(bits) => Some(Self::Bits(*bits)),
+            TypePlan::Integer(ty) => Some(Self::Number(BaseType::Integer(*ty))),
+            TypePlan::Varint(ty) => Some(Self::Number(BaseType::Varint(*ty))),
+            TypePlan::Enum(id, ty) => Some(Self::Member(*id, *ty)),
+            TypePlan::Variable(_) => Some(Self::Variable),
+            _ => None,
+        }
+    }
+
+    /// Whether the type can have this value.
+    pub fn fits(self, value: i128) -> bool {
+        match self {
+            Self::Bits(bits) => value >= 0 && value >> bits == 0,
+            Self::Number(ty) | Self::Member(_, ty) => ty.min() <= value && value <= ty.max(),
+            Self::Variable => variable::fits(value),
+        }
+    }
+
+    /// How many bits a value takes in the data. It has to fit the type.
+    pub fn bits(self, value: i128) -> u64 {
+        match self {
+            Self::Bits(bits) => bits.into(),
+            Self::Number(BaseType::Integer(ty)) | Self::Member(_, BaseType::Integer(ty)) => {
+                ty.bits.into()
+            }
+            Self::Number(BaseType::Varint(ty)) | Self::Member(_, BaseType::Varint(ty)) => {
+                varint::write(value, ty).1 as u64 * 8
+            }
+            // Its scheme takes at least a byte.
+            Self::Variable => 8,
+        }
+    }
+}
+
 /// What a slot holds.
 #[derive(Debug, Clone)]
 pub(super) struct SlotPlan {
@@ -759,6 +816,17 @@ pub(super) struct SlotPlan {
     pub number: Option<u32>,
     /// Whether this is a calculated variable.
     pub calculated: bool,
+    /// Its type, if it can be computed from a variable.
+    pub part: Option<Part>,
+    /// Whether the calculation of a variable uses it, or a condition for a part of it, so that
+    /// it may have to be computed from the variable when writing.
+    pub in_calculation: bool,
+}
+
+impl SlotPlan {
+    fn part_is_variable(&self) -> bool {
+        matches!(self.part, Some(Part::Variable))
+    }
 }
 
 impl Program {
@@ -791,6 +859,9 @@ impl Program {
                 parameters: compiler.parameters(id).len(),
                 dynamic,
                 plain_sizes: None,
+                variables: Vec::new(),
+                is_flat: false,
+                parts: Vec::new(),
                 min_size: 0,
                 fixed_levels: None,
             });
@@ -802,6 +873,11 @@ impl Program {
                     let mut slots = kept.slots();
                     slots.any(|slot| plans[slot].calculated)
                 });
+                if let Some(kept) = &mut field.kept {
+                    let slots = kept.exports.iter().map(|e| e.1);
+                    let variables = slots.filter(|slot| plans[*slot].part_is_variable());
+                    kept.variables = variables.collect();
+                }
             });
             let mut optional = HashSet::new();
             each_field_mut(&mut scheme.body, &mut |field| {
@@ -812,9 +888,18 @@ impl Program {
                 }
             });
             set_optional(&mut scheme.body, &optional, &mut Vec::new());
+            each_field(&scheme.body, &mut |field| {
+                if let TypePlan::Variable(_) = field.ty {
+                    scheme.variables.push((field.name, field.slot));
+                }
+            });
+            let slots = plans.iter().enumerate();
+            let parts = slots.filter(|(_, plan)| plan.in_calculation && !plan.calculated);
+            scheme.parts = parts.map(|(slot, _)| slot).collect();
             scheme.slot_plans = plans;
         }
         set_plain_sizes(&mut schemes);
+        set_flat(&mut schemes);
         set_sizes(&mut schemes);
         let enums = schema.enums.iter().map(|e| {
             let members = e.values.iter().enumerate();
@@ -1357,6 +1442,8 @@ fn set_slots(
                         in_size: false,
                         number: Some(base),
                         calculated: false,
+                        part: None,
+                        in_calculation: false,
                     })
                 }
                 (_, ty) => {
@@ -1375,6 +1462,9 @@ fn set_slots(
                         in_size: false,
                         number: None,
                         calculated,
+                        // A constant always has its value.
+                        part: Part::of(ty).filter(|_| !field.constant),
+                        in_calculation: false,
                     })
                 }
             };
@@ -1412,6 +1502,55 @@ pub(super) fn each_field<'a>(body: &'a [Node], visit: &mut impl FnMut(&'a FieldP
             }
         }
     }
+}
+
+/// Calls `visit` with the calculations of all variables.
+fn each_calculation(body: &[Node], visit: &mut impl FnMut(&Expr)) {
+    for node in body {
+        match node {
+            Node::Field(field) | Node::Hidden(field) => {
+                if let TypePlan::Variable(e) = &field.ty {
+                    visit(e);
+                }
+            }
+            Node::Endian(_) => {}
+            Node::Conditional(branches) => {
+                for branch in branches {
+                    each_calculation(&branch.body, visit);
+                }
+            }
+        }
+    }
+}
+
+/// Adds the slots in the conditions that decide whether variables and the slots in `optional`
+/// are there. Returns whether the body has any of them.
+fn add_conditions(body: &[Node], optional: &HashSet<usize>, found: &mut HashSet<usize>) -> bool {
+    let mut any = false;
+    for node in body {
+        any |= match node {
+            Node::Field(field) | Node::Hidden(field) => {
+                let kept = field.kept.iter().flat_map(|kept| kept.slots());
+                let mut slots = field.slot.into_iter().chain(kept);
+                matches!(field.ty, TypePlan::Variable(_)) || slots.any(|s| optional.contains(&s))
+            }
+            Node::Endian(_) => false,
+            Node::Conditional(branches) => {
+                let mut decides = false;
+                for branch in branches {
+                    decides |= add_conditions(&branch.body, optional, found);
+                }
+                let conditions = branches.iter().flat_map(|branch| &branch.condition);
+                for condition in conditions.filter(|_| decides) {
+                    condition.each_slot(&mut |slot| {
+                        found.insert(slot);
+                    });
+                }
+                decides
+            }
+        };
+    }
+    any
 }
 
 /// Sets [`Branch::optional`]. Adds the slots of everything in the body that are in
@@ -1486,6 +1625,22 @@ fn set_plain_sizes(schemes: &mut [SchemePlan]) {
     }
 }
 
+/// Sets [`SchemePlan::is_flat`].
+fn set_flat(schemes: &mut [SchemePlan]) {
+    for scheme in schemes {
+        let simple = scheme.plain_sizes.is_some() || !scheme.dynamic;
+        let mut flat = simple && !scheme.variables.is_empty();
+        each_field(&scheme.body, &mut |field| {
+            let mut ty = field.ty.unwrap_sized();
+            while let TypePlan::Array { element, .. } = ty {
+                ty = element;
+            }
+            flat &= field.offset.is_none() && !matches!(ty, TypePlan::Scheme(..));
+        });
+        scheme.is_flat = flat;
+    }
+}
+
 /// Describes the slots of every scheme.
 fn slot_plans(schemes: &[SchemePlan], origins: &[HashMap<usize, Origin>]) -> Vec<Vec<SlotPlan>> {
     let in_sizes = schemes.iter().map(|scheme| {
@@ -1503,14 +1658,31 @@ fn slot_plans(schemes: &[SchemePlan], origins: &[HashMap<usize, Origin>]) -> Vec
         found
     });
     let in_sizes: Vec<_> = in_sizes.collect();
+    let in_calculations = schemes.iter().map(|scheme| {
+        let mut found = HashSet::new();
+        let mut optional = HashSet::new();
+        each_calculation(&scheme.body, &mut |e| {
+            e.each_slot(&mut |slot| {
+                found.insert(slot);
+            });
+            e.each_optional(&mut |slot| {
+                optional.insert(slot);
+            });
+        });
+        add_conditions(&scheme.body, &optional, &mut found);
+        found
+    });
+    let in_calculations: Vec<_> = in_calculations.collect();
     let describe = |mut scheme: usize, mut slot: usize| {
         let mut path = Vec::new();
         let mut numbers = Vec::new();
         let mut in_size = false;
+        let mut in_calculation = false;
         // The length of the path to the array.
         let mut array = None;
         loop {
             in_size |= in_sizes[scheme].contains(&slot);
+            in_calculation |= in_calculations[scheme].contains(&slot);
             match origins[scheme].get(&slot) {
                 Some(Origin::Inner(name, number, inner, inner_slot)) => {
                     path.push(*name);
@@ -1531,6 +1703,8 @@ fn slot_plans(schemes: &[SchemePlan], origins: &[HashMap<usize, Origin>]) -> Vec
                             in_size,
                             number: None,
                             calculated: false,
+                            part: None,
+                            in_calculation: false,
                         };
                     };
                     (scheme, slot) = *inner;
@@ -1544,6 +1718,8 @@ fn slot_plans(schemes: &[SchemePlan], origins: &[HashMap<usize, Origin>]) -> Vec
                         path,
                         numbers,
                         in_size,
+                        part: plan.part.filter(|_| array.is_none()),
+                        in_calculation: in_calculation && plan.part.is_some() && array.is_none(),
                         ..plan.clone()
                     };
                 }
@@ -1558,6 +1734,8 @@ fn slot_plans(schemes: &[SchemePlan], origins: &[HashMap<usize, Origin>]) -> Vec
                         in_size,
                         number: None,
                         calculated: false,
+                        part: None,
+                        in_calculation: false,
                     };
                 }
             }

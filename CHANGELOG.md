@@ -12,11 +12,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `max_gap_bytes` of `SchemaCollection.codec()`, in Rust `Limits::max_gap_bytes`, sets how
   many bytes that belong to no field can be written. Rust programs that list all fields of
   `Limits` have to add it, or `..Limits::default()`.
+- Spec: when writing, fields that a calculated variable is calculated from can be left out.
+  They are computed from the variable, or from the size of the data that uses it. With
+  `let length = len < 126 ? len : len == 126 ? len16 : len64;`, `length = 300` or 300 bytes
+  of data are enough to write `len = 126` and `len16 = 300`. Of several forms, the shortest
+  one is written.
 
 ### Changed
 
 - Spec: the gaps before fields at offsets (`at`) can take 16 MiB in total when writing,
   unless the caller sets another limit.
+- An error for a size that does not fit says when missing fields could not be computed.
 
 ### Fixed
 

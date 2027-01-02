@@ -293,6 +293,14 @@ impl Operator {
         }
     }
 
+    /// Whether the result is 1 or 0.
+    pub(crate) fn is_condition(self) -> bool {
+        matches!(
+            self,
+            Self::Or | Self::And | Self::Eq | Self::Ne | Self::Lt | Self::Le | Self::Gt | Self::Ge
+        )
+    }
+
     /// Comparisons and logical operators give 1 or 0, and any other value than 0 is true.
     #[inline]
     #[cfg_attr(kani, kani::ensures(|result| result.is_err() || right != 0 || !matches!(self, Self::Div | Self::Rem)))]

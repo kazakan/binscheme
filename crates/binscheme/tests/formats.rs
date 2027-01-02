@@ -146,6 +146,116 @@ fn samples_are_read_and_written_back() {
     });
 }
 
+/// Removes fields from the schemes that have all fields in `with`.
+fn remove(value: &mut Value, with: &[&str], names: &[&str]) {
+    match value {
+        Value::Scheme(fields) => {
+            if with
+                .iter()
+                .all(|w| fields.iter().any(|(name, _)| name == w))
+            {
+                fields.retain(|(name, _)| !names.contains(&name.as_str()));
+            }
+            fields
+                .iter_mut()
+                .for_each(|f| remove(&mut f.1, with, names));
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| remove(item, with, names)),
+        _ => {}
+    }
+}
+
+/// The formats want the shortest form of a length, and the fields for it need not be given.
+#[test]
+fn parts_of_lengths_are_computed() {
+    type Removed = (
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+    let removed: [Removed; 12] = [
+        (
+            "websocket",
+            &["length"],
+            &["short_length", "length16", "length64"],
+        ),
+        (
+            "websocket",
+            &["length"],
+            &["length", "short_length", "length16", "length64"],
+        ),
+        ("coap", &["delta"], &["delta_code", "delta8", "delta16"]),
+        (
+            "coap",
+            &["delta"],
+            &["length", "length_code", "length8", "length16"],
+        ),
+        (
+            "quic",
+            &["size", "value"],
+            &["size", "first", "rest1", "rest3", "rest7_high", "rest7_low"],
+        ),
+        ("quic", &["destination_length"], &["token_length", "length"]),
+        ("der", &["class"], &["length"]),
+        (
+            "cbor",
+            &["argument"],
+            &[
+                "info",
+                "argument8",
+                "argument16",
+                "argument32",
+                "argument64",
+            ],
+        ),
+        (
+            "messagepack",
+            &["type"],
+            &[
+                "binary_length",
+                "extension_length",
+                "text_length",
+                "array_length",
+                "map_length",
+            ],
+        ),
+        (
+            "messagepack",
+            &["value"],
+            &["length8", "length16", "length32"],
+        ),
+        ("elf", &["value"], &["word32", "word64"]),
+        ("protobuf", &["wire_type"], &["tag"]),
+    ];
+    for_each(|name, codec, sample| {
+        let fields = codec.decode(&sample.data).unwrap();
+        for (format, with, names) in &removed {
+            if !name.starts_with(&format!("{format}: ")) {
+                continue;
+            }
+            let mut value = Value::Scheme(fields.clone());
+            remove(&mut value, with, names);
+            let Value::Scheme(less) = value else {
+                unreachable!("it was one before");
+            };
+            let written = codec.encode(&less);
+            let written = written.unwrap_or_else(|e| panic!("{name} without {names:?}: {e}"));
+            if *format == "quic" && written.len() < sample.data.len() {
+                // Programs write long forms of lengths that they do not know yet.
+                let again = Value::Scheme(codec.decode(&written).unwrap());
+                let mut values = [again, Value::Scheme(fields.clone())];
+                values.iter_mut().for_each(|v| remove(v, with, names));
+                assert_eq!(values[0], values[1], "{name} without {names:?}");
+                continue;
+            }
+            assert!(
+                written == sample.data,
+                "{name} without {names:?}: other bytes"
+            );
+        }
+    });
+}
+
 /// Damaged data may be an error or other values, but nothing worse.
 #[test]
 fn damaged_samples_do_not_panic() {

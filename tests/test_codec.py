@@ -506,6 +506,10 @@ def test_calculated_variables():
     assert dict(view) == decoded
     assert "_base" not in view
     assert codec.decode_columns(data, ["length"]) == {"length": [257]}
+    del value["long"], value["high"], value["low"]
+    assert codec.encode(value) == data
+    assert codec.encode({**value, "length": 257}) == data
+    value.update(long=1, high=1, low=1)
     with pytest.raises(CodecError, match="calculated as 257, but 5 is given") as e:
         codec.encode({**value, "length": 5})
     assert e.value.path == "length"
