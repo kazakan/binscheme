@@ -446,6 +446,38 @@ def test_variable_length_integers_and_bit_operators():
     assert size == ds.Expression(ds.FieldReference("n"), ">>", 1)
 
 
+def test_streams_of_bits():
+    schema = loads(
+        "packed scheme Part { bit4 size; array<rice<$size>, 2> items; }"
+        " scheme Block { array<Part, 2> parts; float16_be level; uint32_vlq next; }"
+    )
+    block = schema.codec("Block")
+    value = {
+        "parts": [{"size": 1, "items": [0, 1]}, {"size": 0, "items": [0, -1]}],
+        "level": -1.5,
+        "next": 300,
+    }
+    data = block.encode(value)
+    assert data == bytes([0b0001_10_01, 0b0_0000_1_01]) + b"\xbe\x00\x82\x2c"
+    assert block.decode(data) == value
+    assert block.view(data)["level"] == -1.5
+    assert block.decode_columns(data * 2, ["next"]) == {"next": [300, 300]}
+    with pytest.raises(CodecError, match="level"):
+        block.encode({**value, "level": 1e6})
+
+
+def test_sums_over_elements():
+    schema = loads(
+        "scheme Event { uint32_vlq delta; let time = previous(time, 0) + delta; }"
+        " scheme Track { array<Event, ...> events; let n = count(events); }"
+    )
+    track = schema.codec("Track")
+    value = track.decode(b"\x05\x82\x2c\x01")
+    assert [event["time"] for event in value["events"]] == [5, 305, 306]
+    assert value["n"] == 3
+    assert track.encode({"events": [{"delta": d} for d in (5, 300, 1)]}) == b"\x05\x82\x2c\x01"
+
+
 def test_remaining_bytes_and_elements():
     schema = loads(
         """

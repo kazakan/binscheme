@@ -1553,6 +1553,29 @@ fn gaps_are_limited() {
 }
 
 #[test]
+fn zero_bits_are_limited() {
+    let message = "the 0 bits of the numbers take more than 16777216 bytes";
+    let numbers = codec("scheme S { unary x; rice<0> y; }", "S");
+    for x in [(8 + (16 << 20) + 1) * 8, 1 << 40, (1 << 63) - 1] {
+        let value = |x, y| fields([("x", int(x)), ("y", int(y))]);
+        error(numbers.encode(&value(x, 0)), "x", message);
+        error(numbers.encode(&value(0, x)), "y", message);
+    }
+
+    // 8 bytes of each number do not count, and the others count together.
+    let limited = |max_gap_bytes| {
+        codec("scheme S { array<unary, 3> x; }", "S").with_limits(Limits {
+            max_gap_bytes,
+            ..Limits::default()
+        })
+    };
+    let value = |x: i128| fields([("x", Value::Array(vec![int(x); 3]))]);
+    assert_eq!(limited(0).encode(&value(63)).unwrap().len(), 24);
+    assert!(limited(6).encode(&value(79)).is_ok());
+    error(limited(5).encode(&value(79)), "x[2]", "more than 5 bytes");
+}
+
+#[test]
 fn gaps_count_once() {
     // The variable in `p` is found out by writing `p` before its place.
     let source = "scheme B { uint8_be o; at ($o) uint8_be x; }
@@ -2528,4 +2551,518 @@ fn random_input_with_variables() {
         assert!(read > 1000, "only {read} inputs were valid");
         assert!(solved > 1000, "only {solved} of {read} could be computed");
     }
+}
+
+#[test]
+fn float16_numbers() {
+    let codec = codec(
+        "scheme S { float16 a; float16_le b; array<float16_be, 2> c; float16 d = 0.5; }",
+        "S",
+    );
+    let value = fields([
+        ("a", Value::Float(1.0)),
+        ("b", Value::Float(-2.0)),
+        (
+            "c",
+            Value::Array(vec![Value::Float(65504.0), Value::Float(2_f64.powi(-24))]),
+        ),
+        ("d", Value::Float(0.5)),
+    ]);
+    let bytes = [0x3C, 0, 0, 0xC0, 0x7B, 0xFF, 0, 1, 0x38, 0];
+    both_ways(&codec, value.clone(), &bytes);
+    assert_eq!(codec.encode(&value[..3]).unwrap(), bytes);
+    let mut large = value;
+    large[0].1 = Value::Float(65520.0);
+    error(codec.encode(&large), "a", "out of range for a 16-bit float");
+    large[0].1 = Value::Float(0.1);
+    assert_eq!(codec.encode(&large).unwrap()[..2], [0x2E, 0x66]);
+}
+
+#[test]
+fn integers_with_the_highest_bits_first() {
+    let read = |ty: &str, bytes: &[u8]| {
+        let codec = codec(&format!("scheme S {{ {ty} x; }}"), "S");
+        codec.decode(bytes).map(|fields| fields[0].1.clone())
+    };
+    let both = |ty: &str, value: i128, bytes: &[u8]| {
+        let codec = codec(&format!("scheme S {{ {ty} x; }}"), "S");
+        both_ways(&codec, fields([("x", int(value))]), bytes);
+    };
+    // The examples in the specification of MIDI files.
+    both("uint32_vlq", 0, &[0]);
+    both("uint32_vlq", 0x7F, &[0x7F]);
+    both("uint32_vlq", 0x80, &[0x81, 0]);
+    both("uint32_vlq", 0x3FFF, &[0xFF, 0x7F]);
+    both("uint32_vlq", 0x1F_FFFF, &[0xFF, 0xFF, 0x7F]);
+    both("uint32_vlq", 0x0FFF_FFFF, &[0xFF, 0xFF, 0xFF, 0x7F]);
+    let max = [0x81, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F];
+    both("uint64_vlq", u64::MAX.into(), &max);
+    assert_eq!(read("uint8_vlq", &[0x80, 5]), Ok(int(5)));
+    error(read("uint8_vlq", &[0x82, 0]), "x", "256 is out of range");
+    error(
+        read("uint8_vlq", &[0x80, 0x80, 0]),
+        "x",
+        "more than 2 bytes",
+    );
+    error(read("uint16_vlq", &[0x80, 0x80]), "x", "the data ends");
+
+    for ty in ["uint64_sqlite", "int64_sqlite"] {
+        both(ty, 300, &[0x82, 0x2C]);
+        both(
+            ty,
+            (1 << 56) - 1,
+            &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F],
+        );
+        let ninth = [0x80, 0xC0, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01];
+        both(ty, (1 << 56) + 1, &ninth);
+        error(read(ty, &[0xFF; 8]), "x", "the data ends");
+    }
+    both("uint64_sqlite", u64::MAX.into(), &[0xFF; 9]);
+    both("int64_sqlite", -1, &[0xFF; 9]);
+    let min = [0xC0, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0];
+    both("int64_sqlite", i64::MIN.into(), &min);
+}
+
+#[test]
+fn bit_types_with_a_size() {
+    let source = "scheme S { bit4 n; sbit<$n> a; sbit<4> b; unary c; rice<2> d; rice<$n - 3> e;
+                             bit<$n> f; uint8_be g; }";
+    let codec = codec(source, "S");
+    let value = fields([
+        ("n", int(3)),
+        ("a", int(-3)),
+        ("b", int(3)),
+        ("c", int(3)),
+        ("d", int(-3)),
+        ("e", int(3)),
+        ("f", int(5)),
+        ("g", int(0xAB)),
+    ]);
+    // n 0011, a 101, b 0011, c 0001, d 01 01, e 0000001, f 101
+    let bytes = [0b0011_1010, 0b0110_0010, 0b1010_0000, 0b0110_1000, 0xAB];
+    both_ways(&codec, value.clone(), &bytes);
+    partial_readers_agree(&codec, &bytes);
+
+    let change = |index: usize, number: i128| {
+        let mut value = value.clone();
+        value[index].1 = int(number);
+        codec.encode(&value)
+    };
+    error(change(1, 4), "a", "out of range (-4 to 3)");
+    error(change(1, -5), "a", "out of range (-4 to 3)");
+    error(change(6, 8), "f", "out of range (0 to 7)");
+    error(change(3, -1), "c", "out of range");
+    error(change(0, 2), "a", "out of range (-2 to 1)");
+    error(
+        codec.decode(&[0b0011_1010, 0b0110_0000]),
+        "c",
+        "the data ends",
+    );
+    error(codec.decode(&[0b0011_1010]), "b", "bytes");
+}
+
+/// The table in 4.1.6 of the specification.
+#[test]
+fn bit_types_in_the_specification() {
+    for (ty, value, bits) in [
+        ("sbit<4>", 0, "0000"),
+        ("sbit<4>", 3, "0011"),
+        ("sbit<4>", -3, "1101"),
+        ("unary", 0, "1"),
+        ("unary", 3, "0001"),
+        ("rice<0>", 0, "1"),
+        ("rice<0>", 3, "0000001"),
+        ("rice<0>", -3, "000001"),
+        ("rice<2>", 0, "100"),
+        ("rice<2>", 3, "0110"),
+        ("rice<2>", -3, "0101"),
+    ] {
+        let codec = codec(&format!("scheme S {{ {ty} x; }}"), "S");
+        let byte = u8::from_str_radix(bits, 2).unwrap() << (8 - bits.len());
+        both_ways(&codec, fields([("x", int(value))]), &[byte]);
+    }
+}
+
+#[test]
+fn bit_types_without_bits() {
+    let codec = codec(
+        "scheme S { bit4 n; array<sbit<$n>, 3> a; bit<$n> b; bit4 c; }",
+        "S",
+    );
+    let value = fields([
+        ("n", int(0)),
+        ("a", ints(&[0, 0, 0])),
+        ("b", int(0)),
+        ("c", int(9)),
+    ]);
+    both_ways(&codec, value.clone(), &[9]);
+    let mut wrong = value;
+    wrong[2].1 = int(1);
+    error(codec.encode(&wrong), "b", "out of range (0 to 0)");
+
+    let codec = self::codec("scheme S { uint16_be n; array<bit<$n>, $n> a; }", "S");
+    error(codec.decode(&[0, 65, 1]), "a", "65 elements need at least");
+    let long = [&[0, 65][..], &[0; 600]].concat();
+    error(codec.decode(&long), "a[0]", "65 bits is more than 64");
+}
+
+#[test]
+fn the_largest_bit_numbers() {
+    let codec = codec(
+        "scheme S { uint8_be n; array<bit<$n>, 2> a; array<sbit<$n>, 1> b; array<rice<63>, 2> c; }",
+        "S",
+    );
+    let value = fields([
+        ("n", int(64)),
+        ("a", ints(&[5, u64::MAX.into()])),
+        ("b", ints(&[i64::MIN.into()])),
+        ("c", ints(&[i64::MIN.into(), i64::MAX.into()])),
+    ]);
+    let bytes = codec.encode(&value).unwrap();
+    assert_eq!(codec.decode(&bytes).unwrap(), value);
+
+    let codec = self::codec("scheme S { rice<63> x; }", "S");
+    // 2 before the 1: twice 2^63.
+    let bytes = [0b0010_0000, 0, 0, 0, 0, 0, 0, 0, 0];
+    error(codec.decode(&bytes), "x", "does not fit 64 bits");
+}
+
+#[test]
+fn long_unary_numbers() {
+    let codec = codec("scheme S { bit3 a; unary b; bit5 c; }", "S");
+    for b in 0..40 {
+        let value = fields([("a", int(7)), ("b", int(b)), ("c", int(21))]);
+        let bits = format!("111{}1{:05b}", "0".repeat(b as usize), 21);
+        let bits = format!("{bits:0<width$}", width = bits.len().div_ceil(8) * 8);
+        let bytes: Vec<u8> = bits
+            .as_bytes()
+            .chunks(8)
+            .map(|byte| u8::from_str_radix(std::str::from_utf8(byte).unwrap(), 2).unwrap())
+            .collect();
+        both_ways(&codec, value, &bytes);
+    }
+}
+
+#[test]
+fn packed_schemes_continue_a_run() {
+    let source = "scheme S { bit3 a; P b; array<P, 2> c; bit2 d; uint8_be e; }
+        packed scheme P { bit1 more; if (more) { bit2 x; } else { bit1 y; } let z = more + 1; }";
+    let codec = codec(source, "S");
+    let p = |more, name, value| {
+        scheme([
+            ("more", int(more)),
+            (name, int(value)),
+            ("z", int(more + 1)),
+        ])
+    };
+    let value = fields([
+        ("a", int(0b101)),
+        ("b", p(1, "x", 0b01)),
+        ("c", Value::Array(vec![p(0, "y", 1), p(1, "x", 0b11)])),
+        ("d", int(0b10)),
+        ("e", int(7)),
+    ]);
+    // 101 1 01 0 1 | 1 11 10 000
+    let bytes = [0b1011_0101, 0b1111_0000, 7];
+    both_ways(&codec, value, &bytes);
+    partial_readers_agree(&codec, &bytes);
+    assert_eq!(
+        codec.view(bytes).unwrap().get("b.x").unwrap(),
+        Some(int(0b01))
+    );
+    error(
+        codec.decode(&[0b1011_0101]),
+        "c",
+        "2 elements need at least 4 bits",
+    );
+
+    // On its own, and in a region, it starts and ends at a full byte.
+    let codec = self::codec(source, "P");
+    both_ways(
+        &codec,
+        fields([("more", int(0)), ("y", int(1)), ("z", int(1))]),
+        &[0b0100_0000],
+    );
+    assert_eq!(codec.decode_many(&[0b0100_0000; 3]).unwrap().len(), 3);
+}
+
+#[test]
+fn what_ends_a_run_in_a_packed_scheme() {
+    let source = "scheme S { bit3 a; P b; bit1 c; }
+        packed scheme P { bit1 d; uint8_be e; bit2 f; if (f == 1) { uint8_be g; } bit2 h;
+                          endian = le; bit1 i; sized<Q, 1> j; bit1 k; at (0) Q l; bit1 m; }
+        packed scheme Q { bit1 x; }";
+    let codec = codec(source, "S");
+    let q = || scheme([("x", int(1))]);
+    let value = fields([
+        ("a", int(0b110)),
+        (
+            "b",
+            scheme([
+                ("d", int(1)),
+                ("e", int(0xEE)),
+                ("f", int(1)),
+                ("g", int(0x77)),
+                ("h", int(0b10)),
+                ("i", int(1)),
+                ("j", q()),
+                ("k", int(1)),
+                ("l", q()),
+                ("m", int(1)),
+            ]),
+        ),
+        ("c", int(1)),
+    ]);
+    let bytes = [
+        0b1101_0000,
+        0xEE,
+        0b0100_0000,
+        0x77,
+        0b1000_0000,
+        0b1000_0000,
+        0b1000_0000,
+        0b1000_0000,
+        0b1100_0000,
+    ];
+    // `l` is written as a byte of its own, which has to be the same as the first one.
+    let read = codec.decode(&bytes).unwrap();
+    assert_eq!(read, value);
+    error(codec.encode(&value), "l", "overlaps other data");
+    // Without a conditional block, the run goes on after it.
+    let codec = self::codec(
+        "scheme S { bit1 a; P b; } packed scheme P { bit1 f; if (f) { uint8_be g; } bit2 h; }",
+        "S",
+    );
+    let value = fields([
+        ("a", int(1)),
+        ("b", scheme([("f", int(0)), ("h", int(0b11))])),
+    ]);
+    both_ways(&codec, value, &[0b1011_0000]);
+}
+
+#[test]
+fn packed_schemes_have_a_size_in_bits() {
+    let source = "scheme S { uint16_be n; array<P, $n> a; } packed scheme P { bit2 x; bit1 y; }
+                  scheme T { uint16_be n; array<Q, $n> a; } packed scheme Q { bit1 x; if (x) { unary y; } }
+                  scheme U { array<Q, until (x == 0)> a; }";
+    let codec = codec(source, "S");
+    error(
+        codec.decode(&[0, 3, 0]),
+        "a",
+        "3 elements need at least 9 bits",
+    );
+    assert!(codec.decode(&[0, 2, 0]).is_ok());
+    // More than the limit for elements that can be empty.
+    let bytes = [&[0xFF, 0xFF][..], &vec![0; 65535 * 3_usize.div_ceil(8)]].concat();
+    assert!(codec.decode_prefix(&bytes).is_ok());
+    let codec = self::codec(source, "T");
+    error(
+        codec.decode(&[0, 9, 0]),
+        "a",
+        "9 elements need at least 9 bits",
+    );
+    let codec = self::codec(source, "U");
+    let q = |y| scheme([("x", int(1)), ("y", int(y))]);
+    let value = fields([("a", Value::Array(vec![q(0), q(2), scheme([("x", int(0))])]))]);
+    both_ways(&codec, value, &[0b1110_0100]);
+}
+
+/// Values of bit types in sizes and in arrays that expressions refer to.
+#[test]
+fn bit_numbers_in_expressions() {
+    let codec = codec(
+        "scheme S { unary n; array<rice<1>, $n> a; array<sbit<$a[index()]>, count($a)> b;
+                    let sum = a[0] + b[1]; }",
+        "S",
+    );
+    let value = fields([
+        ("n", int(2)),
+        ("a", ints(&[3, 2])),
+        ("b", ints(&[-4, 1])),
+        ("sum", int(4)),
+    ]);
+    // 001, 0001 0, 001 0, 100, 01
+    both_ways(
+        &codec,
+        value.clone(),
+        &[0b0010_0010, 0b0010_1000, 0b1000_0000],
+    );
+    let computed = codec.encode(&value[1..]).unwrap();
+    assert_eq!(computed, [0b0010_0010, 0b0010_1000, 0b1000_0000]);
+}
+
+#[test]
+fn numbers_of_elements() {
+    let source =
+        "scheme S { uint8_be n; sized<Inner, $n> inner; array<uint8_be, count($inner.a)> b;
+                             if (count(b) > 1) { uint8_be c; } let d = count(inner.a) * 10; }
+                  scheme Inner { array<Item, ...> a; }
+                  scheme Item { uint8_be n; array<uint8_be, $n> x; }";
+    let codec = codec(source, "S");
+    let item = |x: &[u8]| scheme([("n", int(x.len() as i128)), ("x", Value::Bytes(x.to_vec()))]);
+    let items = Value::Array(vec![item(&[5]), item(&[]), item(&[6, 7])]);
+    let value = fields([
+        ("n", int(6)),
+        ("inner", scheme([("a", items)])),
+        ("b", Value::Bytes(vec![1, 2, 3])),
+        ("c", int(9)),
+        ("d", int(30)),
+    ]);
+    let bytes = [6, 1, 5, 0, 2, 6, 7, 1, 2, 3, 9];
+    both_ways(&codec, value.clone(), &bytes);
+    partial_readers_agree(&codec, &bytes);
+    assert_eq!(codec.encode(&value[1..4]).unwrap(), bytes);
+    let mut wrong = value;
+    wrong[2].1 = Value::Bytes(vec![1, 2]);
+    error(codec.encode(&wrong), "b", "`count($inner.a)` is 3");
+    // An array of every other kind.
+    for (ty, bytes, count) in [
+        ("array<uint8_be, 3>", &[0; 3][..], 3),
+        ("array<uint16_be, ...>", &[0; 4], 2),
+        ("array<bit3, 4>", &[0; 2], 4),
+        ("array<unary, 9>", &[0xFF, 0x80], 9),
+        ("array<string_utf8<until 0>, 2>", &[0; 2], 2),
+        ("array<array<uint8_be, 4>, 2>", &[0; 8], 2),
+        ("array<Item, until (n == 0)>", &[1, 1, 0], 2),
+        ("array<Item, 0>", &[], 0),
+    ] {
+        let codec = self::codec(
+            &format!(
+                "scheme S {{ {ty} a; let n = count(a); }}
+                 scheme Item {{ uint8_be n; array<uint8_be, $n> x; }}"
+            ),
+            "S",
+        );
+        let value = codec.decode(bytes).unwrap();
+        assert_eq!(value[1].1, int(count), "{ty}");
+        assert_eq!(codec.encode(&value).unwrap(), bytes, "{ty}");
+    }
+}
+
+#[test]
+fn values_of_the_element_before() {
+    let source = "scheme S { array<Event, 3> a; Event b; array<array<Event, 2>, 2> c; }
+                  scheme Event { uint8_be delta; let time = previous(time, 100) + delta; }";
+    let codec = codec(source, "S");
+    let event = |delta, time| scheme([("delta", int(delta)), ("time", int(time))]);
+    let value = fields([
+        (
+            "a",
+            Value::Array(vec![event(1, 101), event(2, 103), event(3, 106)]),
+        ),
+        ("b", event(4, 104)),
+        (
+            "c",
+            Value::Array(vec![
+                Value::Array(vec![event(5, 105), event(6, 111)]),
+                Value::Array(vec![event(7, 107), event(8, 115)]),
+            ]),
+        ),
+    ]);
+    let bytes = [1, 2, 3, 4, 5, 6, 7, 8];
+    both_ways(&codec, value, &bytes);
+    partial_readers_agree(&codec, &bytes);
+    // Values that follow each other are not elements of an array.
+    let codec = self::codec(source, "Event");
+    let many = codec.decode_many(&[1, 2]).unwrap();
+    assert_eq!(many[1][1].1, int(102));
+}
+
+#[test]
+fn elements_that_depend_on_the_one_before() {
+    // The second place of a constant is an element without data, as in Java class files.
+    let source = "scheme S { uint8_be count; array<Constant, $count - 1> pool; uint8_be wides; }
+        scheme Constant {
+            let _skipped = previous(wide, 0);
+            if (_skipped == 0) { uint8_be tag; if (tag == 5) { uint16_be long; } else { uint8_be short; } }
+            let wide = _skipped ? 0 : tag == 5;
+        }";
+    let codec = codec(source, "S");
+    let constant = |tag, name, value| {
+        scheme([
+            ("tag", int(tag)),
+            (name, int(value)),
+            ("wide", int(i128::from(tag == 5))),
+        ])
+    };
+    let skipped = || scheme([("wide", int(0))]);
+    let value = fields([
+        ("count", int(6)),
+        (
+            "pool",
+            Value::Array(vec![
+                constant(5, "long", 258),
+                skipped(),
+                constant(1, "short", 9),
+                constant(5, "long", 1),
+                skipped(),
+            ]),
+        ),
+        ("wides", int(0)),
+    ]);
+    let bytes = [6, 5, 1, 2, 1, 9, 5, 0, 1, 0];
+    both_ways(&codec, value.clone(), &bytes);
+    let mut without = value;
+    without.remove(0);
+    assert_eq!(codec.encode(&without).unwrap(), bytes);
+}
+
+/// The element before, when the elements are schemes that contain each other, in lists that
+/// expressions use, and in an array with a condition.
+#[test]
+fn the_element_before_in_nested_arrays() {
+    let source = "scheme S { array<Node, until (sum > 9)> a; array<uint8_be, $a[1].sum> b; }
+                  scheme Node { uint8_be n; uint8_be size; array<Node, $size> inner; Node2 field;
+                                let sum = previous(sum, 0) + n; }
+                  scheme Node2 { uint8_be x; let y = previous(x, 50); }";
+    let codec = codec(source, "S");
+    let bytes = [
+        1, 2, 20, 0, 0, 30, 0, 0, 7, // the first node with two others in it
+        3, 0, 8, // 1 + 3
+        6, 0, 9, // 1 + 3 + 6
+        1, 1, 1, 1,
+    ];
+    let value = codec.decode(&bytes).unwrap();
+    let Value::Array(nodes) = &value[0].1 else {
+        panic!("{value:?}");
+    };
+    let number = |node: &Value, name: &str| match node {
+        Value::Scheme(fields) => fields.iter().find(|f| f.0 == name).unwrap().1.clone(),
+        _ => panic!("{node:?}"),
+    };
+    let sums: Vec<_> = nodes.iter().map(|node| number(node, "sum")).collect();
+    assert_eq!(sums, [int(1), int(4), int(10)]);
+    let Value::Array(inner) = number(&nodes[0], "inner") else {
+        panic!("{value:?}");
+    };
+    assert_eq!(number(&inner[1], "sum"), int(50));
+    assert_eq!(number(&number(&nodes[1], "field"), "y"), int(50));
+    assert_eq!(codec.encode(&value).unwrap(), bytes);
+    partial_readers_agree(&codec, &bytes);
+}
+
+#[test]
+fn random_input_with_bit_streams() {
+    let source = "scheme S { bit4 n; bit4 k; array<P(index(), $k), $n> a; uint8_be end;
+                             array<E, until (stop)> e; array<uint8_be, count($e)> f; }
+        packed scheme P(i, k) { bit1 x; if (x) { array<rice<$k>, $i + 1> r; } else { unary u; sbit<$k> s; }
+                                let total = previous(total, 0) + x; }
+        scheme E { bit1 stop; bit<7> v; uint16_vlq w; let t = previous(w, 1); }";
+    let codec = codec(source, "S");
+    let mut random = random_numbers();
+    let mut valid = 0;
+    for _ in 0..20_000 {
+        let length = random() % 24 + 2;
+        let mut bytes: Vec<_> = (0..length).map(|_| random() as u8).collect();
+        bytes[0] &= 0x3F;
+        let Ok((value, end)) = codec.decode_prefix(&bytes) else {
+            continue;
+        };
+        valid += 1;
+        let written = codec.encode(&value).unwrap();
+        assert!(written.len() <= end);
+        assert_eq!(codec.decode(&written).unwrap(), value);
+        partial_readers_agree(&codec, &written);
+    }
+    assert!(valid > 1000, "{valid}");
 }

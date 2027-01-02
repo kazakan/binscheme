@@ -1,13 +1,15 @@
 use std::borrow::Cow;
 use std::ops::{Deref, DerefMut};
 
+use super::bits::{join_rice, zeros};
 use super::plan::{
-    active, fixed_levels, min_bits, min_size, Arrays, EnumId, Expr, Extent, FieldPlan, Kept, List,
-    NameId, Node, Program, Scope, SizePlan, TypePlan,
+    active, fixed_levels, min_bits, min_size, Arrays, BitNumber, EnumId, Expr, Extent, FieldPlan,
+    Kept, List, NameId, Node, Program, Scope, SizePlan, TypePlan,
 };
 use super::variable::{self, ABSENT};
 use super::varint::{self, Problem};
 use super::{in_element, in_field, Codec, CodecError, Failure, Limits, StackGuard};
+use crate::float16;
 use crate::model::{BaseType, Encoding, Endian, IntegerType, Value, VarintType};
 
 /// Builds the values that a codec reads.
@@ -183,6 +185,7 @@ impl<'a, B: Builder> Decoder<'a, B> {
     ) -> Result<T, B::Error> {
         codec.push_arguments(&mut self.slots)?;
         self.region.start = self.position;
+        self.used_bits = 0;
         let result = read(self)?;
         self.position = self.position.max(self.region.last);
         Ok(result)
@@ -305,6 +308,112 @@ impl<'a, B: Builder> Decoder<'a, B> {
         Ok((&self.data[first..self.position], start))
     }
 
+    /// Reads 0 bits up to the next 1, and returns how many there are.
+    #[cfg_attr(kani, kani::requires(self.is_valid()))]
+    #[cfg_attr(kani, kani::modifies(&self.place))]
+    #[cfg_attr(kani, kani::ensures(|result| self.is_valid()))]
+    #[cfg_attr(kani, kani::ensures(|result| result.as_ref().map_or(true, |zeros| old(self.left_bits()) - self.left_bits() == u128::from(*zeros) + 1)))]
+    fn take_zeros(&mut self) -> Result<u64, B::Error> {
+        let start = self.used_bits;
+        let first = self.position - usize::from(start > 0);
+        match zeros(&self.data[first..self.region.end], start) {
+            Some(zeros) => {
+                self.take_bits(u128::from(zeros) + 1)?;
+                Ok(zeros)
+            }
+            None => self.fail("the data ends before the number does"),
+        }
+    }
+
+    /// Reads a bit type whose size or value decides how many bits it has.
+    fn bit_number(&mut self, number: &BitNumber, base: usize) -> Result<i128, B::Error> {
+        let take = |decoder: &mut Self, size: u8| {
+            if size == 0 {
+                return Ok::<u64, B::Error>(0);
+            }
+            let (bytes, start) = decoder.take_bits(u128::from(size))?;
+            Ok(bits_at(bytes, u64::from(start), size))
+        };
+        match number {
+            BitNumber::Sized { signed, size } => {
+                let size = self.width(size, 64, base)?;
+                let raw = take(self, size)?;
+                Ok(if *signed && size > 0 {
+                    i128::from(sign_extend(raw, size))
+                } else {
+                    i128::from(raw)
+                })
+            }
+            BitNumber::Unary => self.take_zeros().map(i128::from),
+            BitNumber::Rice(size) => {
+                let size = self.width(size, 63, base)?;
+                let high = self.take_zeros()?;
+                let low = take(self, size)?;
+                match join_rice(high, low, size) {
+                    Some(value) => Ok(i128::from(value)),
+                    None => self.fail("the number does not fit 64 bits"),
+                }
+            }
+        }
+    }
+
+    /// The size of a bit type.
+    #[inline]
+    fn width(&self, size: &SizePlan, max: u8, base: usize) -> Result<u8, B::Error> {
+        match self.size(size, base)? {
+            size if size <= u64::from(max) => Ok(size as u8),
+            size => self.fail(format!("a size of {size} bits is more than {max}")),
+        }
+    }
+
+    /// Reads an array of such numbers.
+    #[inline(never)]
+    fn bit_numbers(
+        &mut self,
+        number: &BitNumber,
+        count: u64,
+        base: usize,
+    ) -> Result<B::Value, B::Error> {
+        let skipped = self.builder.skipped();
+        // Nearly all numbers fit this type. `larger` is for the first one that does not and
+        // those after it.
+        let mut values = Vec::new();
+        let mut larger = Vec::new();
+        for index in 0..count as usize {
+            self.arrays.index = index;
+            let start = (self.position, self.used_bits);
+            let value = self
+                .bit_number(number, base)
+                .and_then(|value| {
+                    if (self.position, self.used_bits) == start {
+                        self.count_empty()?;
+                    }
+                    Ok(value)
+                })
+                .map_err(|e| in_element(e, index))?;
+            if skipped.is_some() {
+                continue;
+            }
+            match i64::try_from(value) {
+                Ok(value) if larger.is_empty() => values.push(value),
+                _ => larger.push(value),
+            }
+        }
+        self.arrays.count = count as usize;
+        if let Some(value) = skipped {
+            return Ok(value);
+        }
+        if larger.is_empty() {
+            return self.builder.integers(values.into_iter());
+        }
+        let mut list = self.builder.start_list();
+        for value in values.into_iter().map(i128::from).chain(larger) {
+            let value = self.builder.integer(value)?;
+            self.builder.element(&mut list, value)?;
+        }
+        Ok(self.builder.finish_list(list))
+    }
+
     /// What expressions at the current position refer to, in the scheme with slots at `base`.
     #[inline]
     fn scope(&self, base: usize) -> Scope<'_> {
@@ -406,12 +515,14 @@ impl<'a, B: Builder> Decoder<'a, B> {
         let plan = &self.program.schemes[id];
         let base = self.slots.len() - plan.parameters;
         self.slots.resize(base + plan.slots, ABSENT);
-        let (start, endian) = (self.position, self.endian);
+        self.arrays.start(plan, &mut self.slots[base..]);
+        let (start, endian) = ((self.position, self.used_bits), self.endian);
         self.body(&plan.body, base, visit)?;
         self.endian = endian;
-        if self.position == start && depth > 1 {
+        if (self.position, self.used_bits) == start && depth > 1 {
             self.count_empty()?;
         }
+        self.arrays.end(plan, &self.slots[base..]);
         Ok(())
     }
 
@@ -438,6 +549,7 @@ impl<'a, B: Builder> Decoder<'a, B> {
                         .map_err(|e| in_field(e, &self.program.names()[field.name]))?;
                 }
                 Node::Endian(endian) => self.endian = Some(*endian),
+                Node::Align => self.used_bits = 0,
                 Node::Conditional(branches) => {
                     let body = match active(branches, &self.scope(base)) {
                         Ok(body) => body,
@@ -524,6 +636,7 @@ impl<'a, B: Builder> Decoder<'a, B> {
                 let (bytes, start) = self.take_bits(u128::from(*bits))?;
                 i128::from(bits_at(bytes, u64::from(start), *bits))
             }
+            TypePlan::Bits(number) => self.bit_number(number, base)?,
             TypePlan::String { encoding, size } if field.constant => {
                 return self.constant_string(field, *encoding, size, base);
             }
@@ -596,7 +709,15 @@ impl<'a, B: Builder> Decoder<'a, B> {
         let (id, arguments) = match ty {
             TypePlan::Scheme(id, arguments) => (id, arguments),
             TypePlan::Array { element, size } => {
-                return self.collecting(kept, element, size, base, depth);
+                let value = if kept.collects.is_empty() {
+                    self.value(ty, base, depth)?
+                } else {
+                    self.collecting(kept, element, size, base, depth)?
+                };
+                for slot in &kept.counts {
+                    self.slots[base + slot] = self.arrays.count as i128;
+                }
+                return Ok(value);
             }
             TypePlan::String { encoding, size } => {
                 let start = self.position;
@@ -641,11 +762,12 @@ impl<'a, B: Builder> Decoder<'a, B> {
                 }
                 _ => {
                     let count = self.size(size, base)?;
-                    self.check_count(element, count)?;
+                    self.check_count(element, count, base)?;
                     let mut list = self.builder.start_list();
                     let (inner, kept) = (self.slots.len(), self.arrays.lists.len());
                     for index in 0..count as usize {
                         self.arrays.index = index;
+                        self.arrays.follows = index > 0;
                         let value = self
                             .inner_scheme(*id, arguments, base, depth)
                             .map_err(|e| in_element(e, index))?;
@@ -654,6 +776,7 @@ impl<'a, B: Builder> Decoder<'a, B> {
                         self.arrays.lists.truncate(kept);
                         self.builder.element(&mut list, value)?;
                     }
+                    self.arrays.count = count as usize;
                     self.builder.finish_list(list)
                 }
             }
@@ -677,6 +800,13 @@ impl<'a, B: Builder> Decoder<'a, B> {
                         let (bytes, first) = self.take_bits(u128::from(*bits))?;
                         list.push(i128::from(bits_at(bytes, u64::from(first), *bits)));
                     }
+                }
+                TypePlan::Bits(number) => {
+                    for index in 0..self.size(size, base)? {
+                        self.arrays.index = index as usize;
+                        list.push(self.bit_number(number, base)?);
+                    }
+                    self.arrays.index = index;
                 }
                 TypePlan::Integer(ty) | TypePlan::Enum(_, BaseType::Integer(ty)) => {
                     while self.position < end.position {
@@ -749,15 +879,17 @@ impl<'a, B: Builder> Decoder<'a, B> {
                 };
                 self.enumeration(*id, value)
             }
-            TypePlan::Bit(_) => unreachable!("arrays read their bits themselves"),
+            TypePlan::Bit(_) | TypePlan::Bits(_) => {
+                unreachable!("arrays read their bits themselves")
+            }
             TypePlan::Float { bits, endian } => {
                 let endian = self.endian(*endian)?;
                 let bytes = self.take(u64::from(bits / 8))?;
                 let raw = unsigned(bytes, endian);
-                self.builder.float(if *bits == 32 {
-                    f64::from(f32::from_bits(raw as u32))
-                } else {
-                    f64::from_bits(raw)
+                self.builder.float(match bits {
+                    16 => float16::to_f64(raw as u16),
+                    32 => f64::from(f32::from_bits(raw as u32)),
+                    _ => f64::from_bits(raw),
                 })
             }
             TypePlan::Scheme(id, arguments) => {
@@ -926,12 +1058,14 @@ impl<'a, B: Builder> Decoder<'a, B> {
         while !done(self, inner).map_err(|e| in_element(e, index))? {
             self.slots.truncate(inner);
             self.arrays.lists.truncate(kept);
-            if before == Some(self.position) {
+            let place = Some((self.position, self.used_bits));
+            if before == place {
                 let error = self.fail("takes no bytes, so the array would never end");
                 return error.map_err(|e| in_element(e, index - 1));
             }
-            before = Some(self.position);
+            before = place;
             self.arrays.index = index;
+            self.arrays.follows = index > 0;
             let value = match element {
                 TypePlan::Scheme(id, arguments) => self.inner_scheme(*id, arguments, base, depth),
                 _ => self.value(element, base, depth),
@@ -943,6 +1077,7 @@ impl<'a, B: Builder> Decoder<'a, B> {
         }
         self.slots.truncate(inner);
         self.arrays.lists.truncate(kept);
+        (self.arrays.follows, self.arrays.count) = (false, index);
         Ok(self.builder.finish_list(list))
     }
 
@@ -953,6 +1088,8 @@ impl<'a, B: Builder> Decoder<'a, B> {
         base: usize,
         depth: usize,
     ) -> Result<B::Value, B::Error> {
+        // The arrays in the elements also set this, so it is set again after them.
+        self.arrays.count = count as usize;
         if let TypePlan::Bit(bits) = element {
             let (bytes, start) = self.take_bits(u128::from(count) * u128::from(*bits))?;
             let values = (0..count as usize).map(|index| {
@@ -970,7 +1107,10 @@ impl<'a, B: Builder> Decoder<'a, B> {
             }
             return Ok(self.builder.finish_list(list));
         }
-        let needed = self.check_count(element, count)?;
+        let needed = self.check_count(element, count, base)?;
+        if let TypePlan::Bits(number) = element {
+            return self.bit_numbers(number, count, base);
+        }
         if let Some(needed) = needed {
             if let Some(value) = self.skip(element, needed, depth) {
                 return Ok(value);
@@ -999,28 +1139,49 @@ impl<'a, B: Builder> Decoder<'a, B> {
         }
         // Schemes count themselves.
         let can_be_empty = needed.is_none()
-            && min_bits(element).is_none()
+            && min_bits(element, &self.program.schemes).is_none_or(|bits| bits == 0)
             && !matches!(element, TypePlan::Scheme(..));
         let mut list = self.builder.start_list();
         for index in 0..count as usize {
             self.arrays.index = index;
-            let start = self.position;
+            self.arrays.follows = index > 0;
+            let start = (self.position, self.used_bits);
             let value = self
                 .value(element, base, depth)
                 .map_err(|e| in_element(e, index))?;
-            if can_be_empty && self.position == start {
+            if can_be_empty && (self.position, self.used_bits) == start {
                 self.count_empty().map_err(|e| in_element(e, index))?;
             }
             self.builder.element(&mut list, value)?;
         }
+        (self.arrays.follows, self.arrays.count) = (false, count as usize);
         Ok(self.builder.finish_list(list))
+    }
+
+    /// A lower bound of the bits that each element of such an array takes here.
+    fn min_bits_now(&self, number: &BitNumber, base: usize) -> Result<u64, B::Error> {
+        let size = match number.size() {
+            Some(SizePlan::Expression(e, _)) if e.uses_index() => 0,
+            Some(size) => self.size(size, base)?,
+            None => 0,
+        };
+        Ok(number.min_bits(size))
     }
 
     /// Checks that there can be this many elements. Returns the least bytes that they need,
     /// unless they can be empty or are counted in bits.
-    fn check_count(&self, element: &TypePlan, count: u64) -> Result<Option<u64>, B::Error> {
+    fn check_count(
+        &self,
+        element: &TypePlan,
+        count: u64,
+        base: usize,
+    ) -> Result<Option<u64>, B::Error> {
         let left = self.left();
-        let element_bits = min_bits(element);
+        let element_bits = match element {
+            // Without elements, nothing needs their size.
+            TypePlan::Bits(number) if count > 0 => Some(self.min_bits_now(number, base)?),
+            _ => min_bits(element, &self.program.schemes),
+        };
         let element_size = match element_bits {
             Some(bits) => bits,
             None => min_size(element, &self.program.schemes),

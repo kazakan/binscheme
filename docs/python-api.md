@@ -161,7 +161,7 @@ packet = net_schema.codec('Packet', max_depth=16, max_empty_elements=1000)
 - `max_depth` (64) is how deeply schemes can be nested. Nesting that would overflow the stack is an error whatever this limit is.
 - `max_empty_elements` (65536) is the longest array whose elements can take zero bytes. In the whole input, this many schemes and elements may take zero bytes, and 8 more for each byte of the input.
 - `max_overlap` (8) is how many times the size of the input the [fields at offsets](spec.md#46-fields-at-an-offset) may take in total. They can overlap, so a small input could stand for a huge value.
-- `max_gap_bytes` (16777216, which is 16 MiB) is how many bytes `encode()` may write in total that belong to no field. They fill the gaps before fields at offsets, so a small value with a large offset could need a lot of memory. Raise it to write files with larger gaps.
+- `max_gap_bytes` (16777216, which is 16 MiB) is how many bytes `encode()` may write in total that belong to no field. They fill the gaps before fields at offsets, so a small value with a large offset could need a lot of memory. The `0` bits of `unary` and `rice` count too, where a number has more than 8 bytes of them. Raise it to write files with larger gaps.
 
 ## Navigating the Schema
 
@@ -268,4 +268,4 @@ The classes are in `binscheme_parser.data_structures`. Their names and attribute
 
 Values in the schema, such as defaults and instances, are `int`, `float`, `str`, `EnumMemberReference`, `list` for an array and `dict` for a nested scheme. `true` and `false` are stored as `1` and `0`.
 
-`endian` is `"be"`, `"le"` or `"dyn"`. The `encoding` of a string is `"string_utf8"`, `"string_utf16_le"` or `"string_utf16_be"`, and that of a `VarintType` is `"leb128"` or `"zigzag"`.
+`endian` is `"be"`, `"le"` or `"dyn"`. The `encoding` of a string is `"string_utf8"`, `"string_utf16_le"` or `"string_utf16_be"`, and that of a `VarintType` is `"leb128"`, `"zigzag"`, `"vlq"` or `"sqlite"`.

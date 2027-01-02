@@ -127,6 +127,13 @@ fn take_bits() {
     with_decoder(|decoder| std::mem::forget(decoder.take_bits(kani::any())));
 }
 
+#[kani::proof_for_contract(Decoder::take_zeros)]
+#[kani::stub(std::fmt::format, no_text)]
+#[kani::unwind(12)]
+fn take_zeros() {
+    with_decoder(|decoder| std::mem::forget(decoder.take_zeros()));
+}
+
 #[kani::proof_for_contract(Decoder::start_region)]
 #[kani::stub(std::fmt::format, no_text)]
 #[kani::unwind(3)]

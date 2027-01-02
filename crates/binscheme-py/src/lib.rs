@@ -101,7 +101,10 @@ impl<'py> Builder<'py> {
 
     fn schema(&self, schema: SchemaCollection) -> PyResult<Object<'py>> {
         let schemes = self.map(&schema.schemes, |s| {
-            self.build("Scheme", (&s.name, self.body(&s.body)?, &s.parameters))
+            self.build(
+                "Scheme",
+                (&s.name, self.body(&s.body)?, &s.parameters, s.packed),
+            )
         })?;
         let enums = self.map(&schema.enums, |e| {
             let values = self.map(&e.values, |m| self.integer(m.value))?;
@@ -152,6 +155,12 @@ impl<'py> Builder<'py> {
             Operand::Field(field) => self.build("FieldReference", (field.path(),)),
             Operand::Element(element) => self.element(element),
             Operand::Function(function) => self.build("FunctionCall", (function.as_str(),)),
+            Operand::Count(array) => self.count(array),
+            Operand::Previous(previous) => {
+                let field = self.build("FieldReference", (previous.field.path(),))?;
+                let arguments = PyList::new(self.py(), [field, self.operand(&previous.first)?])?;
+                self.build("FunctionCall", ("previous", arguments))
+            }
             Operand::Number(number) => {
                 let text = self.build("FieldReference", (number.text.path(),))?;
                 let arguments = (text, number.base).into_pyobject(self.py())?;
@@ -167,6 +176,11 @@ impl<'py> Builder<'py> {
         }
     }
 
+    fn count(&self, array: &FieldReference) -> PyResult<Object<'py>> {
+        let array = self.build("FieldReference", (array.path(),))?;
+        self.build("FunctionCall", ("count", PyList::new(self.py(), [array])?))
+    }
+
     fn element(&self, element: &ElementReference) -> PyResult<Object<'py>> {
         let member = element.member.as_ref().map(FieldReference::path);
         let index = self.operand(&element.index)?;
@@ -179,6 +193,11 @@ impl<'py> Builder<'py> {
             Type::Varint(ty) => self.base_type(BaseType::Varint(*ty)),
             Type::Float { bits, endian } => self.build("FloatType", (*bits, endian_name(*endian))),
             Type::Bit { bits } => self.build("BitType", (*bits,)),
+            Type::SizedBit { signed, size } => {
+                self.build("SizedBitType", (*signed, self.size(size)?))
+            }
+            Type::Unary => self.build("UnaryType", ()),
+            Type::Rice { size } => self.build("RiceType", (self.size(size)?,)),
             Type::Scheme { name, arguments } => {
                 let arguments = self.list(arguments, |a| self.operand(a))?;
                 self.build("SchemeType", (name, arguments))
@@ -210,6 +229,8 @@ impl<'py> Builder<'py> {
                 let encoding = match ty.encoding {
                     VarintEncoding::Leb128 => "leb128",
                     VarintEncoding::ZigZag => "zigzag",
+                    VarintEncoding::Vlq => "vlq",
+                    VarintEncoding::Sqlite => "sqlite",
                 };
                 self.build("VarintType", (ty.bits, ty.signed, encoding))
             }
@@ -222,6 +243,7 @@ impl<'py> Builder<'py> {
             Size::Field(field) => self.build("FieldReference", (field.path(),)),
             Size::Element(element) => self.element(element),
             Size::Function(function) => self.build("FunctionCall", (function.as_str(),)),
+            Size::Count(array) => self.count(array),
             Size::Expression(e) => self.expression(e),
             Size::Rest => self.build("Rest", ()),
             Size::Until(condition) => self.build("Until", (self.expression(condition)?,)),

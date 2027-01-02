@@ -98,6 +98,24 @@ fn up_to_16_bits_both_ways() {
     check_bits(1, 16);
 }
 
+/// The 0 bits of a unary number go where the bits before them end.
+#[kani::proof]
+#[kani::stub(std::fmt::format, no_text)]
+#[kani::unwind(5)]
+fn zeros_both_ways() {
+    let (program, source) = (program(), Values(program()));
+    let mut encoder = encoder(program, &source);
+    let count: u64 = kani::any();
+    kani::assume(count <= 24);
+    let (start, before) = (encoder.written_bits(), encoder.output[0]);
+    let result = encoder.zeros(count);
+    assert!(result.is_ok() && encoder.is_valid());
+    assert!(encoder.written_bits() == start + count as usize);
+    assert!(encoder.output[0] == before);
+    assert!(encoder.output[1..].iter().all(|&byte| byte == 0));
+    std::mem::forget((encoder, result));
+}
+
 /// Integers of any type and both byte orders can be read back.
 fn check_integers(bits: u8) {
     let (program, source) = (program(), Values(program()));

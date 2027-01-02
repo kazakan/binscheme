@@ -36,6 +36,7 @@ impl Definition {
 pub struct Scheme {
     pub name: Name,
     pub parameters: Vec<Name>,
+    pub packed: bool,
     pub body: Vec<Item>,
 }
 
@@ -83,6 +84,9 @@ pub enum TypeKind {
     Varint(VarintType),
     Float { bits: u8, endian: Endian },
     Bit { bits: u8 },
+    SizedBit { signed: bool, size: Size },
+    Unary,
+    Rice { size: Size },
     Named(String, Vec<Expr>),
     Array { element: Box<Type>, size: Size },
     String { encoding: Encoding, size: Size },
@@ -112,8 +116,12 @@ pub enum Expr {
     Path(Path),
     Element(Box<Element>),
     Function(Function, Pos),
+    /// `count(array)`.
+    Count(Path),
     /// `number(text, base)`. The position is that of the function.
     Number(Path, u32, Pos),
+    /// `previous(field, first)`. The position is that of the function.
+    Previous(Box<(Path, Expr)>, Pos),
     /// `condition ? then : otherwise`.
     Choice(Box<[Expr; 3]>),
     Integer(i128),

@@ -367,3 +367,87 @@ fn calculations_with_many_choices() {
     value.extend(ints([("depth", 50)]));
     assert_eq!(codec.encode(&value).unwrap(), [&[1; 50][..], &[0]].concat());
 }
+
+#[test]
+fn fields_in_elements_that_refer_to_the_one_before() {
+    let list = |elements: Vec<Fields>| {
+        let elements = elements.into_iter().map(Value::Scheme).collect();
+        fields([("e", Value::Array(elements))])
+    };
+    let source = "scheme E { uint32_vlq delta; let time = previous(time, 0) + delta; }
+                  scheme S { array<E, 3> e; }";
+    let codec = codec(source, "S");
+    let times = |times: [i128; 3]| list(times.map(|time| ints([("time", time)])).into());
+    assert_eq!(
+        codec.encode(&times([5, 305, 306])).unwrap(),
+        [5, 0x82, 44, 1]
+    );
+    error(codec.encode(&times([5, 4, 6])), "e[1].time", "4 is given");
+
+    // The second element of a wide one has no data.
+    let source = "scheme E { let second = previous(wide, 0);
+                    if (second == 0) { bit1 w; bit7 len; let n = len + 1; array<uint8_be, $n> x; }
+                    let wide = second ? 0 : w; }
+                  scheme S { array<E, 3> e; }";
+    let codec = self::codec(source, "S");
+    let value = list(vec![
+        fields([("w", int(1)), ("x", zeros(2))]),
+        vec![],
+        fields([("w", int(0)), ("x", zeros(1))]),
+    ]);
+    assert_eq!(codec.encode(&value).unwrap(), [0x81, 0, 0, 0, 0]);
+    // `wide` tells `w`.
+    let value = list(vec![
+        fields([("x", zeros(2)), ("wide", int(1))]),
+        vec![],
+        fields([("x", zeros(1)), ("wide", int(0))]),
+    ]);
+    assert_eq!(codec.encode(&value).unwrap(), [0x81, 0, 0, 0, 0]);
+}
+
+#[test]
+fn fields_in_packed_schemes() {
+    // The elements start in the middle of a byte, also when one is written a second time.
+    let source = "packed scheme P { bit3 a; let n = a + 1; array<bit2, $n> x; }
+                  scheme S { bit1 first; array<P, 2> p; uint8_be last; }";
+    let codec = codec(source, "S");
+    let p = |n: usize| scheme([("x", Value::Array(vec![int(3); n]))]);
+    let value = fields([
+        ("first", int(1)),
+        ("p", Value::Array(vec![p(3), p(1)])),
+        ("last", int(7)),
+    ]);
+    // 1 010 11 11 11 000 11, and 1 bit of padding
+    let bytes = [0b1010_1111, 0b1100_0110, 7];
+    assert_eq!(codec.encode(&value).unwrap(), bytes);
+
+    let source = "scheme S { bit3 a; let size = a + 1; rice<$size> x; sbit<$size> y; }";
+    let value = ints([("size", 2), ("x", 1), ("y", -1)]);
+    // 001 1 10 11
+    assert_eq!(
+        self::codec(source, "S").encode(&value).unwrap(),
+        [0b0011_1011]
+    );
+
+    // Fields of these types are not computed.
+    let source = "scheme S { sbit<4> a; let v = a + 1; }";
+    error(
+        self::codec(source, "S").encode(&ints([("v", 3)])),
+        "v",
+        "cannot be computed",
+    );
+}
+
+#[test]
+fn numbers_of_elements() {
+    let source = "scheme S { uint8_be a; let n = a + 1; array<uint8_be, $n> x; let m = count(x);
+                  array<uint8_be, count($x)> y; }";
+    let codec = codec(source, "S");
+    let value = fields([("x", zeros(3)), ("y", zeros(3))]);
+    assert_eq!(codec.encode(&value).unwrap(), [2, 0, 0, 0, 0, 0, 0]);
+    error(
+        codec.encode(&fields([("x", zeros(3)), ("y", zeros(2))])),
+        "y",
+        "2 elements",
+    );
+}
