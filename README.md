@@ -59,3 +59,9 @@ pytest
 ```
 
 Some functions have contracts that [Kani](https://model-checking.github.io/kani/) proves. [AGENTS.md](https://github.com/kazakan/binscheme/blob/main/AGENTS.md) explains how to run it, and the rules for changing the code.
+
+## License
+
+Copyright 2025 JunHyung Do
+
+Licensed under the [Apache License 2.0](https://github.com/kazakan/binscheme/blob/main/LICENSE). Version 0.1.0 and earlier were released under the MIT License.
