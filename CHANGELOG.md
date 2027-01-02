@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `max_gap_bytes` of `SchemaCollection.codec()`, in Rust `Limits::max_gap_bytes`, sets how
+  many bytes that belong to no field can be written. Rust programs that list all fields of
+  `Limits` have to add it, or `..Limits::default()`.
+
+### Changed
+
+- Spec: the gaps before fields at offsets (`at`) can take 16 MiB in total when writing,
+  unless the caller sets another limit.
+
+### Fixed
+
+- `encode()` no longer takes several GB of memory for a small value with a very large
+  offset. It reports an error.
+
 ## [0.2.0] - 2027-01-02
 
 The `Spec:` entries change the language. They work in every function that reads or writes

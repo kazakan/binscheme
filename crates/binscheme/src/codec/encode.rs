@@ -87,6 +87,7 @@ pub fn run<S: Source>(codec: &Codec, value: &S::Value, source: &S) -> Result<Vec
         checks: Vec::new(),
         origin: Expr::Constant(0),
         open: false,
+        gaps: 0,
         trying: false,
     };
     encoder.region(|encoder| encoder.scheme(codec.root, value, &[], 0, 1))
@@ -235,6 +236,8 @@ struct Encoder<'a, S> {
     origin: Expr,
     /// Whether something in `output` reaches to the end of the region.
     open: bool,
+    /// How many bytes that belong to no field were written. See [`Limits::max_gap_bytes`].
+    gaps: u64,
     /// Whether this only finds out variables. See [`Encoder::try_out`].
     trying: bool,
 }
@@ -647,10 +650,12 @@ impl<'a, S: Source> Encoder<'a, S> {
         let used_bits = std::mem::take(&mut self.used_bits);
         let checks = std::mem::take(&mut self.checks);
         let (open, endian, index) = (self.open, self.endian, self.arrays.index);
-        let (inner, regions) = (self.slots.len(), self.regions.len());
+        let (inner, regions, gaps) = (self.slots.len(), self.regions.len(), self.gaps);
         self.trying = true;
         let result = self.exporting(field, ty, value, base, depth);
         self.trying = false;
+        // What was written is not kept.
+        self.gaps = gaps;
         self.regions.truncate(regions);
         self.remove_slots(inner);
         (self.open, self.endian, self.arrays.index) = (open, endian, index);
@@ -973,7 +978,7 @@ impl<'a, S: Source> Encoder<'a, S> {
         } in &placed
         {
             let result = if *offset > self.output.len() {
-                self.pad(*offset - self.output.len())
+                self.fill_gap(*offset - self.output.len())
             } else {
                 // Later offsets are not smaller, so the output is complete up to here.
                 let pairs = self.output[*offset..].iter().zip(bytes);
@@ -1006,6 +1011,16 @@ impl<'a, S: Source> Encoder<'a, S> {
             ));
         }
         Ok(())
+    }
+
+    /// Writes bytes that belong to no field.
+    fn fill_gap(&mut self, size: usize) -> Result<(), S::Error> {
+        let Some(gaps) = self.limits.add_gap(self.gaps, size) else {
+            let limit = self.limits.max_gap_bytes;
+            return fail(format!("more than {limit} bytes belong to no field"));
+        };
+        self.gaps = gaps;
+        self.pad(size)
     }
 
     fn pad(&mut self, size: usize) -> Result<(), S::Error> {

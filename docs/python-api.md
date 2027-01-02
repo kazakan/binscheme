@@ -139,7 +139,7 @@ Names that the scheme does not have, and fields of branches that do not apply, a
 
 ### Limits
 
-Three limits protect against malicious input. All can be changed for each codec:
+Four limits protect against malicious data. All can be changed for each codec:
 
 ```python
 packet = net_schema.codec('Packet', max_depth=16, max_empty_elements=1000)
@@ -148,6 +148,7 @@ packet = net_schema.codec('Packet', max_depth=16, max_empty_elements=1000)
 - `max_depth` (64) is how deeply schemes can be nested. Nesting that would overflow the stack is an error whatever this limit is.
 - `max_empty_elements` (65536) is the longest array whose elements can take zero bytes. In the whole input, this many schemes and elements may take zero bytes, and 8 more for each byte of the input.
 - `max_overlap` (8) is how many times the size of the input the [fields at offsets](spec.md#46-fields-at-an-offset) may take in total. They can overlap, so a small input could stand for a huge value.
+- `max_gap_bytes` (16777216, which is 16 MiB) is how many bytes `encode()` may write in total that belong to no field. They fill the gaps before fields at offsets, so a small value with a large offset could need a lot of memory. Raise it to write files with larger gaps.
 
 ## Navigating the Schema
 

@@ -1510,6 +1510,69 @@ fn overlapping_data_is_limited() {
 }
 
 #[test]
+fn gaps_are_limited() {
+    let limited = |source, max_gap_bytes| {
+        codec(source, "S").with_limits(Limits {
+            max_gap_bytes,
+            ..Limits::default()
+        })
+    };
+    let source = "scheme S { uint64_be o; at ($o) uint8_be x; }";
+    let value = |o: i128| fields([("o", int(o)), ("x", int(1))]);
+    let size = 16 << 20;
+    let codec = codec(source, "S");
+    let written = codec.encode(&value(8 + size)).unwrap();
+    assert_eq!(written.len() as i128, 8 + size + 1);
+    let message = "more than 16777216 bytes belong to no field";
+    for o in [8 + size + 1, 1 << 32, (1 << 63) - 1] {
+        error(codec.encode(&value(o)), "x", message);
+    }
+    assert!(limited(source, 0).encode(&value(8)).is_ok());
+    error(
+        limited(source, 0).encode(&value(9)),
+        "x",
+        "more than 0 bytes",
+    );
+
+    // All gaps count together, also those in regions, but not the bytes of fields.
+    let source = "scheme P { uint8_be o; at ($o) array<uint8_be, 9> x; }
+                  scheme S { array<P, 1> first; uint8_be n; sized<P, $n> a; sized<P, 13> b; }";
+    let p = |o| Value::Scheme(fields([("o", int(o)), ("x", Value::Bytes(vec![7; 9]))]));
+    let value = fields([
+        ("first", Value::Array(vec![p(40)])),
+        ("a", p(3)),
+        ("b", p(4)),
+    ]);
+    // 2 and 3 bytes in the regions, and 40 - (1 + 1 + 12 + 13) at the end.
+    assert!(limited(source, 18).encode(&value).is_ok());
+    error(
+        limited(source, 17).encode(&value),
+        "x",
+        "more than 17 bytes",
+    );
+}
+
+#[test]
+fn gaps_count_once() {
+    // The variable in `p` is found out by writing `p` before its place.
+    let source = "scheme B { uint8_be o; at ($o) uint8_be x; }
+                  scheme P { sized<B, 5> b; uint8_be k; let v = k + 1; }
+                  scheme S { P p; uint8_be total; array<uint8_be, $total - $p.v> d; }";
+    let b = Value::Scheme(fields([("o", int(4)), ("x", int(1))]));
+    let p = Value::Scheme(fields([("b", b), ("k", int(2))]));
+    let value = fields([("p", p), ("d", Value::Bytes(vec![9]))]);
+    let limited = |max_gap_bytes| {
+        codec(source, "S").with_limits(Limits {
+            max_gap_bytes,
+            ..Limits::default()
+        })
+    };
+    let written = limited(3).encode(&value).unwrap();
+    assert_eq!(written, [4, 0, 0, 0, 1, 2, 4, 9]);
+    error(limited(2).encode(&value), "p.b.x", "more than 2 bytes");
+}
+
+#[test]
 fn parameters() {
     let source = "enum T : uint8_be { SIZE = 1, TEXT = 2 }
                   scheme Body(type, extra) { if (type == T.SIZE) { uint16_be w; }

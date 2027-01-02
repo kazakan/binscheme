@@ -333,6 +333,16 @@ def test_overlap_limit():
     assert len(schema.codec("S", max_overlap=9).decode(data)["ps"]) == 9
 
 
+def test_gap_limit():
+    schema = loads("scheme S { uint64_be o; at ($o) uint8_be x; }")
+    with pytest.raises(CodecError, match="x: more than 16777216 bytes belong to no field"):
+        schema.codec("S").encode({"o": 2**32, "x": 1})
+    value = {"o": 12, "x": 1}
+    assert schema.codec("S", max_gap_bytes=4).encode(value) == b"\0" * 7 + b"\x0c\0\0\0\0\1"
+    with pytest.raises(CodecError, match="more than 3 bytes"):
+        schema.codec("S", max_gap_bytes=3).encode(value)
+
+
 NUMBER_TYPES = {
     "int8_be": "b",
     "uint16_be": "H",

@@ -64,6 +64,7 @@ impl PySchema {
 
 #[pymethods]
 impl PySchema {
+    #[allow(clippy::too_many_arguments)]
     fn codec(
         &self,
         py: Python<'_>,
@@ -71,6 +72,7 @@ impl PySchema {
         max_depth: usize,
         max_empty_elements: u64,
         max_overlap: u64,
+        max_gap_bytes: u64,
         parameters: Vec<(PyBackedStr, i128)>,
     ) -> PyResult<PyCodec> {
         let compiled = self.compiled.get_or_try_init(py, || self.compile(py))?;
@@ -81,6 +83,7 @@ impl PySchema {
             max_depth,
             max_empty_elements,
             max_overlap,
+            max_gap_bytes,
         });
         let codec = codec.with_parameters(&parameters);
         let codec = codec.map_err(|e| PyValueError::new_err(e.to_string()))?;

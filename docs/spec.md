@@ -453,7 +453,7 @@ When reading:
 When writing:
 *   Offsets are not computed: a field that `OFFSET` refers to needs a value.
 *   An offset that uses `end()` or `remaining()` is described in 4.9.
-*   Bytes that belong to no field are written as `0x00`.
+*   Bytes that belong to no field are written as `0x00`. Offsets can be large, so a small value could need a huge output. An implementation must limit these bytes in total, and report an error before it reserves memory for more. The default limit is 16777216 (16 MiB). An implementation must let the caller raise or lower it. Bytes of fields do not count, whether the fields are at offsets or not.
 *   Fields may overlap only if they write the same bytes.
 *   A field that would extend something that reaches to the end of the data (`...`) is an error.
 
